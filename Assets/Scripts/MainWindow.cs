@@ -139,7 +139,8 @@ namespace SVN.Core
         public void Button_ShowToCommit() { var m = Module<SVNCommit>(); m?.ShowWhatWillBeCommitted(); }
         public void Button_CheckRemoteModifications() { var m = Module<SVNUpdate>(); m?.CheckRemoteModificationsButton(); }
         public void Button_OpenLogs() => SVNLogger.OpenLogFolder();
-        public void Button_Revert() { var m = Module<SVNRevert>(); m?.RevertAll(); }
+        public void Button_RevertAll() { var m = Module<SVNRevert>(); m?.RevertAll(); }
+        public void Button_RevertSelected() { var m = Module<SVNRevert>(); m?.RevertSelected(); }
         public void Button_CancelRevert() { var m = Module<SVNRevert>(); m?.CancelRevert(); }
         public void Button_Add() { var m = Module<SVNAdd>(); m?.AddAll(); }
         public void Button_AddSelected() { var m = Module<SVNAdd>(); m?.AddSelected(); }

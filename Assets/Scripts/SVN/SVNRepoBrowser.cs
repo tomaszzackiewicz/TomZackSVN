@@ -23,6 +23,7 @@ namespace SVN.Core
         private int _ensureLoadingFlag;
 
         private List<PathEntry> _allPaths;
+        private List<RepoNode> _allPathNodes;
         private DateTime _allPathsLoadedAt = DateTime.MinValue;
         private string _allPathsSourceUrl;
         private int _allPathsLoadingFlag;
@@ -104,6 +105,7 @@ namespace SVN.Core
             bool wasLoaded = _rootNode != null;
 
             _allPaths = null;
+            _allPathNodes = null;
             _allPathsLoadedAt = DateTime.MinValue;
             _allPathsSourceUrl = null;
             _lastRenderFingerprint = null;
@@ -218,6 +220,7 @@ namespace SVN.Core
                 entries.Sort((a, b) => string.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase));
 
                 _allPaths = entries;
+                _allPathNodes = BuildFlatNodesFromPaths(entries, url);
                 _allPathsLoadedAt = DateTime.UtcNow;
                 _allPathsSourceUrl = url;
                 _lastRenderFingerprint = null;
@@ -251,6 +254,30 @@ namespace SVN.Core
                 if (cts != null)
                     _ = Task.Delay(1000).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
             }
+        }
+
+        private static List<RepoNode> BuildFlatNodesFromPaths(List<PathEntry> entries, string baseUrl)
+        {
+            var result = new List<RepoNode>(entries.Count);
+
+            foreach (var entry in entries)
+            {
+                string name = GetLastSegment(entry.Path);
+                if (string.IsNullOrEmpty(name)) continue;
+
+                result.Add(new RepoNode
+                {
+                    Name = name,
+                    FullUrl = $"{baseUrl}/{entry.Path}",
+                    IsDirectory = entry.IsDirectory,
+                    IsLoaded = true,
+                    IsExpanded = false,
+                    Depth = entry.Path.Count(c => c == '/'),
+                    Children = new List<RepoNode>()
+                });
+            }
+
+            return result;
         }
 
         private static string EscapeSvnArg(string arg) => SVNShared.EscapeSvnArg(arg);
@@ -294,6 +321,7 @@ namespace SVN.Core
             CancelOperations();
 
             _allPaths = null;
+            _allPathNodes = null;
             _allPathsLoadedAt = DateTime.MinValue;
             _allPathsSourceUrl = null;
             _lastRenderFingerprint = null;
@@ -598,33 +626,16 @@ namespace SVN.Core
 
         private List<RepoNode> BuildFilteredNodes(string filter)
         {
-            var result = new List<RepoNode>();
+            if (_allPathNodes == null || _allPathNodes.Count == 0)
+                return new List<RepoNode>();
 
-            if (_allPaths == null || _allPaths.Count == 0)
-                return result;
+            var result = new List<RepoNode>(Math.Min(_allPathNodes.Count, MaxRenderedNodes));
 
-            string baseUrl = (svnManager.RepositoryUrl ?? "").TrimEnd('/');
-
-            foreach (var entry in _allPaths)
+            foreach (var node in _allPathNodes)
             {
                 if (result.Count >= MaxRenderedNodes) break;
-
-                string name = GetLastSegment(entry.Path);
-                if (string.IsNullOrEmpty(name)) continue;
-
-                if (name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0)
-                    continue;
-
-                result.Add(new RepoNode
-                {
-                    Name = name,
-                    FullUrl = $"{baseUrl}/{entry.Path}",
-                    IsDirectory = entry.IsDirectory,
-                    IsLoaded = true,
-                    IsExpanded = false,
-                    Depth = entry.Path.Count(c => c == '/'),
-                    Children = new List<RepoNode>()
-                });
+                if (node.Name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                result.Add(node);
             }
 
             return result;
@@ -658,8 +669,11 @@ namespace SVN.Core
 
         private void RenderNodeList(List<RepoNode> nodesToDisplay, bool isFiltering)
         {
-            var layoutGroup = svnUI.RepoBrowserContentRoot.GetComponent<VerticalLayoutGroup>();
-            var sizeFitter = svnUI.RepoBrowserContentRoot.GetComponent<ContentSizeFitter>();
+            var contentRoot = svnUI.RepoBrowserContentRoot;
+            if (contentRoot == null) return;
+
+            var layoutGroup = contentRoot.GetComponent<VerticalLayoutGroup>();
+            var sizeFitter = contentRoot.GetComponent<ContentSizeFitter>();
 
             bool layoutWasEnabled = layoutGroup != null && layoutGroup.enabled;
             bool fitterWasEnabled = sizeFitter != null && sizeFitter.enabled;
@@ -671,48 +685,87 @@ namespace SVN.Core
             {
                 ClearRoot();
 
-                if (nodesToDisplay == null || nodesToDisplay.Count == 0)
-                    return;
-
-                HashSet<RepoNode> nodesWithVisibleChildren = null;
-                if (isFiltering)
+                if (nodesToDisplay != null && nodesToDisplay.Count > 0)
                 {
-                    nodesWithVisibleChildren = new HashSet<RepoNode>();
-                    foreach (var n in nodesToDisplay)
+                    HashSet<RepoNode> nodesWithVisibleChildren = null;
+                    if (isFiltering)
                     {
-                        if (n.Parent != null)
-                            nodesWithVisibleChildren.Add(n.Parent);
-                    }
-                }
-
-                foreach (var node in nodesToDisplay)
-                {
-                    var obj = UnityEngine.Object.Instantiate(
-                        svnUI.RepoBrowserItemPrefab, svnUI.RepoBrowserContentRoot);
-
-                    var ui = obj.GetComponent<RepoBrowserItemUI>();
-                    if (ui != null)
-                    {
-                        ui.Initialize(node, this);
-
-                        if (node.IsDirectory)
+                        nodesWithVisibleChildren = new HashSet<RepoNode>();
+                        foreach (var n in nodesToDisplay)
                         {
-                            bool arrowExpanded = isFiltering
-                                ? nodesWithVisibleChildren.Contains(node)
-                                : node.IsExpanded;
-
-                            ui.UpdateArrowVisual(arrowExpanded);
+                            if (n.Parent != null)
+                                nodesWithVisibleChildren.Add(n.Parent);
                         }
+                    }
 
-                        node.UiInstance = ui;
+                    foreach (var node in nodesToDisplay)
+                    {
+                        var obj = UnityEngine.Object.Instantiate(
+                            svnUI.RepoBrowserItemPrefab, contentRoot);
+
+                        var ui = obj.GetComponent<RepoBrowserItemUI>();
+                        if (ui != null)
+                        {
+                            ui.Initialize(node, this);
+
+                            if (node.IsDirectory)
+                            {
+                                bool arrowExpanded = isFiltering
+                                    ? nodesWithVisibleChildren.Contains(node)
+                                    : node.IsExpanded;
+
+                                ui.UpdateArrowVisual(arrowExpanded);
+                            }
+
+                            node.UiInstance = ui;
+                        }
                     }
                 }
+
+                if (layoutGroup != null && layoutWasEnabled) layoutGroup.enabled = true;
+                if (sizeFitter != null && fitterWasEnabled) sizeFitter.enabled = true;
+
+                // Wymuś TMP mesh rebuild — bez tego layout widzi wysokości 0
+                // i układa wszystkie wiersze na Y=0.
+                foreach (Transform child in contentRoot)
+                {
+                    var tmps = child.GetComponentsInChildren<TMPro.TMP_Text>(true);
+                    foreach (var tmp in tmps)
+                    {
+                        if (tmp != null)
+                            tmp.ForceMeshUpdate(true, true);
+                    }
+                }
+
+                Canvas.ForceUpdateCanvases();
+
+                if (contentRoot is RectTransform rect)
+                    LayoutRebuilder.ForceRebuildLayoutImmediate(rect);
             }
-            finally
+            catch
             {
                 if (layoutGroup != null && layoutWasEnabled) layoutGroup.enabled = true;
                 if (sizeFitter != null && fitterWasEnabled) sizeFitter.enabled = true;
+                throw;
             }
+        }
+
+        private void ShowContentNextFrame(CanvasGroup canvasGroup)
+        {
+            if (canvasGroup == null) return;
+
+            if (svnManager != null && svnManager.isActiveAndEnabled)
+                svnManager.StartCoroutine(ShowContentNextFrameRoutine(canvasGroup));
+            else
+                canvasGroup.alpha = 1f;
+        }
+
+        private System.Collections.IEnumerator ShowContentNextFrameRoutine(CanvasGroup canvasGroup)
+        {
+            yield return null;
+
+            if (canvasGroup != null)
+                canvasGroup.alpha = 1f;
         }
 
         private void ClearRoot()
@@ -725,6 +778,7 @@ namespace SVN.Core
 
             foreach (var go in toDestroy)
             {
+                go.SetActive(false);
                 go.transform.SetParent(null, false);
                 UnityEngine.Object.Destroy(go);
             }

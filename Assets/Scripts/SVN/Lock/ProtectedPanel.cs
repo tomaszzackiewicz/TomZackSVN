@@ -11,36 +11,39 @@ using SVN.Core;
 /// <summary>
 /// Panel PROTECTED — tabela plików chronionych BEZ migotania.
 ///
-/// === ANTI-FLICKER:
-///  1. Clear + Build w jednym frame.  2. Stale-while-revalidate (statyczny
-///  _lastSnapshot → natychmiast przy otwarciu, atomowa podmiana).
-///  3. Placeholder zamiast pustki.  4. CTS — wygrywa najnowszy.
-///  5. OnDisable canceluje.  6. Cache per WorkingCopy.
-///  7. Identyczny snapshot → brak rebuildu.
+/// === FIX P1 (race przy zmianie projektu):
+///   _projectGeneration inkrementowane w OnProjectChangedHandler RAZEM z
+///   CancelRefresh. Każdy RefreshProtectedAsync zapamiętuje generację na
+///   wejściu i odrzuca wynik jeśli w międzyczasie nastąpiła zmiana projektu.
+///   Stary snapshot nie dopina się do UI nowego projektu, _cacheRoot nie
+///   jest nadpisywany starym rootem.
 ///
-/// === ZMIANA PROJEKTU (fix — stare wiersze nie przeżywają przełączenia):
-///  OnProjectChanged: statyczny cache unieważniany ZAWSZE (także gdy panel
-///  nieaktywny); panel aktywny czyści wiersze natychmiast; refresh po 0.75 s.
+/// === FIX P1 (delegate -> Func<string,string,Task>): row controller await-uje
+///   handler panelu. Panel robi SVN + refresh W handlerze. Brak podwójnego
+///   refresha (stare: ActionCompleted + async void w OnRowLock; nowe:
+///   Func await + jeden refresh na końcu handlera).
 ///
-/// === ŚWIEŻOŚĆ LOCK CACHE — trzy poziomy:
-///  1. Eventy/notify: cache aktualizuje NADAWCA zdarzenia przed sygnałem.
-///  2. Otwarcie / ręczny Refresh / zmiana projektu: wymuszony refresh.
-///  3. Safety-net: pusty cache + brak właścicieli → re-sync po 2 s.
+/// === FIX P1 (revert): OnRowRevert -> RevertProtectionChangeAsync (moduł
+///   SVNFileProtection). Chroni przed utratą treści; raw svn revert cofał
+///   też niezacommitowane zmiany content.
 ///
-/// === WIERSZE: 4. akcja = revertAction (svn revert). State-aware Unprotect
-///  (Publish/Finish/Unprotect). Lock/Unlock przez LockSingleFileAsync /
-///  UnlockSingleFileAsync. ActionCompleted wiersza → refresh tabeli.
+/// === FIX P2 (timeout): FetchSnapshotWithTimeoutAsync z tokenem, CTS
+///   CancelAfter. Timeout NAPRAWDĘ anuluje GetProtectionSnapshotAsync
+///   (nie tylko "przestajemy czekać").
+///
+/// === FIX P2 (root): MakeRowPathAbsolute używa _cacheRoot (root z momentu
+///   snapshotu) zamiast svnManager.WorkingDir (może być już inny po zmianie
+///   projektu — row operowałby na złym WC).
 /// </summary>
 public class ProtectedPanel : MonoBehaviour
 {
-    /// <summary>Dostęp także dla NIEAKTYWNEGO GameObjectu.</summary>
     public static ProtectedPanel Instance { get; private set; }
 
     [Header("Tabela — Content ScrollView + prefab wiersza")]
     [SerializeField] private Transform rowsContainer = null;
     [SerializeField] private GameObject rowPrefab = null;
 
-    [Header("Stany UI (opcjonalne — ale to ONE dają feedback refresha)")]
+    [Header("Stany UI (opcjonalne)")]
     [SerializeField] private GameObject placeholderRoot = null;
     [SerializeField] private TMP_Text placeholderLabel = null;
     [SerializeField] private TMP_Text countLabel = null;
@@ -52,7 +55,6 @@ public class ProtectedPanel : MonoBehaviour
     private SVNUI svnUI;
     private SVNManager svnManager;
 
-    // === Statyczny cache — przeżywa zamykanie/otwieranie panelu ===
     private static List<SVNFileProtection.ProtectionInfo> _lastSnapshot;
     private static string _cacheRoot;
     private static DateTime _lastUpdateTimeUtc = DateTime.MinValue;
@@ -60,13 +62,17 @@ public class ProtectedPanel : MonoBehaviour
     private CancellationTokenSource _refreshCts;
     private readonly List<GameObject> _rowObjects = new List<GameObject>();
 
+    // === FIX P1: generacja projektu. Inkrementowana przy zmianie projektu.
+    // Każdy RefreshProtectedAsync zapamiętuje ją na wejściu i odrzuca wynik
+    // jeśli w międzyczasie nastąpiła zmiana (stary snapshot, stary root).
+    private int _projectGeneration;
+
     private bool HasValidCache =>
         _lastSnapshot != null &&
         svnManager != null &&
         string.Equals(_cacheRoot, svnManager.WorkingDir, StringComparison.OrdinalIgnoreCase);
 
 #if UNITY_EDITOR
-    // Enter Play Mode bez Domain Reload → reset statycznego cache:
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
     private static void ResetStatics()
     {
@@ -97,7 +103,6 @@ public class ProtectedPanel : MonoBehaviour
             svnManager.OnRepositoryStateChanged += OnRepositoryStateChangedHandler;
         }
 
-        // 1. Natychmiast cache (stale-while-revalidate, bez czyszczenia):
         if (HasValidCache && _lastSnapshot.Count > 0)
         {
             RebuildRows(_lastSnapshot);
@@ -105,12 +110,11 @@ public class ProtectedPanel : MonoBehaviour
         }
         else
         {
-            ClearRows();   // NIC z poprzedniego projektu nie zostaje
+            ClearRows();
             ShowPlaceholder("Loading protected files…");
             UpdateMetaLabels();
         }
 
-        // 2. Refresh z wymuszonym świeżym lock cache (kolory od 1. klatki):
         RefreshProtectedAsync(ensureFreshLockCache: true);
     }
 
@@ -143,34 +147,39 @@ public class ProtectedPanel : MonoBehaviour
         {
             if (this == null) return;
 
-            // 1. ZAWSZE unieważnij statyczny cache — także gdy panel NIEAKTYWNY:
+            // === FIX P1: inkrementuj generację ZANIM anulujemy CTS, żeby
+            // żaden in-flight refresh nie dopiął swojego snapshotu.
+            Interlocked.Increment(ref _projectGeneration);
+            CancelRefresh();
+
+            // Invaliduj statyczny cache (także gdy panel nieaktywny).
             _lastSnapshot = null;
             _cacheRoot = null;
             _lastUpdateTimeUtc = DateTime.MinValue;
 
             if (!isActiveAndEnabled) return;
 
-            // 2. Aktywny: natychmiast czyścimy stary widok:
             ClearRows();
             ShowPlaceholder("Loading protected files…");
             UpdateMetaLabels();
 
-            // 3. Refresh ODROCZONY — kaskada zmiany projektu ma 0.75 s:
             _ = RefreshAfterProjectSwitchAsync(TimeSpan.FromSeconds(0.75));
         });
     }
 
     private async Task RefreshAfterProjectSwitchAsync(TimeSpan delay)
     {
-        try
-        {
-            await Task.Delay(delay).ConfigureAwait(false);
-        }
+        // === FIX P1: capture generation — stary delay nie może odświeżyć
+        // nowego projektu (user mógł zmienić projekt dwa razy w 0.75s).
+        int myGeneration = Volatile.Read(ref _projectGeneration);
+
+        try { await Task.Delay(delay).ConfigureAwait(false); }
         catch { }
 
         UnityMainThreadDispatcher.Enqueue(() =>
         {
             if (this == null || !isActiveAndEnabled) return;
+            if (myGeneration != Volatile.Read(ref _projectGeneration)) return;
             RefreshProtectedAsync(ensureFreshLockCache: true);
         });
     }
@@ -196,16 +205,6 @@ public class ProtectedPanel : MonoBehaviour
 
     // ================= REFRESH =================
 
-    /// <summary>
-    /// === FIX (async void): całe ciało po utworzeniu CTS w try/catch.
-    /// Poprzednio `token.ThrowIfCancellationRequested()` po `RefreshLockCacheAsync`
-    /// było POZA try — przy cancel (drugi refresh w trakcie) leciał
-    /// OperationCanceledException z async void jako UNHANDLED (czerwony błąd
-    /// w konsoli + potencjalne przerwanie łańcucha OnRowActionCompleted).
-    ///
-    /// === FIX (CTS): CancelAndDisposeLater zamiast immediate Dispose —
-    /// spójność z resztą kodu.
-    /// </summary>
     private async void RefreshProtectedAsync(bool forceRebuild = false, bool ensureFreshLockCache = false)
     {
         if (svnManager == null)
@@ -221,7 +220,10 @@ public class ProtectedPanel : MonoBehaviour
             return;
         }
 
-        // === FIX (CTS): CancelAndDisposeLater zamiast Cancel+Dispose ===
+        // === FIX P1: capture generacji i roota na wejściu.
+        int myGeneration = Volatile.Read(ref _projectGeneration);
+        string myRoot = (svnManager.WorkingDir ?? "").Replace('\\', '/').TrimEnd('/');
+
         SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _refreshCts, null));
 
         var newCts = new CancellationTokenSource();
@@ -233,7 +235,6 @@ public class ProtectedPanel : MonoBehaviour
 
         try
         {
-            // Poziom 2: wymuszony świeży lock cache (otwarcie/ręczny/projekt).
             if (ensureFreshLockCache)
             {
                 var lockModule = svnManager.GetModule<SVNLock>();
@@ -245,14 +246,13 @@ public class ProtectedPanel : MonoBehaviour
                     }
                     catch { /* nie przerywamy — snapshot może być starszy */ }
 
-                    token.ThrowIfCancellationRequested();   // ← teraz w try
+                    token.ThrowIfCancellationRequested();
                 }
             }
 
-            string root = svnManager.WorkingDir ?? "";
-
+            // === FIX P2: token w FetchSnapshot — timeout NAPRAWDĘ anuluje.
             List<SVNFileProtection.ProtectionInfo> snapshot =
-                await FetchSnapshotWithTimeoutAsync(protection, TimeSpan.FromSeconds(30))
+                await FetchSnapshotWithTimeoutAsync(protection, TimeSpan.FromSeconds(30), token)
                     .ConfigureAwait(false);
 
             token.ThrowIfCancellationRequested();
@@ -265,34 +265,27 @@ public class ProtectedPanel : MonoBehaviour
                 .OrderBy(i => i.Path ?? "", StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            // Poziom 3: SAFETY-NET — wyścig na guard-flag:
-            bool lockCacheEmpty = svnManager.LockCache != null &&
-                                  svnManager.LockCache.Locks.Count == 0;
+            // === FIX P1: sprawdź generację PRZED zapisem cache. Jeśli projekt
+            // zmienił się w międzyczasie — snapshot jest nieaktualny.
+            if (myGeneration != Volatile.Read(ref _projectGeneration))
+                return;
 
-            bool suspicious = lockCacheEmpty && snapshot.Any(i =>
-                i.State == SVNFileProtection.ProtectionState.Protected &&
-                string.IsNullOrWhiteSpace(i.LockOwner));
-
-            if (suspicious)
-            {
-                Debug.Log("[ProtectedPanel] Lock cache empty at snapshot time — auto re-sync in 2 s.");
-                _ = ResyncAfterDelayAsync(TimeSpan.FromSeconds(2));
-            }
+            // Safety: sprawdź root też (belt & suspenders — generacja powinna wystarczyć).
+            string currentRoot = (svnManager.WorkingDir ?? "").Replace('\\', '/').TrimEnd('/');
+            if (!string.Equals(myRoot, currentRoot, StringComparison.OrdinalIgnoreCase))
+                return;
 
             List<SVNFileProtection.ProtectionInfo> previous = _lastSnapshot;
             bool contentChanged = !SnapshotsEqual(previous, snapshot);
 
             _lastSnapshot = snapshot;
             _lastUpdateTimeUtc = DateTime.UtcNow;
-            _cacheRoot = root;
+            _cacheRoot = myRoot;
 
-            // Atomowa podmiana — JEDEN Enqueue, clear + build w jednym frame:
             UnityMainThreadDispatcher.Enqueue(() =>
             {
                 if (token.IsCancellationRequested || this == null) return;
-
-                Debug.Log($"[ProtectedPanel] Refreshed: {snapshot.Count} item(s), " +
-                          $"changed={contentChanged}, forced={forceRebuild}");
+                if (myGeneration != Volatile.Read(ref _projectGeneration)) return;
 
                 HidePlaceholder();
 
@@ -310,12 +303,13 @@ public class ProtectedPanel : MonoBehaviour
                 UpdateMetaLabels(forceRebuild ? "refreshed" : null);
             });
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) { /* cancelled */ }
         catch (TimeoutException)
         {
             UnityMainThreadDispatcher.Enqueue(() =>
             {
                 if (token.IsCancellationRequested || this == null) return;
+                if (myGeneration != Volatile.Read(ref _projectGeneration)) return;
 
                 if (_rowObjects.Count == 0)
                     ShowPlaceholder("Refresh timed out — click Refresh to retry.", isError: true);
@@ -330,6 +324,7 @@ public class ProtectedPanel : MonoBehaviour
             UnityMainThreadDispatcher.Enqueue(() =>
             {
                 if (token.IsCancellationRequested || this == null) return;
+                if (myGeneration != Volatile.Read(ref _projectGeneration)) return;
 
                 if (_rowObjects.Count == 0)
                     ShowPlaceholder("Refresh failed — click Refresh to retry.", isError: true);
@@ -344,36 +339,41 @@ public class ProtectedPanel : MonoBehaviour
         SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _refreshCts, null));
     }
 
+    // === FIX P2: token + CancelAfter — timeout anuluje underlying fetch.
     private static async Task<List<SVNFileProtection.ProtectionInfo>> FetchSnapshotWithTimeoutAsync(
         SVNFileProtection protection,
-        TimeSpan timeout)
+        TimeSpan timeout,
+        CancellationToken outerToken)
     {
-        Task<List<SVNFileProtection.ProtectionInfo>> task = protection.GetProtectionSnapshotAsync();
+        using var timeoutCts = new CancellationTokenSource(timeout);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(outerToken, timeoutCts.Token);
 
-        Task completed = await Task.WhenAny(task, Task.Delay(timeout)).ConfigureAwait(false);
-
-        if (completed != task)
+        try
+        {
+            return await protection.GetProtectionSnapshotAsync(linkedCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !outerToken.IsCancellationRequested)
+        {
+            // Timeout (a nie outer cancel) → TimeoutException dla logu.
             throw new TimeoutException();
-
-        return await task.ConfigureAwait(false);
+        }
     }
 
     private async Task ResyncAfterDelayAsync(TimeSpan delay)
     {
-        try
-        {
-            await Task.Delay(delay).ConfigureAwait(false);
-        }
+        int myGeneration = Volatile.Read(ref _projectGeneration);
+        try { await Task.Delay(delay).ConfigureAwait(false); }
         catch { }
 
         UnityMainThreadDispatcher.Enqueue(() =>
         {
             if (this == null || !isActiveAndEnabled) return;
+            if (myGeneration != Volatile.Read(ref _projectGeneration)) return;
             RefreshProtectedAsync(ensureFreshLockCache: true);
         });
     }
 
-    // ================= BUILD (atomowy) =================
+    // ================= BUILD =================
 
     private void RebuildRows(List<SVNFileProtection.ProtectionInfo> snapshot)
     {
@@ -382,19 +382,16 @@ public class ProtectedPanel : MonoBehaviour
         if (rowsContainer == null || rowPrefab == null)
         {
             Debug.LogError(
-                "[ProtectedPanel] rowsContainer / rowPrefab NOT ASSIGNED — rows not built. " +
-                "Assign them in the Inspector.");
-            ShowPlaceholder("Row prefab/container not assigned — check the Inspector.", isError: true);
+                "[ProtectedPanel] rowsContainer / rowPrefab NOT ASSIGNED. Assign in Inspector.");
+            ShowPlaceholder("Row prefab/container not assigned.", isError: true);
             return;
         }
 
         if (snapshot == null)
         {
-            Debug.LogWarning("[ProtectedPanel] RebuildRows called with null snapshot.");
+            Debug.LogWarning("[ProtectedPanel] RebuildRows(null).");
             return;
         }
-
-        Debug.Log($"[ProtectedPanel] RebuildRows: {snapshot.Count} item(s), container={rowsContainer.name}, prefab={rowPrefab.name}");
 
         int built = 0;
 
@@ -403,25 +400,11 @@ public class ProtectedPanel : MonoBehaviour
             if (info == null) continue;
 
             GameObject rowObject;
-            try
-            {
-                rowObject = Instantiate(rowPrefab, rowsContainer);
-            }
-            catch (Exception ex)
-            {
-                Debug.LogError($"[ProtectedPanel] Instantiate failed: {ex}");
-                continue;
-            }
+            try { rowObject = Instantiate(rowPrefab, rowsContainer); }
+            catch (Exception ex) { Debug.LogError($"[ProtectedPanel] Instantiate: {ex}"); continue; }
 
-            if (rowObject == null)
-            {
-                Debug.LogError("[ProtectedPanel] Instantiate returned null.");
-                continue;
-            }
+            if (rowObject == null) continue;
 
-            // KRYTYCZNE: prefab mógł być zapisany jako inactive w projekcie.
-            // Bez tego klon też jest inactive → Awake/OnEnable/Setup nie działają
-            // → wiersz niewidoczny, bez błędu.
             if (!rowObject.activeSelf)
                 rowObject.SetActive(true);
 
@@ -451,6 +434,8 @@ public class ProtectedPanel : MonoBehaviour
 
         if (row != null)
         {
+            // === FIX P1: delegate Func<string,string,Task>. Row controller
+            // await-uje handler panelu. Panel robi SVN + refresh w handlerze.
             row.Setup(
                 info,
                 OnRowUnlock,
@@ -458,14 +443,9 @@ public class ProtectedPanel : MonoBehaviour
                 OnRowUnprotect,
                 OnRowRevert,
                 GetRowLogArea());
-
-            row.ActionCompleted -= OnRowActionCompleted;
-            row.ActionCompleted += OnRowActionCompleted;
-
             return;
         }
 
-        // Fallback: brak ProtectedRowController na prefabie.
         var text = rowObject.GetComponentInChildren<TMP_Text>(true);
         if (text != null)
         {
@@ -475,13 +455,8 @@ public class ProtectedPanel : MonoBehaviour
         {
             Debug.LogWarning(
                 $"[ProtectedPanel] Prefab has no ProtectedRowController AND no TMP_Text — " +
-                $"row for '{info.Path}' will be empty. Add ProtectedRowController to the prefab.");
+                $"row for '{info.Path}' will be empty.");
         }
-    }
-
-    private void OnRowActionCompleted()
-    {
-        UnityMainThreadDispatcher.Enqueue(() => RefreshProtectedAsync());
     }
 
     private TMP_Text GetRowLogArea()
@@ -503,51 +478,66 @@ public class ProtectedPanel : MonoBehaviour
         {
             var go = _rowObjects[i];
             if (go == null) continue;
-
-            // Natychmiast ukryj — Destroy jest odroczony do końca klatki,
-            // a my chcemy mieć pewność, że stary wiersz nie mignie w nowym układzie.
-            if (go.activeSelf)
-                go.SetActive(false);
-
+            if (go.activeSelf) go.SetActive(false);
             Destroy(go);
         }
         _rowObjects.Clear();
     }
 
     // ================= HANDLERY WIERSZY =================
-    // Sygnatura Action<string,string>: arg1 = ścieżka, arg2 = LockOwner.
+    // === FIX P1: async Task zamiast async void. await SVN w handlerze,
+    // refresh PO await (jeden raz, nie dwa).
 
-    private async void OnRowLock(string path, string lockOwner)
+    private async Task OnRowLock(string path, string lockOwner)
     {
         var lockModule = svnManager?.GetModule<SVNLock>();
         if (lockModule == null) return;
 
-        bool ok = await lockModule
-            .LockSingleFileAsync(MakeRowPathAbsolute(path))
-            .ConfigureAwait(false);
+        try
+        {
+            bool ok = await lockModule
+                .LockSingleFileAsync(MakeRowPathAbsolute(path))
+                .ConfigureAwait(true);
 
-        if (!ok)
-            LogRow($"<color=#FFAA00>[ProtectedPanel]</color> Lock not executed (busy/error): {path}");
-
-        UnityMainThreadDispatcher.Enqueue(() => RefreshProtectedAsync());
+            if (!ok)
+                LogRow($"<color=#FFAA00>[ProtectedPanel]</color> Lock not executed (busy/error): {path}");
+        }
+        catch (Exception ex)
+        {
+            LogRow($"<color=#FFAA00>[ProtectedPanel]</color> Lock failed: {ex.Message}");
+        }
+        finally
+        {
+            // Jeden refresh PO zakończeniu SVN — nie dwa.
+            RefreshProtectedAsync();
+        }
     }
 
-    private async void OnRowUnlock(string path, string lockOwner)
+    private async Task OnRowUnlock(string path, string lockOwner)
     {
         var lockModule = svnManager?.GetModule<SVNLock>();
         if (lockModule == null) return;
 
-        bool ok = await lockModule
-            .UnlockSingleFileAsync(MakeRowPathAbsolute(path))
-            .ConfigureAwait(false);
+        try
+        {
+            bool ok = await lockModule
+                .UnlockSingleFileAsync(MakeRowPathAbsolute(path))
+                .ConfigureAwait(true);
 
-        if (!ok)
-            LogRow($"<color=#FFAA00>[ProtectedPanel]</color> Unlock not executed (busy/error): {path}");
-
-        UnityMainThreadDispatcher.Enqueue(() => RefreshProtectedAsync());
+            if (!ok)
+                LogRow($"<color=#FFAA00>[ProtectedPanel]</color> Unlock not executed (busy/error): {path}");
+        }
+        catch (Exception ex)
+        {
+            LogRow($"<color=#FFAA00>[ProtectedPanel]</color> Unlock failed: {ex.Message}");
+        }
+        finally
+        {
+            RefreshProtectedAsync();
+        }
     }
 
-    private async void OnRowUnprotect(string path, string lockOwner)
+    private async Task OnRowUnprotect(string path, string lockOwner)
     {
         var protection = svnManager?.GetModule<SVNFileProtection>();
         if (protection == null) return;
@@ -555,59 +545,46 @@ public class ProtectedPanel : MonoBehaviour
         string abs = MakeRowPathAbsolute(path);
         var info = FindInfoByPath(path);
 
-        if (info != null && info.State == SVNFileProtection.ProtectionState.PendingAdd)
-        {
-            LogRow($"<color=#00E5FF>[ProtectedPanel]</color> Publish (retry): {path}");
-            await RunProtectionTaskAsync(
-                () => protection.ProtectFiles(new List<string> { abs }), path);
-            return;
-        }
-
-        await RunProtectionTaskAsync(
-            () => protection.UnprotectFiles(new List<string> { abs }), path);
-    }
-
-    private void OnRowRevert(string path, string lockOwner)
-    {
-        _ = RunRowCommandAsync(
-            $"revert \"{MakeRowPathAbsolute(path)}\"",
-            $"Reverted: {path}");
-    }
-
-    private async Task RunProtectionTaskAsync(Func<Task> task, string path)
-    {
         try
         {
-            await task().ConfigureAwait(false);
+            if (info != null && info.State == SVNFileProtection.ProtectionState.PendingAdd)
+            {
+                LogRow($"<color=#00E5FF>[ProtectedPanel]</color> Publish (retry): {path}");
+                await protection.ProtectFiles(new List<string> { abs }).ConfigureAwait(true);
+            }
+            else
+            {
+                await protection.UnprotectFiles(new List<string> { abs }).ConfigureAwait(true);
+            }
         }
         catch (Exception ex)
         {
             LogRow($"<color=#FFAA00>[ProtectedPanel]</color> {ex.Message}");
         }
-
-        UnityMainThreadDispatcher.Enqueue(() => RefreshProtectedAsync());
+        finally
+        {
+            RefreshProtectedAsync();
+        }
     }
 
-    private async Task RunRowCommandAsync(string svnCommand, string successMessage)
+    private async Task OnRowRevert(string path, string lockOwner)
     {
-        if (svnManager == null) return;
-
-        string root = SvnRunner.ForceCleanPath(svnManager.WorkingDir);
+        // === FIX P1: RevertProtectionChangeAsync zamiast raw svn revert.
+        // Chroni przed utratą niezacommitowanej TREŚCI (revert cofałby też content).
+        var protection = svnManager?.GetModule<SVNFileProtection>();
+        if (protection == null) return;
 
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-
-            await SvnRunner.RunAsync(svnCommand, root, token: cts.Token)
-                .ConfigureAwait(false);
-
-            LogRow($"<color=green>[ProtectedPanel]</color> {successMessage}");
-
-            UnityMainThreadDispatcher.Enqueue(() => RefreshProtectedAsync());
+            await protection.RevertProtectionChangeAsync(MakeRowPathAbsolute(path)).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
-            LogRow($"<color=#FFAA00>[ProtectedPanel]</color> {ex.Message}");
+            LogRow($"<color=#FFAA00>[ProtectedPanel]</color> Revert failed for {path}: {ex.Message}");
+        }
+        finally
+        {
+            RefreshProtectedAsync();
         }
     }
 
@@ -621,9 +598,7 @@ public class ProtectedPanel : MonoBehaviour
         foreach (var i in _lastSnapshot)
         {
             if (i == null || string.IsNullOrWhiteSpace(i.Path)) continue;
-
             string p = i.Path.Replace('\\', '/').Trim().TrimEnd('/');
-
             if (string.Equals(p, target, StringComparison.OrdinalIgnoreCase))
                 return i;
         }
@@ -631,15 +606,22 @@ public class ProtectedPanel : MonoBehaviour
         return null;
     }
 
+    // === FIX P2: używa _cacheRoot (root snapshotu), nie svnManager.WorkingDir.
+    // Stary row z projektu A nie może operować na WC projektu B po zmianie.
     private string MakeRowPathAbsolute(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return path;
 
         string p = path.Replace('\\', '/').Trim();
-        string root = (svnManager?.WorkingDir ?? "").Replace('\\', '/').TrimEnd('/');
+        if (p.IndexOf(':') >= 0) return p; // already absolute
 
-        if (p.IndexOf(':') >= 0)
-            return p;
+        string root = (_cacheRoot ?? "").Replace('\\', '/').TrimEnd('/');
+
+        // Fallback: snapshot nie zbudowany, użyj aktualnego WorkingDir.
+        if (string.IsNullOrEmpty(root))
+            root = (svnManager?.WorkingDir ?? "").Replace('\\', '/').TrimEnd('/');
+
+        if (string.IsNullOrEmpty(root)) return p; // safety
 
         return root + "/" + p.TrimStart('/');
     }
@@ -663,8 +645,7 @@ public class ProtectedPanel : MonoBehaviour
             ? placeholderRoot
             : (placeholderLabel != null ? placeholderLabel.gameObject : null);
 
-        if (root != null)
-            root.SetActive(true);
+        if (root != null) root.SetActive(true);
 
         if (placeholderLabel != null)
         {

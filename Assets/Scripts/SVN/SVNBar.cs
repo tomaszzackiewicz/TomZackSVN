@@ -21,6 +21,7 @@ namespace SVN.Core
         private Task<string> _svnVersionTask;
         private readonly Dictionary<string, (DateTime time, string working, string total)> _sizeCache = new();
         private readonly object _sizeCacheLock = new object();
+        private long _lastSizeCacheCleanupTick;
 
         private (string path, string root) _wcRootCache;
         private volatile bool _checkoutIncomplete;
@@ -32,6 +33,7 @@ namespace SVN.Core
         private volatile string _lastRenderedContent = "";
 
         private CancellationTokenSource _monitorCts;
+        private int _monitorScanFlag;
 
         public BarState CurrentState => _state;
 
@@ -104,9 +106,10 @@ namespace SVN.Core
                 _svnVersionCached = "";
             }
 
-            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _snapshotCts, null));
+            // POPRAWKA: atomowa wymiana CTS, bez wyscigu miedzy dwoma wywolaniami
             var newCts = new CancellationTokenSource();
-            _snapshotCts = newCts;
+            var oldCts = Interlocked.Exchange(ref _snapshotCts, newCts);
+            SVNShared.CancelAndDisposeLater(oldCts);
             var localToken = newCts.Token;
 
             try
@@ -178,15 +181,16 @@ namespace SVN.Core
             string total = svnManager.CurrentSnapshot?.RepoTotalSize ?? "...";
             SetContent(BuildUpdatingContent(projectName, size, total), "BeginUpdate");
 
-            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _monitorCts, null));
             var newMonitorCts = new CancellationTokenSource();
-            _monitorCts = newMonitorCts;
+            var oldMonitorCts = Interlocked.Exchange(ref _monitorCts, newMonitorCts);
+            SVNShared.CancelAndDisposeLater(oldMonitorCts);
             _ = RunSizeMonitor(svnManager.WorkingDir, newMonitorCts.Token);
         }
 
         public async Task EndUpdate(SVNProjectInfoSnapshot fallbackSnapshot)
         {
-            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _monitorCts, null));
+            var oldMonitorCts = Interlocked.Exchange(ref _monitorCts, null);
+            SVNShared.CancelAndDisposeLater(oldMonitorCts);
             _state = BarState.Idle;
 
             ClearSizeCache();
@@ -250,7 +254,8 @@ namespace SVN.Core
 
         public void EndUpdateFailed(SVNProjectInfoSnapshot oldSnapshot)
         {
-            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _monitorCts, null));
+            var oldMonitorCts = Interlocked.Exchange(ref _monitorCts, null);
+            SVNShared.CancelAndDisposeLater(oldMonitorCts);
             _state = BarState.Idle;
 
             if (oldSnapshot != null)
@@ -266,11 +271,26 @@ namespace SVN.Core
             try
             {
                 await Task.Delay(400, token);
-
                 string wcRoot = await GetWorkingCopyRootAsync(path, token);
 
                 while (!token.IsCancellationRequested && _state == BarState.Updating)
                 {
+                    // KRYTYCZNA POPRAWKA: Jeśli trwa JAKAKOLWIEK operacja SVN (np. commit),
+                    // wstrzymaj skanowanie dysku, aby nie blokować I/O i nie lagować UI.
+                    if (SvnRunner.ActiveOperationsCount > 0)
+                    {
+                        await Task.Delay(3000, token);
+                        continue;
+                    }
+
+                    // POPRAWKA: nie nakladaj skanow na siebie, jeden skan na raz
+                    if (Interlocked.Exchange(ref _monitorScanFlag, 1) == 1)
+                    {
+                        try { await Task.Delay(5000, token); }
+                        catch (OperationCanceledException) { break; }
+                        continue;
+                    }
+
                     try
                     {
                         var sizes = await GetSizesForNestedAsync(path, wcRoot, token);
@@ -292,6 +312,10 @@ namespace SVN.Core
                     }
                     catch (OperationCanceledException) { throw; }
                     catch { }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _monitorScanFlag, 0);
+                    }
 
                     try { await Task.Delay(5000, token); }
                     catch (OperationCanceledException) { break; }
@@ -430,7 +454,12 @@ namespace SVN.Core
                         try
                         {
                             totalBytes += fi.Length;
-                            if (!SvnPathUtils.IsInsideSvnAdminDir(fi.FullName))
+                            // POPRAWKA: szybki filtr, zeby nie wolac IsInsideSvnAdminDir dla kazdego pliku.
+                            // Wiekszosc plikow nie ma w sciezce ".svn", wiec od razu wiemy ze nie jest w .svn.
+                            bool isSvn = false;
+                            if (fi.FullName.IndexOf(".svn", StringComparison.OrdinalIgnoreCase) >= 0)
+                                isSvn = SvnPathUtils.IsInsideSvnAdminDir(fi.FullName);
+                            if (!isSvn)
                                 workingBytes += fi.Length;
                         }
                         catch { }
@@ -485,18 +514,74 @@ namespace SVN.Core
                 return await GetFolderSizesAsync(projectPath, token);
             }
 
-            var workingTask = GetFolderSizesAsync(projectPath, token);
-            var totalTask = GetFolderSizesAsync(wcRoot, token);
+            // POPRAWKA: wczesniej byly 2 rownolegle pelne skany, projectPath i wcRoot,
+            // a projectPath jest w srodku wcRoot, wiec pliki byly liczone 2 razy.
+            // Teraz jeden skan wcRoot liczy od razu working i total.
+            string projectNorm = projectPath.Replace("\\", "/").TrimEnd('/');
+            string wcNorm = wcRoot.Replace("\\", "/").TrimEnd('/');
+            bool isNested = projectNorm.StartsWith(wcNorm + "/", StringComparison.OrdinalIgnoreCase);
 
-            try { await Task.WhenAll(workingTask, totalTask); }
-            catch { }
+            if (isNested)
+            {
+                return await Task.Run(() => ComputeNestedSizes(wcRoot, projectPath, token), token);
+            }
 
-            string working = workingTask.Status == TaskStatus.RanToCompletion
-                ? workingTask.Result.WorkingSize : "Size unknown";
-            string total = totalTask.Status == TaskStatus.RanToCompletion
-                ? totalTask.Result.TotalSize : "Size unknown";
+            // Rzadki przypadek: project poza wcRoot. Sekwencyjnie, nie rownolegle,
+            // zeby nie walczyc o dysk dwoma skanami naraz.
+            var workingOnly = await GetFolderSizesAsync(projectPath, token);
+            var totalOnly = await GetFolderSizesAsync(wcRoot, token);
+            return (workingOnly.WorkingSize, totalOnly.TotalSize);
+        }
 
-            return (working, total);
+        // Jeden skan wcRoot: total to wszystko, working to tylko pliki pod projectPath bez .svn
+        private (string WorkingSize, string TotalSize) ComputeNestedSizes(string wcRoot, string projectPath, CancellationToken token)
+        {
+            try
+            {
+                if (!Directory.Exists(wcRoot)) return ("0 MB", "0 MB");
+
+                long workingBytes = 0;
+                long totalBytes = 0;
+                int fileCount = 0;
+
+                string projectNative = projectPath.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar).TrimEnd(Path.DirectorySeparatorChar);
+                string projectPrefix = projectNative + Path.DirectorySeparatorChar;
+
+                var options = new EnumerationOptions
+                {
+                    IgnoreInaccessible = true,
+                    RecurseSubdirectories = true,
+                    AttributesToSkip = FileAttributes.System
+                };
+
+                foreach (var fi in new DirectoryInfo(wcRoot).EnumerateFiles("*", options))
+                {
+                    try
+                    {
+                        totalBytes += fi.Length;
+
+                        string full = fi.FullName;
+                        bool underProject = string.Equals(full, projectNative, StringComparison.OrdinalIgnoreCase) ||
+                                            full.StartsWith(projectPrefix, StringComparison.OrdinalIgnoreCase);
+                        if (underProject)
+                        {
+                            bool isSvn = false;
+                            if (full.IndexOf(".svn", StringComparison.OrdinalIgnoreCase) >= 0)
+                                isSvn = SvnPathUtils.IsInsideSvnAdminDir(full);
+                            if (!isSvn)
+                                workingBytes += fi.Length;
+                        }
+                    }
+                    catch { }
+
+                    if ((++fileCount & 0x1F) == 0)
+                        token.ThrowIfCancellationRequested();
+                }
+
+                return (SvnPathUtils.FormatBytes(workingBytes), SvnPathUtils.FormatBytes(totalBytes));
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { return ("Size unknown", "Size unknown"); }
         }
 
         public async Task<(string WorkingSize, string TotalSize)> GetSizesWithCacheAsync(
@@ -511,6 +596,17 @@ namespace SVN.Core
                 {
                     return (entry.working, entry.total);
                 }
+            }
+
+            // POPRAWKA: w trakcie commita / update nie skanuj dysku, zwroc cache albo "..."
+            if (SvnRunner.ActiveOperationsCount > 0)
+            {
+                lock (_sizeCacheLock)
+                {
+                    if (_sizeCache.TryGetValue(cacheKey, out var cached))
+                        return (cached.working, cached.total);
+                }
+                return ("...", "...");
             }
 
             string wcRoot = await GetWorkingCopyRootAsync(path, token);
@@ -618,11 +714,20 @@ namespace SVN.Core
 
                 lock (_sizeCacheLock)
                 {
-                    var now = DateTime.UtcNow;
-                    var expiredKeys = _sizeCache.Where(kvp => (now - kvp.Value.time).TotalSeconds > 10)
-                        .Select(kvp => kvp.Key).ToList();
-                    foreach (var key in expiredKeys) _sizeCache.Remove(key);
-                    if (_sizeCache.TryGetValue(cacheKey, out var entry) && (now - entry.time).TotalSeconds < 10)
+                    // POPRAWKA: wczesniej czyszczenie przeterminowanych kluczy z ToList na kazdym BuildSnapshot.
+                    // Teraz max raz na 10 s, bez alokacji listy przy kazdym wywolaniu.
+                    long nowTick = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+                    if (nowTick - Interlocked.Read(ref _lastSizeCacheCleanupTick) > 10000)
+                    {
+                        Interlocked.Exchange(ref _lastSizeCacheCleanupTick, nowTick);
+                        var now = DateTime.UtcNow;
+                        var expiredKeys = _sizeCache.Where(kvp => (now - kvp.Value.time).TotalSeconds > 10)
+                            .Select(kvp => kvp.Key).ToList();
+                        foreach (var key in expiredKeys) _sizeCache.Remove(key);
+                    }
+
+                    var now2 = DateTime.UtcNow;
+                    if (_sizeCache.TryGetValue(cacheKey, out var entry) && (now2 - entry.time).TotalSeconds < 10)
                     {
                         cachedWorking = entry.working;
                         cachedTotal = entry.total;
@@ -734,21 +839,20 @@ namespace SVN.Core
         }
 
         private async Task FillHeavySnapshotDataAsync(
-            SVNProjectInfoSnapshot snapshot, string path, string cacheKey)
+    SVNProjectInfoSnapshot snapshot, string path, string cacheKey)
         {
+            // KRYTYCZNA POPRAWKA: Natychmiast przerwij, jeśli trwa jakakolwiek operacja SVN.
+            if (SvnRunner.ActiveOperationsCount > 0) return;
+
             try
             {
-                var remoteTask = SvnRunner.RunAsync(
-                    "info -r HEAD --show-item last-changed-revision",
-                    path);
-
+                var remoteTask = SvnRunner.RunAsync("info -r HEAD --show-item last-changed-revision", path);
                 string wcRoot = await GetWorkingCopyRootAsync(path).ConfigureAwait(false);
                 var sizeTask = GetSizesForNestedAsync(path, wcRoot);
                 var incompleteTask = CheckCheckoutIncompleteAsync(path);
 
                 string remoteRevRaw = null;
-                try { remoteRevRaw = await remoteTask.ConfigureAwait(false); }
-                catch { }
+                try { remoteRevRaw = await remoteTask.ConfigureAwait(false); } catch { }
 
                 var sizes = await sizeTask.ConfigureAwait(false);
                 bool incomplete = await incompleteTask.ConfigureAwait(false);
@@ -824,9 +928,9 @@ namespace SVN.Core
                 svnManager.CurrentSnapshot.WorkingCopySize,
                 svnManager.CurrentSnapshot.RepoTotalSize), "BeginCheckout");
 
-            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _monitorCts, null));
             var newMonitorCts = new CancellationTokenSource();
-            _monitorCts = newMonitorCts;
+            var oldMonitorCts = Interlocked.Exchange(ref _monitorCts, newMonitorCts);
+            SVNShared.CancelAndDisposeLater(oldMonitorCts);
 
             _ = RunSizeMonitor(workingDir, newMonitorCts.Token);
         }
@@ -838,8 +942,10 @@ namespace SVN.Core
 
         public void Dispose()
         {
-            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _monitorCts, null));
-            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _snapshotCts, null));
+            var oldMonitorCts = Interlocked.Exchange(ref _monitorCts, null);
+            SVNShared.CancelAndDisposeLater(oldMonitorCts);
+            var oldSnapshotCts = Interlocked.Exchange(ref _snapshotCts, null);
+            SVNShared.CancelAndDisposeLater(oldSnapshotCts);
         }
     }
 }

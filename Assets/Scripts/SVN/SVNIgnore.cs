@@ -20,10 +20,11 @@ namespace SVN.Core
         private static readonly object _regexCacheLock = new object();
         private float _lastDeletePropertyClickTime = -10f;
 
-        private static List<string> _cachedSvnRules;
-        private static DateTime _cachedSvnRulesAt = DateTime.MinValue;
+        private static readonly Dictionary<string,(DateTime time, List<string> rules)> _svnRulesCache =
+        new Dictionary<string, (DateTime, List<string>)>(StringComparer.OrdinalIgnoreCase);
         private static readonly object _svnRulesCacheLock = new object();
         private static readonly TimeSpan SvnRulesCacheTtl = TimeSpan.FromSeconds(30);
+        private string _cachedIgnoreRulesRoot;
 
         private static readonly char[] NewLineChars = new[] { '\n', '\r' };
 
@@ -44,19 +45,58 @@ namespace SVN.Core
         private bool EnsureRulesLoaded()
         {
             string root = svnManager?.WorkingDir;
-            if (string.IsNullOrEmpty(root))
+
+            if (string.IsNullOrWhiteSpace(root))
                 return false;
 
+            string rootKey;
+
+            try
+            {
+                rootKey = Path.GetFullPath(root)
+                    .Replace('\\', '/')
+                    .TrimEnd('/');
+            }
+            catch
+            {
+                return false;
+            }
+
             bool needsLoad;
-            lock (_cacheLock) { needsLoad = !_rulesLoadAttempted; }
+
+            lock (_cacheLock)
+            {
+                needsLoad =
+                    !_rulesLoadAttempted ||
+                    !string.Equals(
+                        _cachedIgnoreRulesRoot,
+                        rootKey,
+                        StringComparison.OrdinalIgnoreCase);
+            }
 
             if (needsLoad)
             {
-                try { LoadIgnoreRulesFromFile(root); }
-                catch (Exception ex) { SVNLogBridge.LogToOutput($"[SVN] EnsureRulesLoaded failed: {ex.Message}"); }
+                try
+                {
+                    LoadIgnoreRulesFromFile(rootKey);
+                }
+                catch (Exception ex)
+                {
+                    SVNLogBridge.LogToOutput(
+                        $"[SVN] EnsureRulesLoaded failed: {ex.Message}");
+                }
             }
 
-            lock (_cacheLock) { return _cachedIgnoreRules.Count > 0; }
+            lock (_cacheLock)
+            {
+                return
+                    _rulesLoadAttempted &&
+                    string.Equals(
+                        _cachedIgnoreRulesRoot,
+                        rootKey,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    _cachedIgnoreRules.Count > 0;
+            }
         }
 
         private bool TryEnterProcessing()
@@ -101,8 +141,7 @@ namespace SVN.Core
         {
             lock (_svnRulesCacheLock)
             {
-                _cachedSvnRules = null;
-                _cachedSvnRulesAt = DateTime.MinValue;
+                _svnRulesCache.Clear();
             }
         }
 
@@ -213,7 +252,8 @@ namespace SVN.Core
             return IsIgnoredByRules(Path.GetFileName(relativePath), relativePath, rulesCopy);
         }
 
-        public void FilterOutLocallyIgnored<T>(Dictionary<string, T> statusDict)
+        public void FilterOutLocallyIgnored(
+    Dictionary<string, SVNStatus.SvnChangeInfo> statusDict)
         {
             if (statusDict == null || statusDict.Count == 0)
                 return;
@@ -222,6 +262,7 @@ namespace SVN.Core
                 return;
 
             List<string> rulesSnapshot;
+
             lock (_cacheLock)
             {
                 if (_cachedIgnoreRules.Count == 0)
@@ -230,21 +271,67 @@ namespace SVN.Core
                 rulesSnapshot = new List<string>(_cachedIgnoreRules);
             }
 
-            var toRemove = new List<string>();
+            var toRemove = new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase);
 
-            foreach (var key in statusDict.Keys)
+            var ignoredDirectories = new List<string>();
+
+            foreach (var kvp in statusDict)
             {
-                if (string.IsNullOrWhiteSpace(key)) continue;
+                if (kvp.Value.Status != "?")
+                    continue;
 
-                string rel = key.Replace("\\", "/").TrimStart('/');
-                string name = Path.GetFileName(rel);
+                string relative = kvp.Key
+                    .Replace('\\', '/')
+                    .TrimStart('/');
 
-                if (IsIgnoredByRules(name, rel, rulesSnapshot))
-                    toRemove.Add(key);
+                if (string.IsNullOrWhiteSpace(relative))
+                    continue;
+
+                bool isDirectory = kvp.Value.Size == "DIR";
+
+                string name = Path.GetFileName(relative);
+
+                if (!IsIgnoredByRules(
+                    name,
+                    relative,
+                    rulesSnapshot,
+                    isDirectory))
+                {
+                    continue;
+                }
+
+                toRemove.Add(kvp.Key);
+
+                if (isDirectory)
+                    ignoredDirectories.Add(relative);
             }
 
-            foreach (var key in toRemove)
-                statusDict.Remove(key);
+            // Remove unversioned descendants of locally ignored directories.
+            foreach (var kvp in statusDict)
+            {
+                if (kvp.Value.Status != "?")
+                    continue;
+
+                string path = kvp.Key.Replace('\\', '/').TrimStart('/');
+
+                foreach (string ignoredDirectory in ignoredDirectories)
+                {
+                    if (path.Equals(
+                            ignoredDirectory,
+                            StringComparison.OrdinalIgnoreCase) ||
+                        path.StartsWith(
+                            ignoredDirectory + "/",
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        toRemove.Add(kvp.Key);
+                        break;
+                    }
+                }
+            }
+
+            foreach (string path in toRemove)
+                statusDict.Remove(path);
         }
 
         public void FilterOutLocallyIgnored(List<string> paths)
@@ -280,6 +367,7 @@ namespace SVN.Core
         public async Task<Dictionary<string, (string status, string size)>> GetIgnoredOnlyAsync(string workingDir, CancellationToken token = default)
         {
             workingDir = NormalizePath(workingDir);
+            LoadIgnoreRulesFromFile(workingDir);
             var ignoredDict = new Dictionary<string, (string status, string size)>(StringComparer.OrdinalIgnoreCase);
 
             string output = await SvnRunner.RunAsync("status --no-ignore", workingDir, false, token).ConfigureAwait(false);
@@ -667,42 +755,84 @@ namespace SVN.Core
             catch { }
         }
 
-        public async Task<List<string>> GetIgnoreRulesFromSvnAsync(string workingDir, CancellationToken token = default)
+        public async Task<List<string>> GetIgnoreRulesFromSvnAsync(
+    string workingDir,
+    CancellationToken token = default)
         {
-            List<string> cachedSnapshot = null;
-            lock (_svnRulesCacheLock)
+            if (string.IsNullOrWhiteSpace(workingDir))
+                return new List<string>();
+
+            string cacheKey;
+
+            try
             {
-                if (_cachedSvnRules != null && (DateTime.UtcNow - _cachedSvnRulesAt) < SvnRulesCacheTtl)
-                    cachedSnapshot = _cachedSvnRules;
+                cacheKey = Path.GetFullPath(workingDir)
+                    .Replace('\\', '/')
+                    .TrimEnd('/');
+            }
+            catch
+            {
+                return new List<string>();
             }
 
-            if (cachedSnapshot != null)
-                return new List<string>(cachedSnapshot);
+            lock (_svnRulesCacheLock)
+            {
+                if (_svnRulesCache.TryGetValue(cacheKey, out var cached) &&
+                    DateTime.UtcNow - cached.time < SvnRulesCacheTtl)
+                {
+                    return new List<string>(cached.rules);
+                }
+            }
 
             var rules = new List<string>();
 
             try
             {
-                string xmlOutput = await SvnRunner.RunAsync(
-                    "propget svn:global-ignores -R --xml .", workingDir, false, token).ConfigureAwait(false);
-                string xmlOutput2 = await SvnRunner.RunAsync(
-                    "propget svn:ignore -R --xml .", workingDir, false, token).ConfigureAwait(false);
+                string globalOutput = await SvnRunner.RunAsync(
+                    "propget svn:global-ignores -R --xml .",
+                    workingDir,
+                    false,
+                    token).ConfigureAwait(false);
 
-                CollectRulesFromPropgetXml(xmlOutput, rules);
-                CollectRulesFromPropgetXml(xmlOutput2, rules);
+                token.ThrowIfCancellationRequested();
+
+                string localOutput = await SvnRunner.RunAsync(
+                    "propget svn:ignore -R --xml .",
+                    workingDir,
+                    false,
+                    token).ConfigureAwait(false);
+
+                token.ThrowIfCancellationRequested();
+
+                CollectRulesFromPropgetXml(globalOutput, rules);
+                CollectRulesFromPropgetXml(localOutput, rules);
 
                 lock (_svnRulesCacheLock)
                 {
-                    _cachedSvnRules = new List<string>(rules);
-                    _cachedSvnRulesAt = DateTime.UtcNow;
+                    var expired = _svnRulesCache
+                        .Where(x => DateTime.UtcNow - x.Value.time >= SvnRulesCacheTtl)
+                        .Select(x => x.Key)
+                        .ToList();
+
+                    foreach (string key in expired)
+                        _svnRulesCache.Remove(key);
+
+                    _svnRulesCache[cacheKey] = (
+                        DateTime.UtcNow,
+                        new List<string>(rules));
                 }
             }
-            catch (Exception e)
+            catch (OperationCanceledException)
             {
-                SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN Ignore]</color> Error fetching rules: {e.Message}");
+                throw;
+            }
+            catch (Exception ex)
+            {
+                SVNLogBridge.LogToOutput(
+                    $"<color={SVNColors.Warning}>[SVN Ignore]</color> Error fetching rules: {ex.Message}");
             }
 
-            return rules;
+            return new List<string>(rules);
         }
 
         private static void CollectRulesFromPropgetXml(string xml, List<string> rules)
@@ -868,39 +998,77 @@ namespace SVN.Core
 
         public void LoadIgnoreRulesFromFile(string workingDir)
         {
+            if (string.IsNullOrWhiteSpace(workingDir))
+                return;
+
+            string root;
+
+            try
+            {
+                root = Path.GetFullPath(workingDir)
+                    .Replace('\\', '/')
+                    .TrimEnd('/');
+            }
+            catch (Exception ex)
+            {
+                SVNLogBridge.LogErrorToOutput(
+                    $"[SVN Ignore] Invalid working directory: {ex.Message}");
+
+                return;
+            }
+
+            string ignoreFilePath = Path.Combine(root, ".svnignore");
+
             lock (_cacheLock)
             {
                 _cachedIgnoreRules.Clear();
-                _rulesLoadAttempted = true;   // FIX: mark attempt (prevents retry storms)
 
-                string ignoreFilePath = Path.Combine(workingDir, ".svnignore");
+                _rulesLoadAttempted = true;
+                _cachedIgnoreRulesRoot = root;
 
-                if (File.Exists(ignoreFilePath))
+                if (!File.Exists(ignoreFilePath))
                 {
-                    try
+                    SVNLogBridge.LogToOutput(
+                        $"<color={SVNColors.Warning}>[SVN]</color> .svnignore file not found at: {ignoreFilePath}");
+
+                    PostUI(() => UpdateStatusInUI(
+                        $"<color={SVNColors.Warning}>Not found:</color> .svnignore file does not exist."));
+
+                    return;
+                }
+
+                try
+                {
+                    foreach (string line in File.ReadLines(ignoreFilePath))
                     {
-                        foreach (var line in File.ReadLines(ignoreFilePath))
+                        string trimmed = line.Trim();
+
+                        if (string.IsNullOrWhiteSpace(trimmed) ||
+                            trimmed.StartsWith("#"))
                         {
-                            string trimmed = line.Trim();
-                            if (!string.IsNullOrEmpty(trimmed) && !trimmed.StartsWith("#") && !_cachedIgnoreRules.Contains(trimmed))
-                            {
-                                _cachedIgnoreRules.Add(trimmed);
-                            }
+                            continue;
                         }
 
-                        int count = _cachedIgnoreRules.Count;
-                        SVNLogBridge.LogToOutput($"<color={SVNColors.Header}>[SVN]</color> Loaded {count} rules from: {ignoreFilePath}");
+                        if (!_cachedIgnoreRules.Contains(
+                            trimmed,
+                            StringComparer.OrdinalIgnoreCase))
+                        {
+                            _cachedIgnoreRules.Add(trimmed);
+                        }
                     }
-                    catch (Exception e)
-                    {
-                        SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN]</color> File read error: {e.Message}");
-                        PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Error:</color> Could not read .svnignore file."));
-                    }
+
+                    SVNLogBridge.LogToOutput(
+                        $"<color={SVNColors.Header}>[SVN]</color> Loaded {_cachedIgnoreRules.Count} rules from: {ignoreFilePath}");
                 }
-                else
+                catch (Exception ex)
                 {
-                    SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN]</color> .svnignore file not found at: {ignoreFilePath}");
-                    PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Not found:</color> .svnignore file does not exist."));
+                    _cachedIgnoreRules.Clear();
+
+                    SVNLogBridge.LogToOutput(
+                        $"<color={SVNColors.Warning}>[SVN]</color> File read error: {ex.Message}");
+
+                    PostUI(() => UpdateStatusInUI(
+                        $"<color={SVNColors.Warning}>Error:</color> Could not read .svnignore file."));
                 }
             }
         }
@@ -1017,8 +1185,25 @@ namespace SVN.Core
 
                 if (matches && isDirectoryOnly && isDirectory == false)
                 {
-                    bool isDescendant = relPath.StartsWith(rule + "/", StringComparison.OrdinalIgnoreCase);
-                    if (!isDescendant)
+                    // FIX: plik jest ignorowany, gdy KTORYKOLWIEK katalog nadrzedny
+                    // pasuje do reguly katalogowej, a nie tylko gdy sciezka
+                    // zaczyna sie od reguly od roota.
+                    // Przyklad: Plugins/P/Intermediate/Build/Win64/plik.dll
+                    // dla reguly "Intermediate/" wczesniej zwracalo false.
+                    bool ancestorMatches = false;
+                    int idx = relPath.Length;
+
+                    while ((idx = relPath.LastIndexOf('/', idx - 1)) > 0)
+                    {
+                        string parent = relPath.Substring(0, idx);
+                        if (MatchesRule(rule, parent, Path.GetFileName(parent), mustBeRoot))
+                        {
+                            ancestorMatches = true;
+                            break;
+                        }
+                    }
+
+                    if (!ancestorMatches)
                         matches = false;
                 }
 
@@ -1031,59 +1216,125 @@ namespace SVN.Core
             return finalDecision;
         }
 
-        private static bool MatchesRule(string rule, string relPath, string name, bool mustBeRoot)
+        private static bool MatchesRule(
+            string rule,
+            string relPath,
+            string name,
+            bool mustBeRoot)
         {
+            if (string.IsNullOrWhiteSpace(rule) ||
+                string.IsNullOrWhiteSpace(relPath))
+            {
+                return false;
+            }
+
+            rule = rule.Replace('\\', '/').Trim('/');
+            relPath = relPath.Replace('\\', '/').Trim('/');
+
             bool hasSlash = rule.Contains("/");
             bool hasWildcard = rule.Contains("*") || rule.Contains("?");
 
-            if (!hasSlash && !mustBeRoot && !hasWildcard)
+            // Root-anchored rules are evaluated from the working-copy root.
+            if (mustBeRoot)
             {
-                foreach (var seg in relPath.Split('/'))
+                if (!hasWildcard)
                 {
-                    if (seg.Equals(rule, StringComparison.OrdinalIgnoreCase))
-                        return true;
+                    return relPath.Equals(
+                               rule,
+                               StringComparison.OrdinalIgnoreCase) ||
+                           relPath.StartsWith(
+                               rule + "/",
+                               StringComparison.OrdinalIgnoreCase);
                 }
-                return false;
-            }
 
-            if (!hasSlash && !mustBeRoot && hasWildcard)
-            {
-                if (IsMatch(name, rule)) return true;
-                foreach (var seg in relPath.Split('/'))
-                {
-                    if (IsMatch(seg, rule)) return true;
-                }
-                return false;
-            }
+                if (!hasSlash)
+                    return IsMatch(relPath, rule);
 
-            if (hasSlash && !hasWildcard)
-            {
-                if (relPath.Equals(rule, StringComparison.OrdinalIgnoreCase)) return true;
-                if (relPath.StartsWith(rule + "/", StringComparison.OrdinalIgnoreCase)) return true;
-                return false;
-            }
+                if (IsMatch(relPath, rule))
+                    return true;
 
-            if (hasWildcard)
-            {
-                if (IsMatch(relPath, rule)) return true;
-
-                if (rule.EndsWith("/**"))
+                if (rule.EndsWith("/**", StringComparison.Ordinal))
                 {
                     string head = rule.Substring(0, rule.Length - 3);
-                    if (!string.IsNullOrEmpty(head))
+
+                    if (!string.IsNullOrEmpty(head) &&
+                        (relPath.Equals(head, StringComparison.OrdinalIgnoreCase) ||
+                         relPath.StartsWith(head + "/", StringComparison.OrdinalIgnoreCase)))
                     {
-                        if (relPath.Equals(head, StringComparison.OrdinalIgnoreCase)) return true;
-                        if (relPath.StartsWith(head + "/", StringComparison.OrdinalIgnoreCase)) return true;
+                        return true;
                     }
                 }
 
-                int idx = relPath.Length;
-                while ((idx = relPath.LastIndexOf('/', idx - 1)) > 0)
-                {
-                    string prefix = relPath.Substring(0, idx);
-                    if (IsMatch(prefix, rule)) return true;
-                }
                 return false;
+            }
+
+            // Simple name: match any path segment.
+            if (!hasSlash && !hasWildcard)
+            {
+                foreach (string segment in relPath.Split('/'))
+                {
+                    if (segment.Equals(
+                        rule,
+                        StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            // Wildcard without slash: match filename or any segment.
+            if (!hasSlash && hasWildcard)
+            {
+                if (IsMatch(name, rule))
+                    return true;
+
+                foreach (string segment in relPath.Split('/'))
+                {
+                    if (IsMatch(segment, rule))
+                        return true;
+                }
+
+                return false;
+            }
+
+            // Exact relative path or directory and its descendants.
+            if (!hasWildcard)
+            {
+                return relPath.Equals(
+                           rule,
+                           StringComparison.OrdinalIgnoreCase) ||
+                       relPath.StartsWith(
+                           rule + "/",
+                           StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Relative wildcard pattern.
+            if (IsMatch(relPath, rule))
+                return true;
+
+            if (rule.EndsWith("/**", StringComparison.Ordinal))
+            {
+                string head = rule.Substring(0, rule.Length - 3);
+
+                if (!string.IsNullOrEmpty(head) &&
+                    (relPath.Equals(head, StringComparison.OrdinalIgnoreCase) ||
+                     relPath.StartsWith(head + "/", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+
+            // Also test parent paths for directory-pattern matches.
+            int index = relPath.Length;
+
+            while ((index = relPath.LastIndexOf('/', index - 1)) > 0)
+            {
+                string prefix = relPath.Substring(0, index);
+
+                if (IsMatch(prefix, rule))
+                    return true;
             }
 
             return false;

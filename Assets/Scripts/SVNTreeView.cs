@@ -10,13 +10,22 @@ public class SvnTreeView : MonoBehaviour
     public GameObject linePrefab;
     public bool isCommitView;
 
-    [SerializeField] private int itemsPerFrame = 4;
+    // POPRAWKA 1: Zwiększono z 4 do 50 (lub 100). 
+    // Dzięki temu rozwijanie dużych folderów trwa ułamek sekundy, 
+    // uniemożliwiając przypadkowe przerwanie przez kliknięcie.
+    [SerializeField] private int itemsPerFrame = 50;
 
     private List<SvnLineController> _pool = new List<SvnLineController>();
-
     private int _currentVisibleCount = 0;
-
     private Coroutine _refreshCoroutine;
+
+    private ScrollRect _scrollRect;
+    private static readonly WaitForEndOfFrame _endOfFrameWait = new WaitForEndOfFrame();
+
+    private void Awake()
+    {
+        _scrollRect = GetComponent<ScrollRect>();
+    }
 
     public void RefreshUI(List<SvnTreeElement> elements, SVNStatus manager)
     {
@@ -24,15 +33,20 @@ public class SvnTreeView : MonoBehaviour
         {
             StopCoroutine(_refreshCoroutine);
             _refreshCoroutine = null;
-        }
 
-        for (int i = 0; i < _pool.Count; i++)
-        {
-            var ctrl = _pool[i];
-            if (ctrl != null && ctrl.gameObject.activeSelf)
-                ctrl.gameObject.SetActive(false);
+            // POPRAWKA 2: Zabezpieczenie przed przerwaniem w połowie.
+            // Jeśli stara korutyna została zabita, elementy w puli powyżej nowego 
+            // zakresu mogą być nadal aktywne ze starymi danymi. Dezaktywujemy 
+            // tylko ten "ogon", co jest bezpieczne i nie resetuje pozycji scrolla.
+            int newCount = elements != null ? elements.Count : 0;
+            for (int i = newCount; i < _pool.Count; i++)
+            {
+                if (_pool[i] != null && _pool[i].gameObject.activeSelf)
+                {
+                    _pool[i].gameObject.SetActive(false);
+                }
+            }
         }
-        _currentVisibleCount = 0;
 
         if (linePrefab == null)
         {
@@ -40,22 +54,33 @@ public class SvnTreeView : MonoBehaviour
             return;
         }
 
-        if (elements == null) return;
+        if (elements == null || elements.Count == 0)
+        {
+            ClearView();
+            return;
+        }
 
         _refreshCoroutine = StartCoroutine(RefreshUIRoutine(elements, manager));
     }
 
     private IEnumerator RefreshUIRoutine(List<SvnTreeElement> elements, SVNStatus manager)
     {
-        var elementsSnapshot = new List<SvnTreeElement>(elements);
+        // 1. ZAPISZ POZYCJĘ SCROLLA
+        Vector2 savedScrollPosition = Vector2.zero;
+        if (_scrollRect != null && _scrollRect.content != null)
+        {
+            savedScrollPosition = _scrollRect.content.anchoredPosition;
+        }
 
         int processedInThisFrame = 0;
         int poolIndex = 0;
         int perFrame = Math.Max(1, itemsPerFrame);
+        int elementsCount = elements.Count;
 
-        for (int i = 0; i < elementsSnapshot.Count; i++)
+        // 2. AKTYWUJ I AKTUALIZUJ ELEMENTY (NIE WYŁĄCZAJ ICH WCZEŚNIEJ!)
+        for (int i = 0; i < elementsCount; i++)
         {
-            var element = elementsSnapshot[i];
+            var element = elements[i];
             if (element == null || !element.IsVisible) continue;
 
             var controller = GetOrCreateControllerByIndex(poolIndex);
@@ -78,8 +103,7 @@ public class SvnTreeView : MonoBehaviour
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogError(
-                    $"[SvnTreeView] Setup failed for '{element.FullPath}': {ex.Message}");
+                SVNLogBridge.LogError($"[SvnTreeView] Setup failed for '{element.FullPath}': {ex.Message}");
             }
 
             poolIndex++;
@@ -94,13 +118,31 @@ public class SvnTreeView : MonoBehaviour
 
         _currentVisibleCount = poolIndex;
 
-        for (int i = poolIndex; i < _pool.Count; i++)
+        // 3. DEZAKTYWUJ TYLKO NADMIAROWE ELEMENTY (NA SAMYM KOŃCU!)
+        int currentPoolCount = _pool.Count;
+        for (int i = poolIndex; i < currentPoolCount; i++)
         {
             var ctrl = _pool[i];
             if (ctrl != null && ctrl.gameObject.activeSelf)
             {
                 ctrl.gameObject.SetActive(false);
             }
+        }
+
+        // 4. WYMUŚ PRZELICZENIE LAYOUTU
+        if (_scrollRect != null && _scrollRect.content != null)
+        {
+            LayoutRebuilder.ForceRebuildLayoutImmediate(_scrollRect.content);
+            Canvas.ForceUpdateCanvases();
+        }
+
+        // 5. ZACZEKAJ NA STABILIZACJĘ I PRZYWRÓĆ POZYCJĘ
+        yield return null;
+        yield return _endOfFrameWait;
+
+        if (_scrollRect != null && _scrollRect.content != null)
+        {
+            _scrollRect.content.anchoredPosition = savedScrollPosition;
         }
 
         _refreshCoroutine = null;
@@ -115,8 +157,7 @@ public class SvnTreeView : MonoBehaviour
 
             if (ctrl == null)
             {
-                SVNLogBridge.LogError(
-                    "[SvnTreeView] linePrefab has no SvnLineController component!");
+                SVNLogBridge.LogError("[SvnTreeView] linePrefab has no SvnLineController component!");
                 if (newObj != null) Destroy(newObj);
                 return null;
             }
@@ -137,10 +178,31 @@ public class SvnTreeView : MonoBehaviour
 
         _currentVisibleCount = 0;
 
-        foreach (var ctrl in _pool)
+        int poolCount = _pool.Count;
+        for (int i = 0; i < poolCount; i++)
         {
+            var ctrl = _pool[i];
             if (ctrl != null && ctrl.gameObject.activeSelf)
                 ctrl.gameObject.SetActive(false);
+        }
+
+        TrimPool();
+    }
+
+    private void TrimPool()
+    {
+        int keepCount = Math.Max(50, _currentVisibleCount + 50);
+
+        if (_pool.Count > keepCount)
+        {
+            for (int i = _pool.Count - 1; i >= keepCount; i--)
+            {
+                if (_pool[i] != null)
+                {
+                    Destroy(_pool[i].gameObject);
+                }
+                _pool.RemoveAt(i);
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using TMPro;
 using UnityEngine;
 using UnityEngine.Events;
@@ -7,15 +8,18 @@ using UnityEngine.UI;
 using SVN.Core;
 
 /// <summary>
-/// Wiersz panelu PROTECTED – dokładnie cztery przyciski:
-///   Lock / Unlock / Locked    – toggle stanu locka
-///   Unprotect / Publish / Finish – zależnie od stanu ochrony
-///   Cancel / Restore          – anulowanie pending / przywracanie ochrony
-///   Explorer                  – Eksplorator Windows z zaznaczonym plikiem
+/// Wiersz panelu PROTECTED.
 ///
-/// Zgodne z dokumentacją: przyciski zmieniają etykietę i akcję w zależności
-/// od ProtectionInfo.State i LockOwner. Po każdej akcji emitowane jest
-/// zdarzenie ActionCompleted, aby panel mógł odświeżyć wiersze.
+/// === FIX P1 (ActionCompleted): delegate Func<string,string,Task>. Panel
+/// await-uje handler w SVN, refresh jest PO zakończeniu (jeden raz).
+/// ActionCompleted emitowany dopiero po await — event = "operacja skończona",
+/// nie "kliknięto".
+///
+/// === FIX P2 (WireButtons): listener podłączany ZAWSZE — bez warunku na
+/// interactable/activeSelf. Interactable kontroluje czy klik działa, ale
+/// listener musi istnieć żeby UpdateInfo mógł później uaktywnić przycisk
+/// (np. gdy cudzy lock zniknął — state zmienia się w PROTECTED, przycisk
+/// staje się interactable, ale listener już istnieje).
 /// </summary>
 public class ProtectedRowController : MonoBehaviour
 {
@@ -48,10 +52,10 @@ public class ProtectedRowController : MonoBehaviour
     [SerializeField] private Color lockedColor = new Color(1f, 0.55f, 0.15f, 0.18f);
 
     private SVNFileProtection.ProtectionInfo _info;
-    private Action<string, string> _unlockAction;
-    private Action<string, string> _lockAction;
-    private Action<string, string> _unprotectAction;
-    private Action<string, string> _revertAction;
+    private Func<string, string, Task> _unlockAction;
+    private Func<string, string, Task> _lockAction;
+    private Func<string, string, Task> _unprotectAction;
+    private Func<string, string, Task> _revertAction;
     private TMP_Text _logArea;
 
     private Dictionary<Button, SVNHoverHandler> _hoverCache;
@@ -60,6 +64,8 @@ public class ProtectedRowController : MonoBehaviour
     private UnityAction _onUnprotectClick;
     private UnityAction _onRevertClick;
     private UnityAction _onExplorerClick;
+
+    private bool _buttonsWired;
 
     private void Awake()
     {
@@ -85,26 +91,23 @@ public class ProtectedRowController : MonoBehaviour
 
     private void OnDestroy()
     {
-        EnsureHandlers();
         RemoveListeners();
         ActionCompleted = null;
     }
 
+    // === FIX P2: bezwarunkowe podłączanie listenerów. `interactable` i
+    // `activeSelf` decydują o dostępności, nie o istnieniu obsługi kliknięcia.
     private void WireButtons()
     {
         EnsureHandlers();
+        if (_buttonsWired) return;
 
-        if (lockButton != null && lockButton.gameObject.activeSelf && lockButton.interactable)
-            lockButton.onClick.AddListener(_onLockClick);
+        if (lockButton != null) lockButton.onClick.AddListener(_onLockClick);
+        if (unprotectButton != null) unprotectButton.onClick.AddListener(_onUnprotectClick);
+        if (revertButton != null) revertButton.onClick.AddListener(_onRevertClick);
+        if (explorerButton != null) explorerButton.onClick.AddListener(_onExplorerClick);
 
-        if (unprotectButton != null)
-            unprotectButton.onClick.AddListener(_onUnprotectClick);
-
-        if (revertButton != null)
-            revertButton.onClick.AddListener(_onRevertClick);
-
-        if (explorerButton != null)
-            explorerButton.onClick.AddListener(_onExplorerClick);
+        _buttonsWired = true;
     }
 
     private void RemoveListeners()
@@ -122,18 +125,20 @@ public class ProtectedRowController : MonoBehaviour
 
         if (explorerButton != null && _onExplorerClick != null)
             explorerButton.onClick.RemoveListener(_onExplorerClick);
+
+        _buttonsWired = false;
     }
 
+    // === FIX P1: Func<string,string,Task> — panel await-uje handler SVN.
     public void Setup(
-    SVNFileProtection.ProtectionInfo info,
-    Action<string, string> unlockAction,
-    Action<string, string> lockAction,
-    Action<string, string> unprotectAction,
-    Action<string, string> revertAction,
-    TMP_Text logArea)
+        SVNFileProtection.ProtectionInfo info,
+        Func<string, string, Task> unlockAction,
+        Func<string, string, Task> lockAction,
+        Func<string, string, Task> unprotectAction,
+        Func<string, string, Task> revertAction,
+        TMP_Text logArea)
     {
         EnsureHandlers();
-        RemoveListeners();
 
         _info = info;
         _unlockAction = unlockAction;
@@ -142,10 +147,12 @@ public class ProtectedRowController : MonoBehaviour
         _revertAction = revertAction;
         _logArea = logArea;
 
+        // WireButtons idempotentne (sprawdza _buttonsWired).
+        WireButtons();
+
         try
         {
             Render();
-            WireButtons();
         }
         catch (Exception ex)
         {
@@ -168,7 +175,7 @@ public class ProtectedRowController : MonoBehaviour
         bool pendingRem = _info.State == SVNFileProtection.ProtectionState.PendingRemoval;
         bool hasLock = !string.IsNullOrWhiteSpace(_info.LockOwner);
 
-        // ---- Status label ----
+        // Status label
         if (stateLabel != null)
         {
             if (protectedFile && _info.LockIsMine)
@@ -183,11 +190,8 @@ public class ProtectedRowController : MonoBehaviour
                 stateLabel.text = "<color=#FFA500><b>[PENDING-]</b></color>";
         }
 
-        // ---- Path label ----
-        if (pathLabel != null)
-            pathLabel.text = _info.Path;
+        if (pathLabel != null) pathLabel.text = _info.Path;
 
-        // ---- Lock owner label ----
         if (lockOwnerLabel != null)
         {
             if (_info.LockIsMine) lockOwnerLabel.text = "lock: you";
@@ -197,7 +201,7 @@ public class ProtectedRowController : MonoBehaviour
             else lockOwnerLabel.text = "removal not committed yet";
         }
 
-        // ---- Lock button ----
+        // Lock button
         var lockText = lockButtonLabel != null ? lockButtonLabel : lockButton?.GetComponentInChildren<TMP_Text>(true);
         if (lockButton != null)
         {
@@ -210,14 +214,14 @@ public class ProtectedRowController : MonoBehaviour
                 lockButton.gameObject.SetActive(true);
                 lockButton.interactable = true;
                 if (lockText != null) lockText.text = unlockLabelText;
-                BindHover(lockButton, "Release your lock. File returns to read-only after Update.");
+                BindHover(lockButton, "Release your lock.");
             }
             else if (hasLock)
             {
                 lockButton.gameObject.SetActive(true);
                 lockButton.interactable = false;
                 if (lockText != null) lockText.text = lockedLabelText;
-                BindHover(lockButton, $"Locked by {_info.LockOwner}. Steal/break is available in the LOCKS panel.");
+                BindHover(lockButton, $"Locked by {_info.LockOwner}. Steal in LOCKS panel.");
             }
             else
             {
@@ -228,31 +232,28 @@ public class ProtectedRowController : MonoBehaviour
             }
         }
 
-        // ---- Unprotect / Publish / Finish button ----
+        // Unprotect / Publish / Finish
         var unprotectText = unprotectButtonLabel != null ? unprotectButtonLabel : unprotectButton?.GetComponentInChildren<TMP_Text>(true);
         if (unprotectButton != null)
         {
-            // NOWE: obcy lock → moduł i tak zwróci BLOCKED (polityka: nie ruszamy
-            // pliku, na którym ktoś aktywnie pracuje). Przycisk komunikuje to
-            // PRZED kliknięciem, zamiast klikać się w nic:
             bool foreignLock = hasLock && !_info.LockIsMine;
 
             unprotectButton.gameObject.SetActive(true);
             unprotectButton.interactable = !foreignLock;
 
             string blockedNote = foreignLock
-                ? $" [BLOCKED: locked by {_info.LockOwner} — steal/break the lock in the LOCKS panel first]"
+                ? $" [BLOCKED: locked by {_info.LockOwner} — steal first]"
                 : "";
 
             if (pendingAdd)
             {
                 if (unprotectText != null) unprotectText.text = "Publish";
-                BindHover(unprotectButton, "Commit the protection (retry)." + blockedNote);
+                BindHover(unprotectButton, "Commit protection (retry)." + blockedNote);
             }
             else if (pendingRem)
             {
                 if (unprotectText != null) unprotectText.text = "Finish";
-                BindHover(unprotectButton, "Commit the removal (retry)." + blockedNote);
+                BindHover(unprotectButton, "Commit removal (retry)." + blockedNote);
             }
             else
             {
@@ -261,7 +262,7 @@ public class ProtectedRowController : MonoBehaviour
             }
         }
 
-        // ---- Cancel / Restore button ----
+        // Cancel / Restore
         var revertText = revertButtonLabel != null ? revertButtonLabel : revertButton?.GetComponentInChildren<TMP_Text>(true);
         if (revertButton != null)
         {
@@ -274,50 +275,70 @@ public class ProtectedRowController : MonoBehaviour
                 revertText.text = pendingRem ? "Restore" : "Cancel";
 
             BindHover(revertButton, revertActive
-                ? (pendingRem ? "svn revert — bring the protection back." : "svn revert — cancel the unpublished protection.")
+                ? (pendingRem ? "Restore protection from BASE." : "Cancel unpublished protection.")
                 : "Nothing to cancel.");
         }
 
-        // ---- Explorer ----
         if (explorerButton != null)
-            BindHover(explorerButton, "Open file location in Windows Explorer.");
+            BindHover(explorerButton, "Open in Explorer.");
 
-        // ---- Row background ----
         if (rowBackground != null)
             rowBackground.color = hasLock ? lockedColor : baseColor;
     }
 
-    private void OnLockClick()
+    // === FIX P1: async void z await. ActionCompleted emitowane PO zakończeniu
+    // operacji (a nie natychmiast po kliknięciu).
+    private async void OnLockClick()
     {
         if (_info == null) return;
 
-        if (_info.LockIsMine)
-            _unlockAction?.Invoke(_info.Path, _info.LockOwner);
-        else
-            _lockAction?.Invoke(_info.Path, _info.LockOwner);
+        try
+        {
+            if (_info.LockIsMine)
+            {
+                if (_unlockAction != null) await _unlockAction(_info.Path, _info.LockOwner);
+            }
+            else
+            {
+                if (_lockAction != null) await _lockAction(_info.Path, _info.LockOwner);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.LogError($"[ProtectedRow] Lock action failed for '{_info?.Path}': {ex}");
+        }
 
         ActionCompleted?.Invoke();
     }
 
-    private void OnUnprotectClick()
+    private async void OnUnprotectClick()
     {
         if (_info == null) return;
 
-        // W zależności od stanu:
-        // PendingAdd → ProtectFiles (retry publish)
-        // PendingRemoval → UnprotectFiles (retry finish)
-        // Protected → UnprotectFiles
-        _unprotectAction?.Invoke(_info.Path, _info.LockOwner);
+        try
+        {
+            if (_unprotectAction != null) await _unprotectAction(_info.Path, _info.LockOwner);
+        }
+        catch (Exception ex)
+        {
+            Debug.LogError($"[ProtectedRow] Unprotect action failed for '{_info?.Path}': {ex}");
+        }
 
         ActionCompleted?.Invoke();
     }
 
-    private void OnRevertClick()
+    private async void OnRevertClick()
     {
         if (_info == null) return;
 
-        // Cancel/Restore – svn revert:
-        _revertAction?.Invoke(_info.Path, _info.LockOwner);
+        try
+        {
+            if (_revertAction != null) await _revertAction(_info.Path, _info.LockOwner);
+        }
+        catch (Exception ex)
+        {
+            Debug.LogError($"[ProtectedRow] Revert action failed for '{_info?.Path}': {ex}");
+        }
 
         ActionCompleted?.Invoke();
     }
@@ -328,8 +349,6 @@ public class ProtectedRowController : MonoBehaviour
 
         try
         {
-            // System działa na '/' (svn), ale explorer.exe /select, chce '\' —
-            // z '/' parser Explorera otwiera folder domyślny (Desktop):
             string abs = MakeAbsolutePath(_info.Path).Replace('/', '\\');
 
             if (System.IO.File.Exists(abs))
@@ -343,7 +362,7 @@ public class ProtectedRowController : MonoBehaviour
             if (!string.IsNullOrEmpty(dir) && System.IO.Directory.Exists(dir))
             {
                 System.Diagnostics.Process.Start("explorer.exe", $"\"{dir}\"");
-                LogToPanel($"Explorer: file missing locally — opened parent folder: {_info.Path}");
+                LogToPanel($"Explorer: file missing locally — opened parent: {_info.Path}");
                 return;
             }
 

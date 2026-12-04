@@ -2,6 +2,7 @@ using SVN.Core;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -42,6 +43,9 @@ public class SvnLineController : MonoBehaviour
     private const float DoubleClickThreshold = 0.3f;
     private CancellationTokenSource _destroyCts;
     private int _commitBusy;
+
+    // FIX: strażnik przed rekurencją Toggle -> UpdateParent -> Toggle -> ...
+    private bool _isApplyingToggle;
 
     private CanvasGroup _canvasGroup;
 
@@ -270,7 +274,12 @@ public class SvnLineController : MonoBehaviour
 
         selectionToggle.onValueChanged.RemoveListener(_onToggleChangedDelegate);
 
-        bool canCheck = _element.IsCheckable;
+        // FIX: ? musi być zaznaczalne, inaczej Add Selected nigdy go nie zobaczy.
+        // IsCheckable może wykluczać ?, bo ? nie jest committable,
+        // ale do Add musi być checkable. Dotyczy pliku ? i folderu ?.
+        // Zaznaczenie folderu ? w Add Selected oznacza "dodaj jego dzieci",
+        // bo SVNAdd sam rozwija folder ze świeżego statusu.
+        bool canCheck = _element.IsCheckable || _element.Status == "?";
         selectionToggle.interactable = canCheck;
 
         if (!canCheck && _element.IsChecked)
@@ -284,24 +293,141 @@ public class SvnLineController : MonoBehaviour
         selectionToggle.onValueChanged.AddListener(_onToggleChangedDelegate);
     }
 
+    // FIX: to jest główny fix "1 plik -> 413".
+    // Wcześniej: plik -> UpdateParentSelection() -> rodzic IsChecked=true -> rodzic propaguje w dół -> rodzeństwo true.
+    // Teraz: nie wołamy ToggleChildrenSelection() ani UpdateParentSelection() z SVNStatus w ogóle.
+    // Propagacja jest tu, lokalnie, na GetCurrentData():
+    // - plik: tylko ten plik. Rodzic = true TYLKO jak wszystkie potomki true, inaczej false (partial).
+    // - folder kliknięty przez użytkownika: folder + całe poddrzewo = val (to jedyny poprawny przypadek "folder = wszystko").
+    // - nigdy nie ruszamy rodzeństwa.
     private void OnToggleChanged(bool val)
     {
-        _element.IsChecked = val;
+        if (_isApplyingToggle) return;
+        if (_element == null) return;
 
-        if (nameText != null)
-            nameText.alpha = val ? 1f : 0.6f;
-
-        if (_svnStatus == null) return;
-
-        if (_element.IsFolder)
+        _isApplyingToggle = true;
+        try
         {
-            _svnStatus.ToggleChildrenSelection(_element, val);
-        }
-        else
-        {
-            _svnStatus.UpdateParentSelection(_element.FullPath);
+            _element.IsChecked = val;
+
+            if (nameText != null)
+                nameText.alpha = val ? 1f : 0.6f;
+
+            if (_svnStatus == null) return;
+
+            var all = _svnStatus.GetCurrentData();
+            if (all == null || all.Count == 0)
+            {
+                // Fallback: jak nie ma danych, to stare zachowanie, żeby się nie wysypać
+                if (_element.IsFolder)
+                    _svnStatus.ToggleChildrenSelection(_element, val);
+                _svnStatus.UpdateParentSelection(_element.FullPath);
+                _svnStatus.NotifySelectionChanged();
+                return;
+            }
+
+            // GetCurrentData() może zwrócić kopię - zsynchronizuj odpowiednik _element w tej liście,
+            // bo to tę listę czyta SVNCommit jako Selected.
+            string myPath = NormalizePath(_element.FullPath);
+            var counterpart = all.FirstOrDefault(e => e != null && NormalizePath(e.FullPath) == myPath);
+            if (counterpart != null && !ReferenceEquals(counterpart, _element))
+                counterpart.IsChecked = val;
+
+            if (_element.IsFolder)
+            {
+                // Tylko świadomy klik folderu zaznacza całe poddrzewo
+                SetDescendantsChecked(all, myPath, val);
+            }
+
+            // Rodzice: tylko w górę, nigdy w dół
+            UpdateParentsCorrect(all, myPath);
+
             _svnStatus.NotifySelectionChanged();
         }
+        finally
+        {
+            _isApplyingToggle = false;
+        }
+    }
+
+    private static void SetDescendantsChecked(List<SvnTreeElement> all, string folderPath, bool val)
+    {
+        if (all == null || string.IsNullOrEmpty(folderPath)) return;
+        string prefix = folderPath + "/";
+        foreach (var e in all)
+        {
+            if (e == null) continue;
+            string p = NormalizePath(e.FullPath);
+            if (p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                e.IsChecked = val;
+        }
+    }
+
+    private static void UpdateParentsCorrect(List<SvnTreeElement> all, string changedPath)
+    {
+        if (all == null || string.IsNullOrEmpty(changedPath)) return;
+
+        string currentPath = changedPath;
+        int lastSlash;
+
+        // Wędrujemy w górę drzewa, odcinając ostatni segment ścieżki
+        while ((lastSlash = currentPath.LastIndexOf('/')) > 0)
+        {
+            string parentPath = currentPath.Substring(0, lastSlash);
+            if (IsRootElement(parentPath)) break;
+
+            // 1. Znajdź rodzica (zakładamy, że FullPath jest już znormalizowane do '/')
+            SvnTreeElement parent = null;
+            foreach (var e in all)
+            {
+                if (e != null && e.FullPath == parentPath)
+                {
+                    parent = e;
+                    break;
+                }
+            }
+
+            if (parent == null) break;
+
+            // 2. Policz zaznaczone i wszystkie "możliwe do zaznaczenia" elementy podrzędne
+            string prefix = parentPath + "/";
+            int checkedCount = 0;
+            int totalCheckableDescendants = 0;
+
+            foreach (var e in all)
+            {
+                if (e == null) continue;
+
+                // Szybkie sprawdzenie prefiksu (bez alokacji nowych stringów)
+                if (e.FullPath.Length > prefix.Length &&
+                    e.FullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Uwzględniamy tylko te, które faktycznie mogą być zaznaczone
+                    if (e.IsCheckable || e.Status == "?")
+                    {
+                        totalCheckableDescendants++;
+                        if (e.IsChecked)
+                        {
+                            checkedCount++;
+                        }
+                    }
+                }
+            }
+
+            // 3. Ustaw stan rodzica: zaznaczony TYLKO jeśli WSZYSTKIE możliwe do zaznaczenia dzieci są zaznaczone
+            if (totalCheckableDescendants > 0)
+            {
+                parent.IsChecked = (checkedCount == totalCheckableDescendants);
+            }
+
+            currentPath = parentPath;
+        }
+    }
+
+    private static string NormalizePath(string p)
+    {
+        if (string.IsNullOrWhiteSpace(p)) return "";
+        return p.Replace('\\', '/').Trim().Trim('/');
     }
 
     private void SetupFullRowButton()
@@ -361,7 +487,26 @@ public class SvnLineController : MonoBehaviour
         bool isMissingOrDeleted = status == "!" || status == "D";
         bool hasChanges = !string.IsNullOrEmpty(status) && status != " ";
 
-        if (_element.IsFolder || !hasChanges)
+        // FIX: folder ? nie może robić early return tylko do Explorera.
+        // Musi pokazać Add, bo inaczej nie da się dodać nowego katalogu z wiersza
+        // i nie da się dodać go przez Add Selected, gdy to katalog jest zaznaczony.
+        if (_element.IsFolder)
+        {
+            if (explorerBtn != null)
+            {
+                ActivateButton(explorerBtn, () =>
+                {
+                    SVNManager.Instance?.GetModule<SVNExternal>()?.OpenInExplorerAndSelect(_element.FullPath);
+                }, "Open location in Windows Explorer.");
+            }
+
+            if (isUnversioned && addBtn != null)
+                ActivateButton(addBtn, () => SVNManager.Instance?.GetModule<SVNAdd>()?.AddSingleItem(_element), "Add this unversioned folder to SVN control.");
+
+            return;
+        }
+
+        if (!hasChanges)
         {
             if (explorerBtn != null)
             {

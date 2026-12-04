@@ -560,29 +560,37 @@ namespace SVN.Core
                 EmitSegment(current, accumulator, accumulatorLock, onSegment, isStderr);
         }
 
-        /// <summary>
-        /// Pomocnik: wyemituj segment z `current` do callbacku i do akumulatora.
-        /// Wołane przez terminator ('\r' lub '\n') oraz na końcu strumienia.
-        /// </summary>
         private static void EmitSegment(
-            StringBuilder current,
-            StringBuilder accumulator,
-            object accumulatorLock,
-            Action<string> onSegment,
-            bool isStderr)
+     StringBuilder current,
+     StringBuilder accumulator,
+     object accumulatorLock,
+     Action<string> onSegment,
+     bool isStderr)
         {
             if (current.Length == 0) return;
 
             string segment = current.ToString();
             current.Clear();
 
-            if (isStderr && IsSshBannerNoise(segment))
+            if (isStderr && IsSshBannerNoise(segment)) return;
+
+            // Kropki postepu: tylko do callbacku, nigdy do akumulatora.
+            // Inaczej akumulator rosnie jak O(N^2) dla N kropek.
+            if (IsTransmittingProgress(segment))
+            {
+                onSegment?.Invoke(segment);
                 return;
+            }
 
             onSegment?.Invoke(segment);
 
             lock (accumulatorLock)
                 accumulator.AppendLine(segment);
+        }
+
+        private static bool IsTransmittingProgress(string s)
+        {
+            return s != null && s.StartsWith("Transmitting file data", StringComparison.Ordinal);
         }
 
         #endregion
@@ -694,16 +702,24 @@ namespace SVN.Core
 
             lock (_infoCacheLock)
             {
-                // === FIX (memory leak): lazy cleanup wygasłych wpisów przy przekroczeniu progu.
+                // OPTIMIZACJA: Lazy cleanup bez alokacji LINQ (zero GC spike)
                 if (_infoCache.Count > 32)
                 {
-                    var expired = _infoCache
-                        .Where(kv => DateTime.UtcNow - kv.Value.time >= InfoCacheDuration)
-                        .Select(kv => kv.Key)
-                        .ToList();
+                    var now = DateTime.UtcNow;
+                    var keysToRemove = new List<string>();
 
-                    foreach (var key in expired)
+                    foreach (var kvp in _infoCache)
+                    {
+                        if (now - kvp.Value.time >= InfoCacheDuration)
+                        {
+                            keysToRemove.Add(kvp.Key);
+                        }
+                    }
+
+                    foreach (var key in keysToRemove)
+                    {
                         _infoCache.Remove(key);
+                    }
                 }
 
                 if (_infoCache.TryGetValue(cleanWd, out var cached) && DateTime.UtcNow - cached.time < InfoCacheDuration)
@@ -1036,16 +1052,8 @@ namespace SVN.Core
             return $"{dblSByte:0.##}{Suffix[i]}";
         }
 
-        /// <summary>
-        /// Zbiór ścieżek (root-relatywnych, '/') z property svn:needs-lock
-        /// w working copy. Lokalne (bez serwera); widzi także NIEZACOMMITOWANE
-        /// propset/propdel (czyta stan WC, nie HEAD). Klucze są normalizowane
-        /// do postaci root-relatywnej niezależnie od formy ścieżek w XML.
-        /// Brak '*' w argumentach — bezpieczne przy kliencie globującym argv
-        /// (root cause "Models" — patrz SVNFileProtection, FIX 7).
-        /// </summary>
         public static async Task<HashSet<string>> GetProtectedPathsAsync(
-            string workingDir, CancellationToken token = default)
+     string workingDir, CancellationToken token = default)
         {
             var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (string.IsNullOrWhiteSpace(workingDir)) return set;
@@ -1058,18 +1066,24 @@ namespace SVN.Core
 
             try
             {
-                var doc = XDocument.Parse(xml);
-                foreach (var t in doc.Descendants("target"))
+                // OPTYMALIZACJA: XmlReader zamiast XDocument dla zerowego obciążenia pamięci przy dużych XML-ach
+                using var stringReader = new StringReader(xml);
+                using var reader = System.Xml.XmlReader.Create(stringReader);
+
+                while (reader.Read())
                 {
-                    string p = CleanSvnPath((string)t.Attribute("path"));
-                    if (string.IsNullOrWhiteSpace(p)) continue;
+                    if (reader.NodeType == System.Xml.XmlNodeType.Element && reader.Name == "target")
+                    {
+                        string p = reader.GetAttribute("path");
+                        if (string.IsNullOrWhiteSpace(p)) continue;
 
-                    string norm = p.Replace('\\', '/');
-                    if (wd.Length > 0 && norm.StartsWith(wd + "/", StringComparison.OrdinalIgnoreCase))
-                        norm = norm.Substring(wd.Length + 1);   // absolutna → root-relatywna
+                        string norm = p.Replace('\\', '/');
+                        if (wd.Length > 0 && norm.StartsWith(wd + "/", StringComparison.OrdinalIgnoreCase))
+                            norm = norm.Substring(wd.Length + 1);
 
-                    if (!string.IsNullOrWhiteSpace(norm))
-                        set.Add(norm);
+                        if (!string.IsNullOrWhiteSpace(norm))
+                            set.Add(norm);
+                    }
                 }
             }
             catch (Exception ex)
@@ -1081,8 +1095,8 @@ namespace SVN.Core
         }
 
         public static async Task<Dictionary<string, (string status, string size)>> GetFullStatusDictionaryAsync(
-            string workingDir,
-            bool includeIgnored = true)
+    string workingDir,
+    bool includeIgnored = true)
         {
             if (string.IsNullOrWhiteSpace(workingDir))
                 throw new ArgumentException("Working directory cannot be null or empty.", nameof(workingDir));
@@ -1120,7 +1134,8 @@ namespace SVN.Core
                 string pathPart = line.Substring(8).TrimStart();
                 if (string.IsNullOrWhiteSpace(pathPart)) continue;
 
-                string rawPath = new string(pathPart.Where(c => !char.IsControl(c) && c != '\t' && c != '\u00A0').ToArray()).Trim();
+                // OPTIMIZACJA: Szybkie czyszczenie bez alokacji pamięci (zero GC)
+                string rawPath = pathPart.Trim('\t', ' ', '\u00A0', '\r', '\n');
                 if (string.IsNullOrWhiteSpace(rawPath)) continue;
 
                 string cleanPath = rawPath.Replace('\\', '/').Trim('/');
@@ -1228,8 +1243,13 @@ namespace SVN.Core
         {
             if (string.IsNullOrEmpty(path)) return "";
 
-            string p = new string(path.Where(c => !char.IsControl(c)).ToArray());
-            p = p.Replace('\\', '/').Trim(' ', '"', '/');
+            var sb = new System.Text.StringBuilder(path.Length);
+            foreach (char c in path)
+            {
+                if (!char.IsControl(c)) sb.Append(c);
+            }
+
+            string p = sb.ToString().Replace('\\', '/').Trim(' ', '"', '/');
 
             if (p.StartsWith("./")) p = p.Substring(2);
 

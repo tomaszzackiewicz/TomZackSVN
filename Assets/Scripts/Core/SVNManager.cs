@@ -87,16 +87,16 @@ namespace SVN.Core
         public string SshOptions { get => sshOptions; set => sshOptions = value; }
 
         // ===================================================================
-        //  MARKER: przerwany update (persistent, per working dir)
+        //  MARKER: interrupted update (persistent, per working dir)
         //
-        //  Po restarcie apki user musi wiedzieć, że WC jest w mixed revision
-        //  i wymaga dokończenia. Marker żyje w PlayerPrefs pod kluczem
-        //  znormalizowanego workingDir.
+        //  After app restart, the user must know that the WC is in a mixed 
+        //  revision state and requires completion. The marker lives in 
+        //  PlayerPrefs under the normalized workingDir key.
         // ===================================================================
 
         /// <summary>
-        /// Powód ostatniego przerwanego update (jeśli jest). Ustawiane przez
-        /// LoadProjectCore przy ładowaniu projektu. Null gdy brak markera.
+        /// Reason for the last interrupted update (if any). Set by LoadProjectCore 
+        /// when loading a project. Null if no marker exists.
         /// </summary>
         public string UpdateInterruptedReason { get; private set; }
 
@@ -107,10 +107,10 @@ namespace SVN.Core
         }
 
         /// <summary>
-        /// Zapisz stan PRZED startem update. Payload zawiera pre-update rewizję
-        /// WC — potrzebną do renderu przy interrupted (svn client może częściowo
-        /// bumpnąć wc.db w trakcie transferu, więc svn info po cancelu zwraca
-        /// nowszą rev niż faktyczny stan WC).
+        /// Save state BEFORE starting an update. Payload contains the pre-update 
+        /// WC revision, needed for rendering during interrupted states (svn client 
+        /// may partially bump wc.db during transfer, so svn info after cancel 
+        /// returns a newer rev than the actual WC state).
         /// </summary>
         public void MarkUpdateRunning()
         {
@@ -125,14 +125,13 @@ namespace SVN.Core
         }
 
         /// <summary>
-        /// Zapisz że update zakończył się porażką / cancel.
+        /// Save that the update ended in failure or was canceled.
         /// </summary>
         public void MarkUpdateInterrupted(string reason)
         {
             if (string.IsNullOrWhiteSpace(WorkingDir)) return;
             try
             {
-                // Zachowaj pre-update rewizję z markera "running" (jeśli był).
                 string preRev = "";
                 string existing = PlayerPrefs.GetString(UpdateInterruptedKey(WorkingDir), "");
                 if (existing.StartsWith("running|", StringComparison.Ordinal))
@@ -150,7 +149,7 @@ namespace SVN.Core
         }
 
         /// <summary>
-        /// Wyczyść marker po udanym update. Nic do dokończenia.
+        /// Clear the marker after a successful update. Nothing left to complete.
         /// </summary>
         public void ClearUpdateInterrupted()
         {
@@ -165,11 +164,6 @@ namespace SVN.Core
             UpdateInterruptedReason = null;
         }
 
-        /// <summary>
-        /// Zwraca powód przerwanego update. "running" z poprzedniej sesji
-        /// interpretujemy jako "interrupted" — jeśli apka działa, "running"
-        /// byłoby już zastąpione. Zwraca null gdy brak markera.
-        /// </summary>
         public string GetUpdateInterruptedReason(string workingDir)
         {
             if (string.IsNullOrWhiteSpace(workingDir)) return null;
@@ -180,14 +174,15 @@ namespace SVN.Core
                 if (string.IsNullOrEmpty(raw)) return null;
 
                 if (raw.StartsWith("running|", StringComparison.Ordinal))
-                    return "Poprzednia sesja została przerwana w trakcie update'u.";
+                    return "Previous session was interrupted during update.";
 
                 if (raw.StartsWith("interrupted|", StringComparison.Ordinal))
                 {
-                    string[] parts = raw.Split('|');
+                    // FIX: Limit 4 ensures the third '|' and all subsequent ones remain part of the last element (reason)
+                    string[] parts = raw.Split(new[] { '|' }, 4);
                     string reason = parts.Length >= 3 ? parts[2] : "";
                     return string.IsNullOrWhiteSpace(reason)
-                        ? "Poprzedni update został przerwany."
+                        ? "Previous update was interrupted."
                         : reason;
                 }
             }
@@ -196,11 +191,6 @@ namespace SVN.Core
             return null;
         }
 
-        /// <summary>
-        /// Pre-update rewizja WC zapisana razem z markerem. Używana do wyświetlenia
-        /// WŁAŚCIWEJ rev przy interrupted — svn klient mógł częściowo zaktualizować
-        /// wc.db w trakcie transferu, więc svn info zwraca 186 mimo że WC jest mixed.
-        /// </summary>
         public string GetUpdateInterruptedPreRev(string workingDir)
         {
             if (string.IsNullOrWhiteSpace(workingDir)) return null;
@@ -215,7 +205,8 @@ namespace SVN.Core
 
                 if (raw.StartsWith("interrupted|", StringComparison.Ordinal))
                 {
-                    string[] parts = raw.Split('|');
+                    // FIX: Limit 4 protects against incorrect parsing if the path or message contains a '|' character
+                    string[] parts = raw.Split(new[] { '|' }, 4);
                     return parts.Length >= 4 ? parts[3] : null;
                 }
             }
@@ -225,11 +216,10 @@ namespace SVN.Core
         }
 
         /// <summary>
-        /// Jeśli istnieje marker przerwanego update'u, nadpisz CurrentSnapshot.Revision
-        /// wartością preRev z markera. 'svn info' po częściowym bumpie wc.db zwraca
-        /// wyższą rewizję niż faktyczna, ostatnia KOMPLETNA (np. 191 zamiast 190).
-        /// Zwraca true jeśli snapshot został faktycznie zmodyfikowany — przydatne do
-        /// decyzji o re-renderze bara.
+        /// If an interrupted update marker exists, overwrite CurrentSnapshot.Revision 
+        /// with the preRev from the marker. 'svn info' after a partial wc.db bump 
+        /// returns a higher revision than the actual last COMPLETE one.
+        /// Returns true if the snapshot was actually modified.
         /// </summary>
         public bool ApplyInterruptedRevisionCorrection()
         {
@@ -488,8 +478,8 @@ namespace SVN.Core
                 Directory.Exists(Path.Combine(pausedCheckoutPath, ".svn")))
             {
                 SVNLogBridge.LogToOutput(
-                    $"<color=yellow>[SVN] Wykryto wstrzymany checkout: {pausedCheckoutPath}. " +
-                    "Dokończ go w panelu Checkout → Resume.</color>");
+                    $"<color=yellow>[SVN] Detected paused checkout: {pausedCheckoutPath}. " +
+                    "Complete it in the Checkout → Resume panel.</color>");
             }
 
             bool svnOk = await VerifySvnClientInstalledAsync();
@@ -533,10 +523,10 @@ namespace SVN.Core
         public enum SettingsSource { None, Settings, Checkout, Load }
 
         /// <summary>
-        /// JEDYNY punkt synchronizacji danych połączenia (URL / katalog / klucz SSH).
-        /// null = "nie zmieniaj tej wartości". SetTextWithoutNotify = brak pętli
-        /// zdarzeń i brak skoku kursora w polu-źródle. Zapis przez debounce.
-        /// Zmiana URL-a unieważnia cache filtrów RepoBrowsera (cache per-URL).
+        /// SINGLE point of connection data synchronization (URL / dir / SSH key).
+        /// null = "do not change this value". SetTextWithoutNotify = no event loops 
+        /// and no cursor jumping in the source field. Saved via debounce.
+        /// Changing the URL invalidates the RepoBrowser path cache (cache is per-URL).
         /// </summary>
         public void SynchronizeConnectionSettings(
             SettingsSource source,
@@ -675,7 +665,7 @@ namespace SVN.Core
                 return false;
             }
 
-            // === SEKCJA 1: mutacje pamięci pod lockiem, żadnego UI/Enqueue. ===
+            // === SECTION 1: memory mutations under lock, no UI/Enqueue. ===
             await _managerLock.EnterWriteAsync(_lifetimeCts.Token);
             try
             {
@@ -717,25 +707,21 @@ namespace SVN.Core
                 _managerLock.ExitWrite();
             }
 
-            // === Marker przerwanego update: sprawdź po załadowaniu projektu.
-            // Jeśli w poprzedniej sesji update padł/przerwano — user musi wiedzieć.
+            // === Interrupted update marker: check after loading project.
             string interruptedReason = GetUpdateInterruptedReason(WorkingDir);
             UpdateInterruptedReason = interruptedReason;
 
             if (!string.IsNullOrEmpty(interruptedReason))
             {
                 SVNLogBridge.LogToOutput(
-                    "<color=#FFAA00><b>[SVN]</b></color> Ostatni update tego projektu został przerwany:\n" +
+                    "<color=#FFAA00><b>[SVN]</b></color> The last update for this project was interrupted:\n" +
                     $"  <color=#FFAA00>{interruptedReason}</color>\n" +
-                    "  → Uruchom <b>Update</b> ponownie, żeby dokończyć (svn sam dokończy brakujące pliki).");
+                    "  → Run <b>Update</b> again to complete it (svn will finish missing files automatically).");
 
-                // Snapshot może tu jeszcze nie istnieć — to OK, korektę zrobią
-                // InitializeActiveProject / UpdateStatus po ShowProjectInfo.
-                // Jeśli jednak istnieje (hot-reload / re-load projektu), wyrównaj teraz.
                 ApplyInterruptedRevisionCorrection();
             }
 
-            // === SEKCJA 2: UI + Enqueue poza lockiem. ===
+            // === SECTION 2: UI + Enqueue outside the lock. ===
             var barModule = GetModule<SVNBar>();
             barModule?.SetLoadingContent(project.projectName ?? "Project");
 
@@ -766,7 +752,7 @@ namespace SVN.Core
                 statusModule?.ClearCurrentData();
             });
 
-            // === SEKCJA 3: inicjalizacja. ===
+            // === SECTION 3: initialization. ===
             if (Directory.Exists(WorkingDir))
             {
                 await InitializeActiveProject(project);
@@ -788,10 +774,9 @@ namespace SVN.Core
                 await barModule.ShowProjectInfo(project, WorkingDir);
                 if (this == null) return;
 
-                // === FIX: po przerwanym update'cie ShowProjectInfo mógł ustawić
-                // rewizję z 'svn info' (napompowaną po częściowym bumpie wc.db,
-                // np. 191 zamiast realnego 190). Wyrównaj do preRev z markera
-                // i przerenderuj snapshot.
+                // === FIX: after an interrupted update, ShowProjectInfo might have set 
+                // the revision from 'svn info' (bumped after partial wc.db update). 
+                // Align to preRev from marker and re-render snapshot.
                 if (ApplyInterruptedRevisionCorrection())
                 {
                     UnityMainThreadDispatcher.Enqueue(() =>
@@ -849,16 +834,6 @@ namespace SVN.Core
                     SVNLogBridge.LogErrorToOutput($"[SVN Init] Safety-net refresh failed: {ex.Message}");
                 }
             });
-
-            //var repoBrowser = GetModule<SVNRepoBrowser>();
-            //if (repoBrowser != null)
-            //{
-            //    _ = repoBrowser.LoadInitialTreeAsync().ContinueWith(t =>
-            //    {
-            //        if (t.IsFaulted)
-            //            SVNLogBridge.LogError($"[Init] Repo Browser load failed: {t.Exception?.InnerException?.Message}");
-            //    }, TaskScheduler.Default);
-            //}
         }
 
         private async Task TryAutoSwitchToTrunkAsync()
@@ -1041,13 +1016,15 @@ namespace SVN.Core
 
                                 if (token.IsCancellationRequested || IsUpdateRunning) return;
 
-                                CurrentSnapshot.WorkingCopySize = sizes.WorkingSize;
-                                CurrentSnapshot.RepoTotalSize = sizes.TotalSize;
-
+                                // FIX: Safe, atomic snapshot update exclusively on the main thread
                                 UnityMainThreadDispatcher.Enqueue(() =>
                                 {
                                     if (this == null || CurrentSnapshot == null) return;
                                     if (IsUpdateRunning) return;
+
+                                    CurrentSnapshot.WorkingCopySize = sizes.WorkingSize;
+                                    CurrentSnapshot.RepoTotalSize = sizes.TotalSize;
+
                                     bar.RenderSnapshot(CurrentSnapshot);
                                 });
                             }
@@ -1070,10 +1047,8 @@ namespace SVN.Core
             {
                 await barModule.ShowProjectInfo(CurrentProject, WorkingDir, isRefreshing: false);
 
-                // === FIX: ShowProjectInfo ustawił snapshot z 'svn info' (np. 191
-                // po częściowym bumpie wc.db). Przy przerwanym update'cie musimy
-                // pokazać preRev z markera (190). Bez tego każdy RefreshStatus
-                // przywracał "napompowaną" wartość.
+                // === FIX: ShowProjectInfo set snapshot from 'svn info'. During an 
+                // interrupted update, we must show preRev from the marker.
                 if (ApplyInterruptedRevisionCorrection())
                 {
                     UnityMainThreadDispatcher.Enqueue(() =>
@@ -1533,8 +1508,9 @@ namespace SVN.Core
                 _folderWatcher = new FileSystemWatcher(path)
                 {
                     IncludeSubdirectories = true,
-                    NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName,
-                    InternalBufferSize = 64 * 1024
+                    NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.DirectoryName,
+                    // OPTIMIZATION: 1 MB buffer instead of 64 KB to prevent overflows in large Unity projects
+                    InternalBufferSize = 1024 * 1024
                 };
 
                 _folderWatcher.Changed += OnDiskEvent;
@@ -1569,7 +1545,7 @@ namespace SVN.Core
                 };
 
                 _folderWatcher.EnableRaisingEvents = true;
-                SVNLogBridge.LogLine($"[SVN Watcher] Started watching: {path}");
+                SVNLogBridge.LogLine($"[SVN Watcher] Started watching: {path} (1MB buffer)");
             }
             catch (Exception ex)
             {
