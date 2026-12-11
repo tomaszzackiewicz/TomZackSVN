@@ -254,17 +254,6 @@ namespace SVN.Core
             {
                 if (!process.Start()) throw new Exception("Failed to start SVN process.");
 
-                // === FIX (cancel deadlock, KRYTYCZNE): Kill procesu na cancel.
-                //
-                // `Task.WhenAll` czeka na WSZYSTKIE taski. WaitForExitAsync rzuca OCE
-                // na cancel, ALE pumpy są zablokowane w stream.ReadAsync — to synchroniczny
-                // strumień Process (__ConsoleStream), nie obserwuje tokenu. Bez tego
-                // callbacka: WaitForExitAsync rzuca → WhenAll czeka na pumpy → pumpy
-                // czekają aż proces umrze → proces nie umiera, bo `catch` w którym jest
-                // Kill nigdy się nie wykona → DEADLOCK.
-                //
-                // Ten callback zabija proces NATYCHMIAST gdy token jest anulowany,
-                // co zamyka pipe i odblokowuje pumpy (ReadAsync zwraca 0/IOException).
                 using var killOnCancel = token.Register(() =>
                 {
                     try { SvnProcessTracker.Kill(process); } catch { }
@@ -306,7 +295,7 @@ namespace SVN.Core
             }
             catch (OperationCanceledException)
             {
-                SvnProcessTracker.Kill(process);   // idempotent — jeśli już ubity, no-op
+                SvnProcessTracker.Kill(process);
                 throw;
             }
             finally
@@ -332,13 +321,6 @@ namespace SVN.Core
                 IncrementOperations();
                 SVNLogBridge.LogToOutput($"[SVN QUEUE]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} Acquired: svn {safeArgs}");
 
-                // === FIX: było "throw new Exception("Working Directory is null!")" —
-                // blokowało operacje na URL-ach bez załadowanego projektu (np. blame
-                // po URL z listy rewizji przy braku working copy). svn z absolutnym
-                // URL działa z dowolnego CWD — fallback na katalog tymczasowy.
-                // IsNullOrWhiteSpace (zamiast IsNullOrEmpty) łapie też same-spacje,
-                // które przeszłyby przez stary check i wywaliły się dopiero głębiej
-                // w Path.GetFullPath.
                 if (string.IsNullOrWhiteSpace(workingDir))
                     workingDir = Path.GetTempPath();
 
@@ -346,8 +328,6 @@ namespace SVN.Core
                 if (!finalArgs.Contains("--non-interactive")) finalArgs.Add("--non-interactive");
                 if (!finalArgs.Contains("--trust-server-cert")) finalArgs.Add("--trust-server-cert");
 
-                // === RETRY: lock (max 1x, tylko retryOnLock)
-                //          + przejściowe błędy sieci (max 2x, tylko komendy bezpieczne)
                 const int MaxNetworkRetries = 2;
                 bool lockRetryUsed = false;
                 int netRetries = 0;
@@ -359,7 +339,6 @@ namespace SVN.Core
                     var (output, error, exitCode) = await ExecuteRawProcessAsync(finalArgs, workingDir, stdoutCb, stderrCb, token).ConfigureAwait(false);
 
                     if (exitCode == 0 && !string.IsNullOrWhiteSpace(error))
-                        // '\'→'/' — inaczej "\trunk" w warningu renderuje się jako TAB
                         SVNLogBridge.LogToOutput($"[SvnRunner]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} svn warning: {NormalizeForLog(error.Trim())}");
 
                     if (exitCode == 0)
@@ -368,11 +347,8 @@ namespace SVN.Core
                         return (output, error, exitCode);
                     }
 
-                    // ---------------- failure handling ----------------
-
                     bool isLockError = error.Contains("E155004") || error.Contains("is locked");
 
-                    // 1) Lock-retry — tylko raz, tylko gdy retryOnLock
                     if (isLockError && retryOnLock && !lockRetryUsed)
                     {
                         lockRetryUsed = true;
@@ -391,13 +367,11 @@ namespace SVN.Core
                         continue;
                     }
 
-                    // 2) Retry po przejściowym błędzie sieci (E210002 / reset / timeout).
-                    //    Update/switch są wznawialne — svn kontynuuje od miejsca awarii.
                     if (networkRetrySafe && netRetries < MaxNetworkRetries &&
                         !token.IsCancellationRequested && IsTransientNetworkError(error))
                     {
                         netRetries++;
-                        int delayMs = 2000 * netRetries;   // 2s, potem 4s
+                        int delayMs = 2000 * netRetries;
 
                         SVNLogBridge.LogToOutput(
                             $"<color=yellow><b>[SvnRunner]</b> Connection dropped — retry {netRetries}/{MaxNetworkRetries} in {delayMs / 1000}s" +
@@ -405,8 +379,6 @@ namespace SVN.Core
 
                         await Task.Delay(delayMs, token).ConfigureAwait(false);
 
-                        // przerwany update/switch potrafi zostawić blokadę WC —
-                        // cleanup przed wznowieniem (best-effort; nie blokuje retry)
                         if (write)
                         {
                             try
@@ -419,25 +391,17 @@ namespace SVN.Core
                         continue;
                     }
 
-                    // 3) Błąd twardy — error już bez banneru (filtrowany u źródła)
                     if (throwOnError)
                     {
                         string diagnostic = error.Contains("E170013") || error.Contains("can't connect") ? " [Connection/URL issue]" : error.Contains("E215004") ? " [Authorization/Password error]" : "";
 
-                        // zabezpieczenie przed pustym message (po filtrze banneru)
                         string errText = string.IsNullOrWhiteSpace(error) ? "(no error output)" : error;
 
-                        // '\'→'/' w exception message — normalizacja u źródła czyści
-                        // wszystkie miejsca wyświetlania (labels, GetShortError, result.error)
                         string fullError = $"SVN Error (Code {exitCode}): {NormalizeForLog(errText)}{diagnostic}";
 
                         SVNLogBridge.LogErrorToOutput(fullError);
 
-                        // === FIX (spójność): InvokeOnOperationError obsługuje
-                        // wielokrotnych subskrybentów z osobnym try/catch per handler
-                        // (GetInvocationList + iteracja). Inline `OnOperationError?.Invoke(...)`
-                        // przerywa łańcuch na PIERWSZYM rzucającym handlerze — reszta
-                        // subskrybentów nie dostaje powiadomienia o błędzie operacji SVN.
+
                         InvokeOnOperationError(fullError);
 
                         throw new Exception(fullError);
@@ -460,20 +424,6 @@ namespace SVN.Core
             }
         }
 
-        /// <summary>
-        /// === FIX (Windows CRLF): poprzednia wersja traktowała '\r' jako terminator
-        /// linii TYLKO dla callbacku — segment NIE trafiał do akumulatora (output).
-        /// Na Windows SVN pisze linie jako '\r\n', więc:
-        ///   - '\r' emitował linię tylko do callbacku,
-        ///   - '\n' był po nim konsumowany (skipNextLF),
-        ///   - akumulator (output/error) zostawał PUSTY.
-        /// Skutek: `RunAsync` zwracał "" mimo że svn coś wypisał → GetRepoUrlAsync
-        /// rzucał "Failed to retrieve repository URL" i cały LoadProject padał.
-        ///
-        /// Teraz: '\r' i '\n' OBA są terminatorami linii — segment idzie i do
-        /// callbacku, i do akumulatora. '\n' bezpośrednio po '\r' jest konsumowany
-        /// jako część tego samego CRLF.
-        /// </summary>
         private static async Task PumpStreamAsync(
             Stream stream,
             StringBuilder accumulator,
@@ -487,8 +437,7 @@ namespace SVN.Core
 
             long lastEmitTicks = DateTime.UtcNow.Ticks;
             long intervalTicks = TimeSpan.FromMilliseconds(300).Ticks;
-
-            // '\r' widziany na końcu bufora ma "zjeść" '\n' na początku następnego.
+.
             bool skipNextLF = false;
 
             while (true)
@@ -510,7 +459,6 @@ namespace SVN.Core
                 {
                     char c = (char)buffer[i];
 
-                    // Część CRLF: pomiń '\n' po '\r'
                     if (skipNextLF)
                     {
                         skipNextLF = false;
@@ -535,9 +483,6 @@ namespace SVN.Core
                     current.Append(c);
                 }
 
-                // Partial-emit: SVN wypchnął kropki progresu, ale bez '\n'.
-                // Co ~300 ms wysyłamy snapshot do callbacku — BEZ resetowania bufora
-                // i BEZ wpisu do akumulatora (to nie jest pełna linia).
                 if (!emittedTerminatedSegment && current.Length > 0)
                 {
                     long now = DateTime.UtcNow.Ticks;
@@ -555,7 +500,6 @@ namespace SVN.Core
                     lastEmitTicks = DateTime.UtcNow.Ticks;
             }
 
-            // Ostatni fragment bez terminatora (strumień zamknięty w trakcie linii)
             if (current.Length > 0)
                 EmitSegment(current, accumulator, accumulatorLock, onSegment, isStderr);
         }
@@ -574,8 +518,6 @@ namespace SVN.Core
 
             if (isStderr && IsSshBannerNoise(segment)) return;
 
-            // Kropki postepu: tylko do callbacku, nigdy do akumulatora.
-            // Inaczej akumulator rosnie jak O(N^2) dla N kropek.
             if (IsTransmittingProgress(segment))
             {
                 onSegment?.Invoke(segment);
@@ -642,7 +584,6 @@ namespace SVN.Core
         public static async Task<int> RunStreamedAsync(IEnumerable<string> args, string workingDirectory, Action<string> onOutput, CancellationToken token)
         {
             Action<string> stdout = (line) => onOutput?.Invoke(line);
-            // === FIX (display): jw.
             Action<string> stderr = (line) => onOutput?.Invoke($"<color=#FFAA00>{NormalizeForLog(line)}</color>");
 
             var result = await ExecuteSvnProcessAsync(args.ToList(), workingDirectory, false, stdout, stderr, false, "STREAMED", token).ConfigureAwait(false);
@@ -702,7 +643,6 @@ namespace SVN.Core
 
             lock (_infoCacheLock)
             {
-                // OPTIMIZACJA: Lazy cleanup bez alokacji LINQ (zero GC spike)
                 if (_infoCache.Count > 32)
                 {
                     var now = DateTime.UtcNow;
@@ -795,13 +735,11 @@ namespace SVN.Core
 
         #region === NEW: Network resilience (transient errors + SSH banner noise) ===
 
-        // Markery błędów przejściowych (transport/SSH). Świadomie BEZ E170013 —
-        // to zwykle trwały błąd konfiguracji URL, retry tylko opóźniłby komunikat.
         private static readonly string[] TransientNetworkMarkers =
         {
-    "E210002",                          // network connection closed unexpectedly
-    "E175002",                          // connection timed out
-    "E175012",                          // unable to connect to a repository
+    "E210002",
+    "E175002",
+    "E175012",
     "connection reset",
     "connection closed unexpectedly",
     "connection timed out",
@@ -818,8 +756,6 @@ namespace SVN.Core
             return false;
         }
 
-        // Frazy banneru SSH serwera — czysty szum w stderr, wycinany u źRÓDŁA,
-        // żeby nie trafiały do error string, exception message ani logów.
         private static readonly string[] BannerPhrases =
         {
     "restricted access system",
@@ -835,7 +771,6 @@ namespace SVN.Core
 
             string t = line.Trim();
 
-            // ściany '****' / '@@@@' — delimiter banneru (pojawia się też przy sukcesie)
             string compact = t.Replace(" ", "");
             if (compact.Length >= 8 && compact.All(c => c == '*' || c == '@'))
                 return true;
@@ -847,14 +782,6 @@ namespace SVN.Core
             return false;
         }
 
-        // Komendy bezpieczne do auto-retry po błędzie sieci:
-        // - read-only (restart nic nie psuje)
-        // - update/switch — svn WZNAWIA od miejsca awarii (pliki już pobrane
-        //   nie wracają, nie są wypisywane ponownie)
-        // Świadomie BEZ "commit" — zerwane połączenie w trakcie commitu zostawia
-        // niepewność, czy rewizja weszła; retry mógłby stworzyć DUPLIKAT rewizji.
-        // (Jeśli używacie checkout — można dopisać "checkout", "co" — svn checkout
-        // do istniejącego katalogu kontynuuje jak update.)
         private static readonly HashSet<string> NetworkRetrySafeCommands = new(StringComparer.OrdinalIgnoreCase)
 {
     "update", "up", "switch", "sw", "checkout"
@@ -1066,7 +993,6 @@ namespace SVN.Core
 
             try
             {
-                // OPTYMALIZACJA: XmlReader zamiast XDocument dla zerowego obciążenia pamięci przy dużych XML-ach
                 using var stringReader = new StringReader(xml);
                 using var reader = System.Xml.XmlReader.Create(stringReader);
 
@@ -1134,7 +1060,6 @@ namespace SVN.Core
                 string pathPart = line.Substring(8).TrimStart();
                 if (string.IsNullOrWhiteSpace(pathPart)) continue;
 
-                // OPTIMIZACJA: Szybkie czyszczenie bez alokacji pamięci (zero GC)
                 string rawPath = pathPart.Trim('\t', ' ', '\u00A0', '\r', '\n');
                 if (string.IsNullOrWhiteSpace(rawPath)) continue;
 
@@ -1268,30 +1193,11 @@ namespace SVN.Core
             return new string(path.Where(c => !char.IsControl(c) && c != '\u00A0' && c != '\u200B').ToArray()).Trim();
         }
 
-        /// <summary>
-        /// Normalizacja ścieżki — obsługuje DWA konteksty:
-        ///
-        ///  A) ścieżka z `svn status` (względna) — tylko czyści `\`→`/`, usuwa znaki
-        ///     kontrolne i wiodące `/`. NIE przycina segmentów `trunk/`/`branches/`/`tags/`
-        ///     bo one są REALNYMI folderami w working copy.
-        ///
-        ///  B) URL (svn+ssh://..., http://...) — przycina do pierwszego markera
-        ///     `/trunk/`, `/branches/`, `/tags/` żeby dostać ścieżkę repo-relative.
-        ///
-        /// === FIX (manglujący bug): poprzednia wersja używała `path.IndexOf("trunk/")`
-        /// dla KAŻDEJ ścieżki — plik/folder o nazwie `trunk` gdziekolwiek w drzewie
-        /// (np. `Assets/trunk/Foo.cs`) był cicho przycinany do `trunk/Foo.cs`. Skutek:
-        /// drzewo zmian pokazywało ścieżki, które nie istnieją na dysku (a refresh
-        /// gubił wpisy bo `File.Exists(workingDir + "/" + cleanPath)` zwracał false).
-        /// Teraz stripping markerów dotyczy TYLKO inputów URL-owych, a wewnątrz URL-i
-        /// szukamy markera jako PEŁNEGO segmentu (z wiodącym '/').
-        /// </summary>
         public static string SanitizeSvnPath(string path)
         {
             if (string.IsNullOrWhiteSpace(path))
                 return string.Empty;
 
-            // Sanityzacja: usuń znaki kontrolne i NBSP (mógł przyjść z svn output).
             path = new string(path
                 .Where(c => !char.IsControl(c) && c != '\u00A0')
                 .ToArray());
@@ -1300,21 +1206,13 @@ namespace SVN.Core
 
             if (path.Length == 0) return string.Empty;
 
-            // === Kontekst URL: tylko wtedy przycinamy trunk/branches/tags do granicy.
-            // Sprawdzenie "://" odróżnia URL od ścieżki względnej (Windows drive "C:"
-            // ma dwukropek, ale nie "://"; ścieżka absolutna "/trunk" też tego nie ma).
             bool looksLikeUrl = path.IndexOf("://", StringComparison.Ordinal) > 0;
 
             if (!looksLikeUrl)
             {
-                // Ścieżka względna z `svn status` (lub absolutna z dysku) — nie
-                // ruszamy segmentów. Tylko wiodący '/' (jeśli jest) na out.
                 return path.TrimStart('/');
             }
 
-            // URL — przycina do pierwszego markera struktury repo (jako PEŁNY segment).
-            // Bierzemy NAJWCZEŚNIEJSZE wystąpienie, żeby np.
-            // `/srv/svn/repos/x/branches/trunk-fix/...` nie łapał się fałszywie.
             string[] markers = { "/trunk/", "/branches/", "/tags/" };
 
             int cut = int.MaxValue;
@@ -1326,11 +1224,12 @@ namespace SVN.Core
             }
 
             if (cut != int.MaxValue)
-                return path.Substring(cut + 1);   // skip leading '/'
+                return path.Substring(cut + 1);
 
-            // URL bez markera struktury — zwróć znormalizowany URL (bez wiodącego '/').
             return path.TrimStart('/');
         }
+
+
         #endregion
 
         #region Binary-safe execution (raw byte streaming)
@@ -1389,12 +1288,6 @@ namespace SVN.Core
             }
         }
 
-        /// <summary>
-        /// === FIX (defensywny): kill procesu na cancel. CopyToAsync z tokenem
-        /// zwykle przerwie się sam, ale przy zablokowanym pipe (ssh backpressure,
-        /// wolny dysk) może to zająć sekundy — token.Register(Kill) zamyka pipe
-        /// natychmiast i odblokowuje CopyToAsync.
-        /// </summary>
         private static async Task<(int exitCode, string error)> ExecuteRawProcessToFileAsync(
             List<string> args, string workingDir, string destFilePath, CancellationToken token)
         {
@@ -1461,14 +1354,6 @@ namespace SVN.Core
         #endregion
 
 #if UNITY_EDITOR
-        /// <summary>
-        /// Reset stanu statycznych pól po przerwanym Play mode (Domain Reload wyłączony).
-        ///
-        /// === FIX (krytyczne, deadlock): _svnLock MUSI być zresetowany tak samo jak
-        /// _managerLock w SVNManager. Bez tego stop Play w trakcie aktywnego svn
-        /// command zostawiał semafory zajęte (task przerwany przed finally { ExitWrite }),
-        /// a następna sesja Play deadlockowała na pierwszym RunAsync.
-        /// </summary>
         public static void ResetStaticState()
         {
             lock (_infoCacheLock)
@@ -1486,7 +1371,6 @@ namespace SVN.Core
                 }
             }
 
-            // === FIX (deadlock): reset semaforów locka SvnRunner.
             _svnLock.ResetForEditorReload();
         }
 #endif

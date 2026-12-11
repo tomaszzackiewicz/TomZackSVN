@@ -89,6 +89,7 @@ namespace SVN.Core
         private static string _sizesCacheUrl = "";
         private static DateTime _sizesCacheTime = DateTime.MinValue;
         private static readonly TimeSpan SizesCacheTtl = TimeSpan.FromMinutes(10);
+        private static readonly object _sizesCacheLock = new object();
 
         // ===================================================================
         //  Progress UI
@@ -214,12 +215,23 @@ namespace SVN.Core
         //  Update-after-remote-check chaining (update ma priorytet)
         // ===================================================================
 
-        private async Task RunUpdateAfterRemoteCheckAsync(Task remoteCheck, string revision)
+        private async Task RunUpdateAfterRemoteCheckAsync(
+    Task remoteCheck,
+    string revision)
         {
-            try { await remoteCheck.ConfigureAwait(false); }
-            catch { /* swallowed on purpose — update ma priorytet */ }
+            try
+            {
+                await remoteCheck;
+            }
+            catch
+            {
+                // Update has priority over remote check.
+            }
 
-            await ExecuteUpdateCoreAsync(svnManager.WorkingDir, revision, _sessionId).ConfigureAwait(false);
+            await ExecuteUpdateCoreAsync(
+                svnManager.WorkingDir,
+                revision,
+                _sessionId);
         }
 
         private void CancelRemoteCheck()
@@ -333,7 +345,7 @@ namespace SVN.Core
 
                 svnManager.OperationInfo = NewOperationInfo(UpdatingMsg($"Running SVN {commandLabel}..."));
 
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                await svnManager.CancelBackgroundTasksAsync();
 
                 SVNLogBridge.LogToOutput("<b>[SVN]</b> Waiting for free SVN command queue...");
                 await SvnRunner.WaitForSemaphoreFreeAsync(token);
@@ -577,8 +589,15 @@ namespace SVN.Core
                 stopwatch.Stop();
                 svnManager.LastUpdateSucceeded = svnCommandCompleted;
 
-                if (!svnCommandCompleted) if (!svnCommandCompleted) svnManager.MarkUpdateInterrupted("Update canceled by user.");
-                else svnManager.ClearUpdateInterrupted();
+                if (!svnCommandCompleted)
+                {
+                    svnManager.MarkUpdateInterrupted(
+                        "Update canceled by user.");
+                }
+                else
+                {
+                    svnManager.ClearUpdateInterrupted();
+                }
 
                 svnManager.OperationInfo = NewOperationInfo(new SVNOperationInfo
                 {
@@ -634,8 +653,15 @@ namespace SVN.Core
                 }
 
                 svnManager.LastUpdateSucceeded = svnCommandCompleted;
-                if (!svnCommandCompleted) if (!svnCommandCompleted) svnManager.MarkUpdateInterrupted($"Update error: {ex.Message}");
-                else svnManager.ClearUpdateInterrupted();
+                if (!svnCommandCompleted)
+                {
+                    svnManager.MarkUpdateInterrupted(
+                        $"Update error: {ex.Message}");
+                }
+                else
+                {
+                    svnManager.ClearUpdateInterrupted();
+                }
 
                 svnManager.OperationInfo = NewOperationInfo(new SVNOperationInfo
                 {
@@ -682,91 +708,181 @@ namespace SVN.Core
         // ===================================================================
 
         private void OnSvnLiveLine(
-            string line, CancellationToken token, Guid session,
-            ref int uCount, ref int gCount, ref int aCount, ref int dCount, ref int cCount, ref int rCount,
-            ref int processed, int totalUpdates,
-            List<string> svnErrors, HashSet<string> seenErrors, List<string> deletedPaths)
+    string line,
+    CancellationToken token,
+    Guid session,
+    ref int uCount,
+    ref int gCount,
+    ref int aCount,
+    ref int dCount,
+    ref int cCount,
+    ref int rCount,
+    ref int processed,
+    int totalUpdates,
+    List<string> svnErrors,
+    HashSet<string> seenErrors,
+    List<string> deletedPaths)
         {
-            if (string.IsNullOrWhiteSpace(line)) return;
-            string trimmed = line.Trim();
-            if (trimmed.Length > 0 && trimmed.All(c => c == '@' || c == '*' || c == ' ')) return;
-            if (trimmed.StartsWith("*****") || trimmed.StartsWith("@@@@@")) return;
+            if (string.IsNullOrWhiteSpace(line))
+                return;
 
-            // Błędy — zbieramy i wyświetlamy na czerwono (NIE wycinamy)
+            // Preserve leading spaces because SVN uses two status columns.
+            string rawLine = line.TrimEnd('\r', '\n');
+            string trimmed = rawLine.Trim();
+
+            if (trimmed.Length > 0 &&
+                trimmed.All(c => c == '@' || c == '*' || c == ' '))
+                return;
+
+            if (trimmed.StartsWith("*****") ||
+                trimmed.StartsWith("@@@@@"))
+                return;
+
+            // ---------------------------------------------------------
+            // ERRORS
+            // ---------------------------------------------------------
+
             if (trimmed.StartsWith("[SVN ERROR]", StringComparison.Ordinal))
             {
                 string err = trimmed.Replace("[SVN ERROR]", "").Trim();
+
                 if (err.Length > 0 && seenErrors.Add(err))
                 {
                     svnErrors.Add(err);
-                    SVNLogBridge.LogToOutput($"<color=#B22222><b>[SVN ERROR]</b> {err}</color>");
+
+                    SVNLogBridge.LogToOutput(
+                        $"<color=#B22222><b>[SVN ERROR]</b> {err}</color>");
                 }
+
                 return;
             }
+
             if (trimmed.StartsWith("svn: ", StringComparison.Ordinal))
             {
                 string err = trimmed.Substring(5).Trim();
+
                 if (err.Length > 0 && seenErrors.Add(err))
                 {
                     svnErrors.Add(err);
-                    SVNLogBridge.LogToOutput($"<color=#B22222><b>[SVN ERROR]</b> {err}</color>");
+
+                    SVNLogBridge.LogToOutput(
+                        $"<color=#B22222><b>[SVN ERROR]</b> {err}</color>");
                 }
+
                 return;
             }
+
             if (trimmed.StartsWith("client_loop", StringComparison.Ordinal))
             {
                 if (seenErrors.Add(trimmed))
                 {
                     svnErrors.Add(trimmed);
-                    SVNLogBridge.LogToOutput($"<color=#B22222><b>[SVN ERROR]</b> {trimmed}</color>");
+
+                    SVNLogBridge.LogToOutput(
+                        $"<color=#B22222><b>[SVN ERROR]</b> {trimmed}</color>");
                 }
+
                 return;
             }
 
-            if (token.IsCancellationRequested) return;
-            if (session != _sessionId) return;
+            if (token.IsCancellationRequested)
+                return;
 
-            if (trimmed.StartsWith("Updating", StringComparison.Ordinal)) return;
-            if (trimmed.StartsWith("At revision", StringComparison.Ordinal)) return;
-            if (trimmed.StartsWith("Checked out revision", StringComparison.Ordinal)) return;
-            if (trimmed.StartsWith("Transmitting", StringComparison.Ordinal)) return;
-            if (trimmed.StartsWith("Fetching", StringComparison.Ordinal)) return;
-            if (trimmed.StartsWith("External", StringComparison.Ordinal)) return;
-            if (trimmed.StartsWith("Updated to revision", StringComparison.Ordinal)) return;
-            if (trimmed.StartsWith("Restored", StringComparison.Ordinal)) return;
-            if (trimmed.StartsWith("Summary of conflicts", StringComparison.Ordinal)) return;
-            if (trimmed.StartsWith("Text conflicts:", StringComparison.Ordinal)) return;
-            if (trimmed.StartsWith("Property conflicts:", StringComparison.Ordinal)) return;
-            if (trimmed.StartsWith("Tree conflicts:", StringComparison.Ordinal)) return;
+            if (session != _sessionId)
+                return;
+
+            // ---------------------------------------------------------
+            // INFORMATION LINES
+            // ---------------------------------------------------------
+
+            if (trimmed.StartsWith("Updating", StringComparison.Ordinal) ||
+                trimmed.StartsWith("At revision", StringComparison.Ordinal) ||
+                trimmed.StartsWith("Checked out revision", StringComparison.Ordinal) ||
+                trimmed.StartsWith("Transmitting", StringComparison.Ordinal) ||
+                trimmed.StartsWith("Fetching", StringComparison.Ordinal) ||
+                trimmed.StartsWith("External", StringComparison.Ordinal) ||
+                trimmed.StartsWith("Updated to revision", StringComparison.Ordinal) ||
+                trimmed.StartsWith("Restored", StringComparison.Ordinal) ||
+                trimmed.StartsWith("Summary of conflicts", StringComparison.Ordinal) ||
+                trimmed.StartsWith("Text conflicts:", StringComparison.Ordinal) ||
+                trimmed.StartsWith("Property conflicts:", StringComparison.Ordinal) ||
+                trimmed.StartsWith("Tree conflicts:", StringComparison.Ordinal))
+            {
+                return;
+            }
 
             if (trimmed.StartsWith("Skipped", StringComparison.Ordinal))
             {
-                SVNLogBridge.LogToOutput($"<color=yellow><b>[SVN]</b> {trimmed}</color>");
+                SVNLogBridge.LogToOutput(
+                    $"<color=yellow><b>[SVN]</b> {trimmed}</color>");
+
                 return;
             }
+
+            // ---------------------------------------------------------
+            // PROGRESS
+            // Preserve the original processed counting behavior.
+            // ---------------------------------------------------------
 
             processed++;
 
             string displayLine;
             string itemPath = null;
-            char contentStatus = trimmed.Length > 0 ? trimmed[0] : ' ';
-            char propStatus = trimmed.Length > 1 ? trimmed[1] : ' ';
-            char activeStatus = contentStatus != ' ' ? contentStatus : propStatus;
 
-            if (trimmed.Length > 2 && "UAGDCR".Contains(activeStatus) && trimmed[1] == ' ')
+            // IMPORTANT: use rawLine, not trimmed.
+            char contentStatus =
+                rawLine.Length > 0 ? rawLine[0] : ' ';
+
+            char propStatus =
+                rawLine.Length > 1 ? rawLine[1] : ' ';
+
+            char activeStatus =
+                contentStatus != ' '
+                    ? contentStatus
+                    : propStatus;
+
+            // SVN update notification has two status columns,
+            // followed by a separator and the path.
+            bool validStatus =
+                rawLine.Length > 2 &&
+                rawLine[2] == ' ' &&
+                "UAGDCR".IndexOf(activeStatus) >= 0;
+
+            if (validStatus)
             {
                 char status = activeStatus;
-                string path = SvnRunner.SanitizeSvnPath(trimmed.Substring(2).TrimStart());
+
+                string path = SvnRunner.SanitizeSvnPath(
+                    rawLine.Substring(2).TrimStart());
+
                 itemPath = path;
 
                 switch (status)
                 {
-                    case 'U': uCount++; break;
-                    case 'A': aCount++; break;
-                    case 'D': dCount++; deletedPaths.Add(path); break;
-                    case 'C': cCount++; break;
-                    case 'G': gCount++; break;
-                    case 'R': rCount++; break;
+                    case 'U':
+                        uCount++;
+                        break;
+
+                    case 'A':
+                        aCount++;
+                        break;
+
+                    case 'D':
+                        dCount++;
+                        deletedPaths.Add(path);
+                        break;
+
+                    case 'C':
+                        cCount++;
+                        break;
+
+                    case 'G':
+                        gCount++;
+                        break;
+
+                    case 'R':
+                        rCount++;
+                        break;
                 }
 
                 string prefix = status switch
@@ -779,22 +895,90 @@ namespace SVN.Core
                     'R' => "~ Replaced",
                     _ => $"  {status}"
                 };
+
                 displayLine = $"{prefix}: {path}";
             }
-            else displayLine = trimmed;
+            else
+            {
+                displayLine = trimmed;
+            }
+
+            // ---------------------------------------------------------
+            // PROGRESS DISPLAY
+            // ---------------------------------------------------------
 
             string progressStr;
+
             if (totalUpdates > 0)
             {
                 int shown = Math.Min(processed, totalUpdates);
-                if (processed > totalUpdates)
-                    progressStr = $" ({totalUpdates}/{totalUpdates}, +{processed - totalUpdates} extra)";
-                else progressStr = $" ({shown}/{totalUpdates})";
-            }
-            else progressStr = "";
 
-            bool isConflictLine = trimmed.Length > 2 && trimmed[1] == ' ' && activeStatus == 'C';
-            _progress?.OnItem(itemPath, displayLine, progressStr, isConflictLine);
+                if (processed > totalUpdates)
+                {
+                    progressStr =
+                        $" ({totalUpdates}/{totalUpdates}, +{processed - totalUpdates} extra)";
+                }
+                else
+                {
+                    progressStr = $" ({shown}/{totalUpdates})";
+                }
+            }
+            else
+            {
+                progressStr = "";
+            }
+
+            bool isConflictLine =
+                itemPath != null && activeStatus == 'C';
+
+            _progress?.OnItem(
+                itemPath,
+                displayLine,
+                progressStr,
+                isConflictLine);
+        }
+
+        private static bool IsSameOrChildPath(
+    string root,
+    string candidate)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(root) ||
+                    string.IsNullOrWhiteSpace(candidate))
+                {
+                    return false;
+                }
+
+                string rootFull = Path.GetFullPath(root);
+                string candidateFull = Path.GetFullPath(candidate);
+
+                if (string.Equals(
+                    rootFull.TrimEnd(
+                        Path.DirectorySeparatorChar,
+                        Path.AltDirectorySeparatorChar),
+                    candidateFull.TrimEnd(
+                        Path.DirectorySeparatorChar,
+                        Path.AltDirectorySeparatorChar),
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                string rootPrefix = rootFull.EndsWith(
+                    Path.DirectorySeparatorChar.ToString(),
+                    StringComparison.Ordinal)
+                        ? rootFull
+                        : rootFull + Path.DirectorySeparatorChar;
+
+                return candidateFull.StartsWith(
+                    rootPrefix,
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         // ===================================================================
@@ -860,7 +1044,13 @@ namespace SVN.Core
                 foreach (var rel in distinct)
                 {
                     token.ThrowIfCancellationRequested();
-                    string fsPath = Path.Combine(workingDir, rel.Replace('/', Path.DirectorySeparatorChar));
+                    if (!TryGetSafePathUnderRoot(workingDir, rel, out string fsPath))
+                    {
+                        report.TreeConflictsManual.Add(
+                            $"{rel} (unsafe path rejected)");
+
+                        continue;
+                    }
                     if (!File.Exists(fsPath) && !Directory.Exists(fsPath)) continue;
 
                     if (await ForceDeleteFilesystemEntryAsync(fsPath, token))
@@ -953,7 +1143,13 @@ namespace SVN.Core
             string rel, string workingDir, string wcUrl, CancellationToken token, SvnSyncReport report)
         {
             bool? repoHas = await RepoPathExistsAsync(wcUrl, rel, workingDir, token);
-            string fsPath = Path.Combine(workingDir, rel.Replace('/', Path.DirectorySeparatorChar));
+            if (!TryGetSafePathUnderRoot(workingDir, rel, out string fsPath))
+            {
+                report.TreeConflictsManual.Add(
+                    $"{rel} (unsafe path rejected)");
+
+                return;
+            }
             bool onDisk = File.Exists(fsPath) || Directory.Exists(fsPath);
             bool isBuildArtifact = IsBuildArtifactPath(rel);
 
@@ -1093,7 +1289,10 @@ namespace SVN.Core
             {
                 token.ThrowIfCancellationRequested();
 
-                var rootAbs = Path.Combine(workingDir, root.Replace('/', Path.DirectorySeparatorChar));
+                if (!TryGetSafePathUnderRoot(workingDir, root, out string rootAbs))
+                {
+                    continue;
+                }
                 if (!Directory.Exists(rootAbs)) continue;
 
                 bool? repoHas;
@@ -1301,38 +1500,173 @@ namespace SVN.Core
         }
 
         private async Task TryRemoveEmptyUnversionedDirsAsync(
-            string workingDir, string startDir, CancellationToken token)
+    string workingDir,
+    string startDir,
+    CancellationToken token)
         {
-            if (string.IsNullOrEmpty(workingDir) || string.IsNullOrEmpty(startDir)) return;
+            if (string.IsNullOrEmpty(workingDir) ||
+                string.IsNullOrEmpty(startDir))
+            {
+                return;
+            }
 
-            string wcRoot = Path.GetFullPath(workingDir).TrimEnd(
-                Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            string current = Path.GetFullPath(startDir);
+            string wcRoot;
+            string current;
 
-            if (!current.StartsWith(wcRoot, StringComparison.OrdinalIgnoreCase)) return;
-            if (string.Equals(current, wcRoot, StringComparison.OrdinalIgnoreCase)) return;
+            try
+            {
+                wcRoot = Path.GetFullPath(workingDir);
+                current = Path.GetFullPath(startDir);
+            }
+            catch
+            {
+                return;
+            }
+
+            // Correct directory-boundary check.
+            if (!IsSameOrChildPath(wcRoot, current))
+                return;
+
+            if (string.Equals(
+                wcRoot.TrimEnd(
+                    Path.DirectorySeparatorChar,
+                    Path.AltDirectorySeparatorChar),
+                current.TrimEnd(
+                    Path.DirectorySeparatorChar,
+                    Path.AltDirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
 
             try
             {
                 while (!string.IsNullOrEmpty(current) &&
-                       !string.Equals(current, wcRoot, StringComparison.OrdinalIgnoreCase))
+                       !string.Equals(
+                           current.TrimEnd(
+                               Path.DirectorySeparatorChar,
+                               Path.AltDirectorySeparatorChar),
+                           wcRoot.TrimEnd(
+                               Path.DirectorySeparatorChar,
+                               Path.AltDirectorySeparatorChar),
+                           StringComparison.OrdinalIgnoreCase))
                 {
                     token.ThrowIfCancellationRequested();
 
-                    if (!Directory.Exists(current)) break;
-                    if (Directory.Exists(Path.Combine(current, ".svn"))) break;
+                    if (!IsSameOrChildPath(wcRoot, current))
+                        break;
 
-                    bool anyFiles = Directory.EnumerateFileSystemEntries(current).Any();
-                    if (anyFiles) break;
+                    if (!Directory.Exists(current))
+                        break;
 
-                    try { Directory.Delete(current, recursive: false); }
-                    catch { break; }
+                    // Never remove SVN administrative directories.
+                    if (Directory.Exists(
+                        Path.Combine(current, ".svn")))
+                    {
+                        break;
+                    }
+
+                    bool anyEntries = Directory
+                        .EnumerateFileSystemEntries(current)
+                        .Any();
+
+                    if (anyEntries)
+                        break;
+
+                    try
+                    {
+                        Directory.Delete(current, recursive: false);
+                    }
+                    catch
+                    {
+                        break;
+                    }
 
                     current = Path.GetDirectoryName(current);
+
+                    if (string.IsNullOrEmpty(current))
+                        break;
                 }
             }
-            catch (OperationCanceledException) { throw; }
-            catch { }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Best-effort cleanup.
+            }
+
+            await Task.CompletedTask;
+        }
+
+        private static bool TryGetSafePathUnderRoot(
+    string workingDir,
+    string relativePath,
+    out string fullPath)
+        {
+            fullPath = null;
+
+            try
+            {
+                if (string.IsNullOrWhiteSpace(workingDir) ||
+                    string.IsNullOrWhiteSpace(relativePath))
+                {
+                    return false;
+                }
+
+                string relative = relativePath
+                    .Replace('\\', '/')
+                    .Trim();
+
+                if (relative.Length == 0 ||
+                    relative.StartsWith("/", StringComparison.Ordinal) ||
+                    Path.IsPathRooted(relative) ||
+                    relative.Contains(':'))
+                {
+                    return false;
+                }
+
+                string[] segments = relative.Split('/');
+
+                foreach (string segment in segments)
+                {
+                    if (segment == "." || segment == "..")
+                        return false;
+                }
+
+                string root = Path.GetFullPath(workingDir);
+
+                string candidate = Path.GetFullPath(
+                    Path.Combine(
+                        root,
+                        relative.Replace(
+                            '/',
+                            Path.DirectorySeparatorChar)));
+
+                if (!IsSameOrChildPath(root, candidate))
+                    return false;
+
+                // Do not allow deletion of WC root itself.
+                if (string.Equals(
+                    root.TrimEnd(
+                        Path.DirectorySeparatorChar,
+                        Path.AltDirectorySeparatorChar),
+                    candidate.TrimEnd(
+                        Path.DirectorySeparatorChar,
+                        Path.AltDirectorySeparatorChar),
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                fullPath = candidate;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         // ===================================================================
@@ -1492,71 +1826,174 @@ namespace SVN.Core
         // ===================================================================
 
         private async Task<Dictionary<string, long>> FetchIncomingSizesAsync(
-            string workingDir, string repoUrl, CancellationToken token)
+    string workingDir,
+    string repoUrl,
+    CancellationToken token)
         {
-            var sizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-            if (string.IsNullOrWhiteSpace(repoUrl)) return sizes;
+            var sizes = new Dictionary<string, long>(
+                StringComparer.OrdinalIgnoreCase);
+
+            if (string.IsNullOrWhiteSpace(repoUrl))
+                return sizes;
 
             string url = repoUrl.Trim().TrimEnd('/');
 
-            if (_sizesCache.Count > 0 &&
-                string.Equals(url, _sizesCacheUrl, StringComparison.OrdinalIgnoreCase) &&
-                DateTime.UtcNow - _sizesCacheTime < SizesCacheTtl)
+            token.ThrowIfCancellationRequested();
+
+            // ---------------------------------------------------------
+            // CACHE READ
+            // ---------------------------------------------------------
+
+            lock (_sizesCacheLock)
             {
-                SVNLogBridge.LogToOutput("<b>[SVN]</b> Byte weights from cache.");
-                return new Dictionary<string, long>(_sizesCache, StringComparer.OrdinalIgnoreCase);
+                bool cacheValid =
+                    _sizesCache != null &&
+                    _sizesCache.Count > 0 &&
+                    string.Equals(
+                        url,
+                        _sizesCacheUrl,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    DateTime.UtcNow - _sizesCacheTime < SizesCacheTtl;
+
+                if (cacheValid)
+                {
+                    SVNLogBridge.LogToOutput(
+                        "<b>[SVN]</b> Byte weights from cache.");
+
+                    return new Dictionary<string, long>(
+                        _sizesCache,
+                        StringComparer.OrdinalIgnoreCase);
+                }
             }
 
-            string xml = await SvnRunner.RunAsync($"list --xml -R \"{url}\"", workingDir, token: token);
+            // ---------------------------------------------------------
+            // FETCH
+            // ---------------------------------------------------------
+
+            string xml = await SvnRunner.RunAsync(
+                $"list --xml -R \"{url}\"",
+                workingDir,
+                token: token);
+
             token.ThrowIfCancellationRequested();
-            if (string.IsNullOrWhiteSpace(xml)) return sizes;
+
+            if (string.IsNullOrWhiteSpace(xml))
+                return sizes;
+
+            // ---------------------------------------------------------
+            // PARSE
+            // ---------------------------------------------------------
 
             try
             {
                 int start = xml.IndexOf('<');
                 int end = xml.LastIndexOf('>');
-                if (start < 0 || end <= start) return sizes;
+
+                if (start < 0 || end <= start)
+                    return sizes;
 
                 var doc = new XmlDocument();
-                doc.LoadXml(xml.Substring(start, end - start + 1));
+
+                doc.LoadXml(
+                    xml.Substring(start, end - start + 1));
 
                 XmlNodeList lists = doc.SelectNodes("//list");
-                if (lists == null) return sizes;
+
+                if (lists == null)
+                    return sizes;
 
                 foreach (XmlNode listNode in lists)
                 {
-                    string listPath = (listNode.Attributes?["path"]?.Value ?? "")
-                        .Trim().Replace('\\', '/').TrimEnd('/');
+                    token.ThrowIfCancellationRequested();
 
-                    int idx = listPath.IndexOf(url, StringComparison.OrdinalIgnoreCase);
-                    if (idx >= 0) listPath = listPath.Substring(idx + url.Length);
+                    string listPath = (
+                        listNode.Attributes?["path"]?.Value ?? "")
+                        .Trim()
+                        .Replace('\\', '/')
+                        .TrimEnd('/');
+
+                    int idx = listPath.IndexOf(
+                        url,
+                        StringComparison.OrdinalIgnoreCase);
+
+                    if (idx >= 0)
+                        listPath = listPath.Substring(idx + url.Length);
+
                     listPath = listPath.Trim('/');
 
                     foreach (XmlNode entry in listNode.SelectNodes("entry"))
                     {
-                        if (!string.Equals(entry.Attributes?["kind"]?.Value, "file",
-                                StringComparison.OrdinalIgnoreCase)) continue;
+                        token.ThrowIfCancellationRequested();
 
-                        string name = entry.SelectSingleNode("name")?.InnerText;
-                        XmlNode sizeNode = entry.SelectSingleNode("size");
-                        if (string.IsNullOrEmpty(name) || sizeNode == null) continue;
-                        if (!long.TryParse(sizeNode.InnerText, out long size)) continue;
+                        if (!string.Equals(
+                            entry.Attributes?["kind"]?.Value,
+                            "file",
+                            StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
 
-                        string rel = string.IsNullOrEmpty(listPath) ? name : listPath + "/" + name;
-                        rel = rel.Replace('\\', '/').TrimStart('/');
-                        if (rel.Length > 0) sizes[rel] = size;
+                        string name =
+                            entry.SelectSingleNode("name")?.InnerText;
+
+                        XmlNode sizeNode =
+                            entry.SelectSingleNode("size");
+
+                        if (string.IsNullOrEmpty(name) ||
+                            sizeNode == null)
+                        {
+                            continue;
+                        }
+
+                        if (!long.TryParse(
+                            sizeNode.InnerText,
+                            out long size))
+                        {
+                            continue;
+                        }
+
+                        string rel = string.IsNullOrEmpty(listPath)
+                            ? name
+                            : listPath + "/" + name;
+
+                        rel = rel
+                            .Replace('\\', '/')
+                            .TrimStart('/');
+
+                        if (rel.Length > 0)
+                            sizes[rel] = size;
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
-                SVNLogBridge.LogToOutput($"<color=yellow>[SVN] Size weights parse failed: {ex.Message}</color>");
-                return new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+                SVNLogBridge.LogToOutput(
+                    $"<color=yellow>[SVN] Size weights parse failed: {ex.Message}</color>");
+
+                return new Dictionary<string, long>(
+                    StringComparer.OrdinalIgnoreCase);
             }
 
-            _sizesCache = sizes;
-            _sizesCacheUrl = url;
-            _sizesCacheTime = DateTime.UtcNow;
+            token.ThrowIfCancellationRequested();
+
+            // ---------------------------------------------------------
+            // CACHE WRITE
+            // ---------------------------------------------------------
+
+            lock (_sizesCacheLock)
+            {
+                _sizesCache = new Dictionary<string, long>(
+                    sizes,
+                    StringComparer.OrdinalIgnoreCase);
+
+                _sizesCacheUrl = url;
+                _sizesCacheTime = DateTime.UtcNow;
+            }
+
             return sizes;
         }
 
@@ -2341,18 +2778,34 @@ namespace SVN.Core
         //  Dirty-state
         // ===================================================================
 
-        public async Task<bool> HasLocalModificationsAsync(string workingDir, CancellationToken token = default)
+        public async Task<bool> HasLocalModificationsAsync(
+    string workingDir,
+    CancellationToken token = default)
         {
-            if (string.IsNullOrWhiteSpace(workingDir) || !Directory.Exists(workingDir)) return false;
+            if (string.IsNullOrWhiteSpace(workingDir) ||
+                !Directory.Exists(workingDir))
+            {
+                return false;
+            }
+
             try
             {
-                return await svnManager.HasLocalModificationsAsync(workingDir, includeUnversioned: true, token)
-                    .ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+
+                return await svnManager.HasLocalModificationsAsync(
+                    workingDir,
+                    includeUnversioned: true,
+                    token);
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
-                SVNLogBridge.LogErrorToOutput($"[SVN] Error checking local modifications: {ex.Message}");
+                SVNLogBridge.LogErrorToOutput(
+                    $"[SVN] Error checking local modifications: {ex.Message}");
+
                 return true;
             }
         }
