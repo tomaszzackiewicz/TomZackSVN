@@ -253,7 +253,6 @@ namespace SVN.Core
             try
             {
                 if (!process.Start()) throw new Exception("Failed to start SVN process.");
-
                 using var killOnCancel = token.Register(() =>
                 {
                     try { SvnProcessTracker.Kill(process); } catch { }
@@ -425,49 +424,80 @@ namespace SVN.Core
         }
 
         private static async Task PumpStreamAsync(
-            Stream stream,
-            StringBuilder accumulator,
-            object accumulatorLock,
-            Action<string> onSegment,
-            bool isStderr,
-            CancellationToken token)
+    Stream stream,
+    StringBuilder accumulator,
+    object accumulatorLock,
+    Action<string> onSegment,
+    bool isStderr,
+    CancellationToken token)
         {
-            var buffer = new byte[4096];
+            using var reader = new StreamReader(
+                stream,
+                new UTF8Encoding(false),
+                detectEncodingFromByteOrderMarks: true,
+                bufferSize: 4096,
+                leaveOpen: true);
+
+            var buffer = new char[4096];
             var current = new StringBuilder(256);
 
             long lastEmitTicks = DateTime.UtcNow.Ticks;
             long intervalTicks = TimeSpan.FromMilliseconds(300).Ticks;
-.
+
             bool skipNextLF = false;
 
             while (true)
             {
+                token.ThrowIfCancellationRequested();
+
                 int read;
+
                 try
                 {
-                    read = await stream.ReadAsync(buffer, 0, buffer.Length, token).ConfigureAwait(false);
+                    read = await reader.ReadAsync(
+                        buffer,
+                        0,
+                        buffer.Length).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) { throw; }
-                catch (ObjectDisposedException) { break; }
-                catch (IOException) { break; }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (IOException)
+                {
+                    break;
+                }
 
-                if (read <= 0) break;
+                if (read <= 0)
+                    break;
 
                 bool emittedTerminatedSegment = false;
 
                 for (int i = 0; i < read; i++)
                 {
-                    char c = (char)buffer[i];
+                    char c = buffer[i];
 
                     if (skipNextLF)
                     {
                         skipNextLF = false;
-                        if (c == '\n') continue;
+
+                        if (c == '\n')
+                            continue;
                     }
 
                     if (c == '\r')
                     {
-                        EmitSegment(current, accumulator, accumulatorLock, onSegment, isStderr);
+                        EmitSegment(
+                            current,
+                            accumulator,
+                            accumulatorLock,
+                            onSegment,
+                            isStderr);
+
                         skipNextLF = true;
                         emittedTerminatedSegment = true;
                         continue;
@@ -475,7 +505,13 @@ namespace SVN.Core
 
                     if (c == '\n')
                     {
-                        EmitSegment(current, accumulator, accumulatorLock, onSegment, isStderr);
+                        EmitSegment(
+                            current,
+                            accumulator,
+                            accumulatorLock,
+                            onSegment,
+                            isStderr);
+
                         emittedTerminatedSegment = true;
                         continue;
                     }
@@ -486,9 +522,11 @@ namespace SVN.Core
                 if (!emittedTerminatedSegment && current.Length > 0)
                 {
                     long now = DateTime.UtcNow.Ticks;
+
                     if (now - lastEmitTicks >= intervalTicks)
                     {
                         string snapshot = current.ToString();
+
                         if (!(isStderr && IsSshBannerNoise(snapshot)))
                             onSegment?.Invoke(snapshot);
 
@@ -500,8 +538,17 @@ namespace SVN.Core
                     lastEmitTicks = DateTime.UtcNow.Ticks;
             }
 
+            token.ThrowIfCancellationRequested();
+
             if (current.Length > 0)
-                EmitSegment(current, accumulator, accumulatorLock, onSegment, isStderr);
+            {
+                EmitSegment(
+                    current,
+                    accumulator,
+                    accumulatorLock,
+                    onSegment,
+                    isStderr);
+            }
         }
 
         private static void EmitSegment(
@@ -567,12 +614,40 @@ namespace SVN.Core
             return await RunLiveAsync(SplitArguments(args), workingDir, onLineReceived, token).ConfigureAwait(false);
         }
 
-        public static async Task<string> RunLiveAsync(IEnumerable<string> args, string workingDir, Action<string> onLineReceived, CancellationToken token = default)
+        public static async Task<string> RunLiveAsync(
+    IEnumerable<string> args,
+    string workingDir,
+    Action<string> onLineReceived,
+    CancellationToken token = default)
         {
-            Action<string> stdout = (line) => { if (!string.IsNullOrWhiteSpace(line)) onLineReceived?.Invoke(line); };
-            Action<string> stderr = (line) => { if (!string.IsNullOrWhiteSpace(line)) onLineReceived?.Invoke($"[SVN ERROR] {line}"); };
+            Action<string> synchronizedCallback =
+                CreateSynchronizedCallback(onLineReceived);
 
-            var result = await ExecuteSvnProcessAsync(args.ToList(), workingDir, false, stdout, stderr, true, "LIVE", token).ConfigureAwait(false);
+            Action<string> stdout = line =>
+            {
+                if (!string.IsNullOrWhiteSpace(line))
+                    synchronizedCallback?.Invoke(line);
+            };
+
+            Action<string> stderr = line =>
+            {
+                if (!string.IsNullOrWhiteSpace(line))
+                {
+                    synchronizedCallback?.Invoke(
+                        $"[SVN ERROR] {line}");
+                }
+            };
+
+            var result = await ExecuteSvnProcessAsync(
+                args.ToList(),
+                workingDir,
+                false,
+                stdout,
+                stderr,
+                true,
+                "LIVE",
+                token).ConfigureAwait(false);
+
             return result.output;
         }
 
@@ -1020,68 +1095,121 @@ namespace SVN.Core
             return set;
         }
 
-        public static async Task<Dictionary<string, (string status, string size)>> GetFullStatusDictionaryAsync(
-    string workingDir,
-    bool includeIgnored = true)
+        public static async Task<Dictionary<string, (string status, string size)>>
+    GetFullStatusDictionaryAsync(
+        string workingDir,
+        bool includeIgnored = true)
         {
             if (string.IsNullOrWhiteSpace(workingDir))
-                throw new ArgumentException("Working directory cannot be null or empty.", nameof(workingDir));
+            {
+                throw new ArgumentException(
+                    "Working directory cannot be null or empty.",
+                    nameof(workingDir));
+            }
 
             string cleanWorkingDir = Path.GetFullPath(workingDir.Trim());
 
-            string output = await RunAsync("status --no-ignore", cleanWorkingDir).ConfigureAwait(false);
+            string output = await RunAsync(
+                "status --no-ignore",
+                cleanWorkingDir).ConfigureAwait(false);
 
-            var statusDict = new Dictionary<string, (string status, string size)>(StringComparer.OrdinalIgnoreCase);
+            var statusDict =
+                new Dictionary<string, (string status, string size)>(
+                    StringComparer.OrdinalIgnoreCase);
 
             if (string.IsNullOrWhiteSpace(output))
                 return statusDict;
 
             using var reader = new StringReader(output);
+
             string rawLine;
 
             while ((rawLine = reader.ReadLine()) != null)
             {
-                if (string.IsNullOrWhiteSpace(rawLine)) continue;
+                if (string.IsNullOrWhiteSpace(rawLine))
+                    continue;
+
                 string line = rawLine;
 
-                if (line.Length < 9) continue;
+                if (line.Length < 9)
+                    continue;
 
                 char contentStatus = line[0];
                 char propertyStatus = line[1];
-                char treeConflictStatus = line.Length > 6 ? line[6] : ' ';
+                char treeConflictStatus = line.Length > 6
+                    ? line[6]
+                    : ' ';
 
-                string stat = contentStatus.ToString();
+                string stat;
 
-                if (propertyStatus == 'C' || treeConflictStatus == 'C')
+                if (contentStatus == 'C' ||
+                    propertyStatus == 'C' ||
+                    treeConflictStatus == 'C')
                 {
                     stat = "C";
                 }
+                else if (contentStatus != ' ')
+                {
+                    stat = contentStatus.ToString();
+                }
+                else
+                {
+                    stat = propertyStatus.ToString();
+                }
 
                 string pathPart = line.Substring(8).TrimStart();
-                if (string.IsNullOrWhiteSpace(pathPart)) continue;
 
-                string rawPath = pathPart.Trim('\t', ' ', '\u00A0', '\r', '\n');
-                if (string.IsNullOrWhiteSpace(rawPath)) continue;
+                if (string.IsNullOrWhiteSpace(pathPart))
+                    continue;
 
-                string cleanPath = rawPath.Replace('\\', '/').Trim('/');
-                if (string.IsNullOrWhiteSpace(cleanPath)) continue;
+                string rawPath = pathPart.Trim(
+                    '\t',
+                    ' ',
+                    '\u00A0',
+                    '\r',
+                    '\n');
 
-                bool isRelevant = "MADR?!C".Contains(stat) || (includeIgnored && stat == "I");
-                if (!isRelevant) continue;
+                if (string.IsNullOrWhiteSpace(rawPath))
+                    continue;
 
-                string fullPath = Path.Combine(cleanWorkingDir, rawPath);
+                string cleanPath = rawPath
+                    .Replace('\\', '/')
+                    .Trim('/');
+
+                if (string.IsNullOrWhiteSpace(cleanPath))
+                    continue;
+
+                bool isRelevant =
+                    "MADR?!C".Contains(stat) ||
+                    (includeIgnored && stat == "I");
+
+                if (!isRelevant)
+                    continue;
+
+                string fullPath = Path.Combine(
+                    cleanWorkingDir,
+                    rawPath);
+
                 string size = "";
 
                 if (File.Exists(fullPath))
                 {
-                    try { size = GetFileSizeSafe(fullPath); }
-                    catch { size = ""; }
+                    try
+                    {
+                        size = GetFileSizeSafe(fullPath);
+                    }
+                    catch
+                    {
+                        size = "";
+                    }
                 }
 
                 statusDict[cleanPath] = (stat, size);
             }
 
-            SVNLogBridge.LogToOutput($"<color=green>[SVN]</color> Parser finished. Dictionary count: {statusDict.Count}");
+            SVNLogBridge.LogToOutput(
+                $"<color=green>[SVN]</color> Parser finished. Dictionary count: {statusDict.Count}");
+
             return statusDict;
         }
 
@@ -1349,6 +1477,36 @@ namespace SVN.Core
             {
                 try { SvnProcessTracker.Unregister(process); } catch { }
             }
+        }
+
+        private static Action<string> CreateSynchronizedCallback(
+    Action<string> callback)
+        {
+            if (callback == null)
+                return null;
+
+            SynchronizationContext context = SynchronizationContext.Current;
+            int callerThreadId = Thread.CurrentThread.ManagedThreadId;
+
+            var callbackLock = new object();
+
+            return message =>
+            {
+                lock (callbackLock)
+                {
+                    if (context == null ||
+                        Thread.CurrentThread.ManagedThreadId == callerThreadId)
+                    {
+                        callback(message);
+                        return;
+                    }
+
+                    context.Send(_ =>
+                    {
+                        callback(message);
+                    }, null);
+                }
+            };
         }
 
         #endregion
