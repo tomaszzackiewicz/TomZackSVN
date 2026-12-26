@@ -106,15 +106,10 @@ namespace SVN.Core
             return "SVN_UpdateMarker_" + norm;
         }
 
-        /// <summary>
-        /// Save state BEFORE starting an update. Payload contains the pre-update 
-        /// WC revision, needed for rendering during interrupted states (svn client 
-        /// may partially bump wc.db during transfer, so svn info after cancel 
-        /// returns a newer rev than the actual WC state).
-        /// </summary>
         public void MarkUpdateRunning()
         {
             if (string.IsNullOrWhiteSpace(WorkingDir)) return;
+
             try
             {
                 string preRev = CurrentSnapshot?.Revision ?? "";
@@ -124,36 +119,35 @@ namespace SVN.Core
             catch { }
         }
 
-        /// <summary>
-        /// Save that the update ended in failure or was canceled.
-        /// </summary>
         public void MarkUpdateInterrupted(string reason)
         {
             if (string.IsNullOrWhiteSpace(WorkingDir)) return;
+
             try
             {
                 string preRev = "";
                 string existing = PlayerPrefs.GetString(UpdateInterruptedKey(WorkingDir), "");
+
                 if (existing.StartsWith("running|", StringComparison.Ordinal))
                     preRev = existing.Substring("running|".Length);
 
                 if (string.IsNullOrEmpty(preRev))
                     preRev = CurrentSnapshot?.Revision ?? "";
 
+                // Format: interrupted|timestamp|reason|preRev
                 string payload = "interrupted|" + DateTime.UtcNow.ToString("o") + "|" +
                                  (reason ?? "") + "|" + preRev;
+
                 PlayerPrefs.SetString(UpdateInterruptedKey(WorkingDir), payload);
                 PlayerPrefs.Save();
             }
             catch { }
         }
 
-        /// <summary>
-        /// Clear the marker after a successful update. Nothing left to complete.
-        /// </summary>
         public void ClearUpdateInterrupted()
         {
             if (string.IsNullOrWhiteSpace(WorkingDir)) return;
+
             try
             {
                 PlayerPrefs.DeleteKey(UpdateInterruptedKey(WorkingDir));
@@ -178,7 +172,7 @@ namespace SVN.Core
 
                 if (raw.StartsWith("interrupted|", StringComparison.Ordinal))
                 {
-                    // FIX: Limit 4 ensures the third '|' and all subsequent ones remain part of the last element (reason)
+                    // Limit 4 chroni przed rozbiciem reason, jeśli zawiera znak '|'
                     string[] parts = raw.Split(new[] { '|' }, 4);
                     string reason = parts.Length >= 3 ? parts[2] : "";
                     return string.IsNullOrWhiteSpace(reason)
@@ -205,7 +199,7 @@ namespace SVN.Core
 
                 if (raw.StartsWith("interrupted|", StringComparison.Ordinal))
                 {
-                    // FIX: Limit 4 protects against incorrect parsing if the path or message contains a '|' character
+                    // Limit 4 chroni przed niepoprawnym parsowaniem, gdy reason lub ścieżka zawiera '|'
                     string[] parts = raw.Split(new[] { '|' }, 4);
                     return parts.Length >= 4 ? parts[3] : null;
                 }
@@ -215,12 +209,6 @@ namespace SVN.Core
             return null;
         }
 
-        /// <summary>
-        /// If an interrupted update marker exists, overwrite CurrentSnapshot.Revision 
-        /// with the preRev from the marker. 'svn info' after a partial wc.db bump 
-        /// returns a higher revision than the actual last COMPLETE one.
-        /// Returns true if the snapshot was actually modified.
-        /// </summary>
         public bool ApplyInterruptedRevisionCorrection()
         {
             if (string.IsNullOrEmpty(UpdateInterruptedReason)) return false;
@@ -661,6 +649,18 @@ namespace SVN.Core
                         projectSelectionPanel.RefreshList();
                     }
                 });
+
+                if (!string.IsNullOrWhiteSpace(project.workingDir))
+                {
+                    try
+                    {
+                        await SvnPathSettings.LoadForAsync(project.workingDir).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        SVNLogBridge.LogLine($"<color=#FFAA00>[SVNManager]</color> Auto-detect paths failed: {ex.Message}");
+                    }
+                }
 
                 return false;
             }
@@ -1344,13 +1344,15 @@ namespace SVN.Core
 
         private void DebounceSaveProject()
         {
-            var oldCts = _saveProjectDebounceCts;
-            _saveProjectDebounceCts = new CancellationTokenSource();
+            var oldCts = Interlocked.Exchange(ref _saveProjectDebounceCts, new CancellationTokenSource());
 
             if (oldCts != null)
             {
                 oldCts.Cancel();
-                _ = Task.Delay(1000).ContinueWith(_ => { try { oldCts.Dispose(); } catch { } });
+                _ = Task.Delay(1000).ContinueWith(_ =>
+                {
+                    try { oldCts.Dispose(); } catch { }
+                }, TaskScheduler.Default);
             }
 
             string workingDirSnapshot = WorkingDir;

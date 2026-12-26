@@ -11,14 +11,32 @@ public class SettingsPanel : MonoBehaviour
         svnUI = SVNUI.Instance;
         svnManager = SVNManager.Instance;
 
-        svnManager.GetModule<SVNSettings>().UpdateUIFromManager();
+        // === FIX: null-safe (panel może włączyć się przed inicjalizacją managera).
+        GetSettingsModule()?.UpdateUIFromManager();
     }
 
-    public void Button_SaveWorkingDir() => svnManager.GetModule<SVNSettings>().SaveWorkingDir();
-    public void Button_SaveRepoUrl() => svnManager.GetModule<SVNSettings>().SaveRepoUrl();
-    public void Button_SaveSSHKeyPath() => svnManager.GetModule<SVNSettings>().SaveSSHKeyPath();
-    public void Button_SaveMergeEditorPath() => svnManager.GetModule<SVNSettings>().SaveMergeEditorPath();
-    public void Button_SaveDiffToolPath() => svnManager.GetModule<SVNSettings>().SaveDiffToolPath();
-    public void Button_SaveResolveToolPath() => svnManager.GetModule<SVNSettings>().SaveResolveToolPath();
-    public void Button_SaveBlameToolPath() => svnManager.GetModule<SVNSettings>().SaveBlameToolPath();
+    private SVNSettings GetSettingsModule()
+    {
+        if (svnManager == null) svnManager = SVNManager.Instance;
+
+        var module = svnManager?.GetModule<SVNSettings>();
+
+        if (module == null)
+            SVNLogBridge.LogError("[SettingsPanel] SVNSettings module is not available.");
+
+        return module;
+    }
+
+    public void Button_SaveWorkingDir() { var m = GetSettingsModule(); if (m != null) m.SaveWorkingDir(); }
+    public void Button_SaveRepoUrl() { var m = GetSettingsModule(); if (m != null) m.SaveRepoUrl(); }
+    public void Button_SaveSSHKeyPath() { var m = GetSettingsModule(); if (m != null) m.SaveSSHKeyPath(); }
+    public void Button_SaveMergeEditorPath() { var m = GetSettingsModule(); if (m != null) m.SaveMergeEditorPath(); }
+    public void Button_SaveDiffToolPath() { var m = GetSettingsModule(); if (m != null) m.SaveDiffToolPath(); }
+    public void Button_SaveResolveToolPath() { var m = GetSettingsModule(); if (m != null) m.SaveResolveToolPath(); }
+    public void Button_SaveBlameToolPath() { var m = GetSettingsModule(); if (m != null) m.SaveBlameToolPath(); }
+
+    // === Path Settings ===
+    public void Button_SavePaths() { var m = GetSettingsModule(); if (m != null) m.SavePaths(); }
+    public void Button_DetectPaths() { var m = GetSettingsModule(); if (m != null) m.DetectPaths(); }
+    public void Button_ValidateAncestry() { var m = GetSettingsModule(); if (m != null) m.ValidateAncestry(); }
 }

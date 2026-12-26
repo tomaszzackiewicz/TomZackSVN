@@ -79,13 +79,21 @@ namespace SVN.Core
 
         private static string BuildSshEnvironmentString(string keyPath)
         {
-            string baseCmd = "ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o BatchMode=yes -o LogLevel=QUIET";
+            // accept-new jest bezpieczniejsze niż StrictHostKeyChecking=no
+            string baseCmd = "ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o LogLevel=QUIET";
+
             if (!string.IsNullOrEmpty(keyPath))
             {
-                string safeKeyPath = keyPath.Trim().Replace("\"", "").Replace('\\', '/');
+                string safeKeyPath = keyPath.Trim()
+                    .Replace("\"", "")
+                    .Replace('\\', '/');
+
                 baseCmd += $" -i \"{safeKeyPath}\"";
             }
-            if (!string.IsNullOrWhiteSpace(SshOptions)) baseCmd += " " + SshOptions.Trim();
+
+            if (!string.IsNullOrWhiteSpace(SshOptions))
+                baseCmd += " " + SshOptions.Trim();
+
             return baseCmd;
         }
 
@@ -103,7 +111,15 @@ namespace SVN.Core
         private static string BuildSafeArguments(IEnumerable<string> args)
         {
             var escaped = new List<string>();
-            foreach (var arg in args) escaped.Add(string.IsNullOrEmpty(arg) ? "\"\"" : EscapeSingleArgument(arg));
+
+            foreach (var arg in args)
+            {
+                if (arg != null && arg.Length > 32000)
+                    throw new ArgumentException("Argument too long for safe process execution.");
+
+                escaped.Add(string.IsNullOrEmpty(arg) ? "\"\"" : EscapeSingleArgument(arg));
+            }
+
             return string.Join(" ", escaped);
         }
 
@@ -111,17 +127,23 @@ namespace SVN.Core
         {
             if (string.IsNullOrEmpty(arg)) return "\"\"";
 
-            bool needsQuotes = arg.Contains(' ') || arg.Contains('"') || arg.EndsWith("\\");
+            bool needsQuotes = arg.Contains(' ') || arg.Contains('"') || arg.Contains('\t') || arg.EndsWith("\\");
             if (!needsQuotes) return arg;
 
-            var sb = new StringBuilder();
+            var sb = new StringBuilder(arg.Length + 8);
             int backslashes = 0;
+
             foreach (char c in arg)
             {
-                if (c == '\\') { backslashes++; continue; }
+                if (c == '\\')
+                {
+                    backslashes++;
+                    continue;
+                }
 
                 if (c == '"')
                 {
+                    // Podwoić backslashe + dodać escape przed cudzysłowem
                     sb.Append('\\', backslashes * 2 + 1);
                     sb.Append('"');
                     backslashes = 0;
@@ -132,6 +154,8 @@ namespace SVN.Core
                 backslashes = 0;
                 sb.Append(c);
             }
+
+            // Kluczowe: końcowe backslashe muszą być podwojone przed zamykającym cudzysłowem
             sb.Append('\\', backslashes * 2);
 
             return "\"" + sb + "\"";
@@ -152,6 +176,7 @@ namespace SVN.Core
             if (WriteCommands.Contains(command)) return true;
             if (ReadCommands.Contains(command)) return false;
 
+            // Domyślnie traktujemy nieznane komendy jako write (bezpieczniejsze)
             return true;
         }
 
@@ -825,9 +850,13 @@ namespace SVN.Core
         public static bool IsTransientNetworkError(string errorText)
         {
             if (string.IsNullOrWhiteSpace(errorText)) return false;
+
             foreach (var marker in TransientNetworkMarkers)
+            {
                 if (errorText.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0)
                     return true;
+            }
+
             return false;
         }
 
@@ -846,13 +875,16 @@ namespace SVN.Core
 
             string t = line.Trim();
 
+            // Linie złożone wyłącznie z * lub @
             string compact = t.Replace(" ", "");
             if (compact.Length >= 8 && compact.All(c => c == '*' || c == '@'))
                 return true;
 
             foreach (var phrase in BannerPhrases)
+            {
                 if (t.IndexOf(phrase, StringComparison.OrdinalIgnoreCase) >= 0)
                     return true;
+            }
 
             return false;
         }
@@ -864,14 +896,26 @@ namespace SVN.Core
 
         private static bool IsNetworkRetrySafe(List<string> argList)
         {
-            string command = argList?.FirstOrDefault(a => !string.IsNullOrWhiteSpace(a) && !a.StartsWith("-"));
+            string command = argList?.FirstOrDefault(a =>
+                !string.IsNullOrWhiteSpace(a) && !a.StartsWith("-"));
+
             if (string.IsNullOrEmpty(command)) return false;
-            return NetworkRetrySafeCommands.Contains(command) || ReadCommands.Contains(command);
+
+            return NetworkRetrySafeCommands.Contains(command) ||
+                   ReadCommands.Contains(command);
         }
 
         #endregion
 
-        public static string ForceCleanPath(string path) => string.IsNullOrEmpty(path) ? string.Empty : new string(path.Where(c => !char.IsControl(c) || c == ' ').ToArray()).Trim();
+        public static string ForceCleanPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return string.Empty;
+
+            return new string(path
+                .Where(c => !char.IsControl(c) || c == ' ')
+                .ToArray())
+                .Trim();
+        }
 
         public static void BuildTreeString(
             string currentDir,
@@ -1296,15 +1340,17 @@ namespace SVN.Core
         {
             if (string.IsNullOrEmpty(path)) return "";
 
-            var sb = new System.Text.StringBuilder(path.Length);
+            var sb = new StringBuilder(path.Length);
             foreach (char c in path)
             {
-                if (!char.IsControl(c)) sb.Append(c);
+                if (!char.IsControl(c))
+                    sb.Append(c);
             }
 
             string p = sb.ToString().Replace('\\', '/').Trim(' ', '"', '/');
 
-            if (p.StartsWith("./")) p = p.Substring(2);
+            if (p.StartsWith("./"))
+                p = p.Substring(2);
 
             return p;
         }
@@ -1318,7 +1364,11 @@ namespace SVN.Core
         public static string SanitizePath(string path)
         {
             if (string.IsNullOrEmpty(path)) return string.Empty;
-            return new string(path.Where(c => !char.IsControl(c) && c != '\u00A0' && c != '\u200B').ToArray()).Trim();
+
+            return new string(path
+                .Where(c => !char.IsControl(c) && c != '\u00A0' && c != '\u200B')
+                .ToArray())
+                .Trim();
         }
 
         public static string SanitizeSvnPath(string path)
@@ -1356,7 +1406,6 @@ namespace SVN.Core
 
             return path.TrimStart('/');
         }
-
 
         #endregion
 

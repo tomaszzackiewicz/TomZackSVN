@@ -59,13 +59,13 @@ namespace SVN.Core
         public string[] buildArtifactPaths = { "Intermediate", "Binaries", "Saved", "DerivedDataCache" };
 
         /// <summary>Po sukcesie: ścieżki z linii 'D' — jeśli nadal na dysku, usuń fizycznie.</summary>
-        public bool forceRemoveLeftoversAfterDelete = true;
+        public bool forceRemoveLeftoversAfterDelete = false;
 
         /// <summary>
         /// Po sukcesie: dla ścieżek z buildArtifactPaths, których nadrzędny "plugin-root"
         /// zniknął z repo — usuń całe poddrzewa. Domyślnie ON, scope ograniczony.
         /// </summary>
-        public bool cleanupBuildArtifactsUnderDeletedRoots = true;
+        public bool cleanupBuildArtifactsUnderDeletedRoots = false;
 
         /// <summary>
         /// 'local delete, incoming edit': plik zniknął lokalnie (user go usunął),

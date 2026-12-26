@@ -24,6 +24,7 @@ namespace SVN.Core
         [SerializeField] private GameObject cleanPanel = null;
         [SerializeField] private GameObject lockPanel = null;
         [SerializeField] private GameObject revisionPanel = null;
+        [SerializeField] private GameObject snapshotPanel = null;
 
         private SVNUI svnUI;
         private SVNManager svnManager;
@@ -75,6 +76,23 @@ namespace SVN.Core
             Button_CloseClean();
             Button_CloseLock();
             Button_CloseRevision();
+            Button_CloseSnapshot();
+        }
+
+        // ============================================================
+        //  SNAPSHOT
+        // ============================================================
+        public void Button_OpenSnapshot()
+        {
+            ResetAllPanels();
+            if (snapshotPanel != null)
+                snapshotPanel.SetActive(true);
+        }
+
+        public void Button_CloseSnapshot()
+        {
+            if (snapshotPanel != null)
+                snapshotPanel.SetActive(false);
         }
 
         // ============================================================
@@ -111,7 +129,8 @@ namespace SVN.Core
 
         public void Button_CloseHelp()
         {
-            if (helpPanel != null) helpPanel.SetActive(false);
+            if (helpPanel != null)
+                helpPanel.SetActive(false);
         }
 
         // ============================================================
@@ -397,8 +416,6 @@ namespace SVN.Core
         // ============================================================
         public void Button_Exit()
         {
-            // === FIX Ś2: Application.Quit() w edytorze nic nie robi (warning w
-            // nowszych wersjach) — explicite stop play mode.
 #if UNITY_EDITOR
             UnityEditor.EditorApplication.isPlaying = false;
 #else

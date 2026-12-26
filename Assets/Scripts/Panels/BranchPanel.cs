@@ -11,6 +11,8 @@ public class BranchPanel : MonoBehaviour
         svnUI = SVNUI.Instance;
         svnManager = SVNManager.Instance;
 
+        SvnPathSettingsOperations.RefreshPathStatus(svnUI);
+
         // === FIX D7: null-safe (panel może włączyć się przed inicjalizacją managera).
         if (svnUI != null && svnUI.BranchTagConsoleText != null)
             SVNLogBridge.UpdateUIField(svnUI.BranchTagConsoleText, "", "BRANCH_TAG", append: false);
@@ -40,4 +42,16 @@ public class BranchPanel : MonoBehaviour
     public void Button_DiffWithCurrentTag() { var m = GetModule(); if (m != null) _ = m.DiffWithCurrent(true); }
     public void Button_DeleteBranch() { var m = GetModule(); if (m != null) _ = m.DeleteSelectedBranch(); }
     public void Button_DeleteTag() { var m = GetModule(); if (m != null) _ = m.DeleteSelectedTag(); }
+
+    public void Button_ValidateAncestry()
+    {
+        var settings = svnManager?.GetModule<SVNSettings>();
+        if (settings != null)
+            settings.ValidateAncestry();
+    }
+
+    public void Button_OpenPathSettings()
+    {
+        svnManager?.PanelHandler?.Button_OpenSettings();
+    }
 }

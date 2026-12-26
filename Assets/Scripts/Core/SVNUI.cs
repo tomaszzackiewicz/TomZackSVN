@@ -121,8 +121,20 @@ namespace SVN.Core
         [SerializeField] private TMP_InputField updateRevisionInput;
         [SerializeField] private TextMeshProUGUI revisionDisplayArea;
         [SerializeField] private TMP_InputField revisionFilePathInput;
-        [Header("Snapshot")]   // === FIX: duplikat nagłówka "Revision References"
+        [Header("Snapshot")]
         [SerializeField] private Toggle snapshotUnversionedOnlyToggle;
+        [Header("Path Settings")]
+        [SerializeField] private TMP_InputField settingsRepoRootUrlInput;
+        [SerializeField] private TMP_InputField settingsLayoutRootInput;
+        [SerializeField] private TMP_InputField settingsWcAnchorInput;
+        [SerializeField] private TMP_InputField settingsTrunkPathInput;
+        [SerializeField] private TMP_InputField settingsBranchesPathInput;
+        [SerializeField] private TMP_InputField settingsTagsPathInput;
+        [Header("Path Status (Branch/Merge)")]
+        [SerializeField] private TextMeshProUGUI branchPathStatusText;
+        [SerializeField] private TextMeshProUGUI mergePathStatusText;
+        [SerializeField] private Button branchOpenPathSettingsButton;
+        [SerializeField] private Button mergeOpenPathSettingsButton;
 
         private Coroutine _notificationCoroutine;
 
@@ -221,6 +233,16 @@ namespace SVN.Core
         public TextMeshProUGUI RevisionDisplayArea => revisionDisplayArea;
         public TMP_InputField RevisionFilePathInput => revisionFilePathInput;
         public Toggle SnapshotUnversionedOnlyToggle => snapshotUnversionedOnlyToggle;
+        public TMP_InputField SettingsRepoRootUrlInput => settingsRepoRootUrlInput;
+        public TMP_InputField SettingsLayoutRootInput => settingsLayoutRootInput;
+        public TMP_InputField SettingsWcAnchorInput => settingsWcAnchorInput;
+        public TMP_InputField SettingsTrunkPathInput => settingsTrunkPathInput;
+        public TMP_InputField SettingsBranchesPathInput => settingsBranchesPathInput;
+        public TMP_InputField SettingsTagsPathInput => settingsTagsPathInput;
+        public TextMeshProUGUI BranchPathStatusText => branchPathStatusText;
+        public TextMeshProUGUI MergePathStatusText => mergePathStatusText;
+        public Button BranchOpenPathSettingsButton => branchOpenPathSettingsButton;
+        public Button MergeOpenPathSettingsButton => mergeOpenPathSettingsButton;
 
         private void Awake()
         {

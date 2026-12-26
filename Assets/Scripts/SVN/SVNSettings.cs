@@ -4,6 +4,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace SVN.Core
 {
@@ -34,7 +35,15 @@ namespace SVN.Core
         private async Task FireAndForget(Func<Task> operation)
         {
             try { await operation().ConfigureAwait(false); }
-            catch (Exception ex) { SVNLogBridge.LogLine($"<color=#FFAA00>Settings error:</color> {ex.Message}"); }
+            catch (SvnPathException ex)
+            {
+                SVNLogBridge.LogLine($"<color=#FFAA00>Paths:</color> {ex.Message}");
+                LogToBothPanels($"<color=#FFAA00>{ex.Message}</color>");
+            }
+            catch (Exception ex)
+            {
+                SVNLogBridge.LogLine($"<color=#FFAA00>Settings error:</color> {ex.Message}");
+            }
         }
 
         public void SaveRepoUrl() => SafeFireAndForget(SaveRepoUrlAsync);
@@ -45,6 +54,11 @@ namespace SVN.Core
         public void SaveDiffToolPath() => SafeFireAndForget(SaveDiffToolPathAsync);
         public void SaveResolveToolPath() => SafeFireAndForget(SaveResolveToolPathAsync);
         public void SaveBlameToolPath() => SafeFireAndForget(SaveBlameToolPathAsync);
+
+        // === Path Settings ===
+        public void SavePaths() => SafeFireAndForget(SavePathsAsync);
+        public void DetectPaths() => SafeFireAndForget(DetectPathsAsync);
+        public void ValidateAncestry() => SafeFireAndForget(ValidateAncestryAsync);
 
         public void UpdateUIFromManager()
         {
@@ -58,6 +72,10 @@ namespace SVN.Core
             svnUI.SettingsDiffToolPathInput?.SetTextWithoutNotify(svnManager.DiffToolPath ?? "");
             svnUI.SettingsResolveToolPathInput?.SetTextWithoutNotify(svnManager.ResolveToolPath ?? "");
             svnUI.SettingsBlameToolPathInput?.SetTextWithoutNotify(svnManager.BlameToolPath ?? "");
+
+            // === Path Settings z wpisu aktualnego projektu ===
+            SvnPathSettingsOperations.PushToUi(
+                svnUI, SvnPathSettings.LoadFor(svnManager.WorkingDir));
         }
 
         private async Task SaveRepoUrlAsync()
@@ -147,6 +165,234 @@ namespace SVN.Core
             SVNLogBridge.LogLine($"Saved blame tool = '{newPath}'");
         }
 
+        private async Task SavePathsAsync()
+        {
+            SvnPathSettings paths = SvnPathSettings.LoadFor(svnManager?.WorkingDir);
+
+            if (!SvnPathSettingsOperations.TryPullFromUi(svnUI, paths, out string error))
+            {
+                LogToBothPanels($"<color=#FFAA00>[Paths]</color> {error}");
+                LogToBothPanels("<color=#FFAA00>[Paths]</color> Please fix the fields above and try again.");
+                return;
+            }
+
+            string workingDir = svnManager?.WorkingDir;
+
+            if (!string.IsNullOrWhiteSpace(workingDir))
+            {
+                try
+                {
+                    paths.GetOperationDir(workingDir);
+                }
+                catch (SvnPathException ex)
+                {
+                    LogToBothPanels($"<color=#FFAA00>[Paths]</color> {ex.Message}");
+                    LogToBothPanels("<color=#FFAA00>[Paths]</color> Check the 'WC anchor' field — it must point to a valid subdirectory.");
+                    return;
+                }
+            }
+
+            await Task.Run(() => paths.SaveFor(workingDir)).ConfigureAwait(false);
+
+            SvnPathSettings.InvalidateCache();
+
+            LogToBothPanels("<color=green>[Paths]</color> Settings saved successfully.");
+            LogToBothPanels($"<color=green>[Paths]</color> Repo root: {paths.RepoRootUrl}");
+            LogToBothPanels($"<color=green>[Paths]</color> WC anchor: '{paths.WcAnchorLocalPath}' (empty = entire WC)");
+            LogToBothPanels($"<color=green>[Paths]</color> Trunk: {paths.TrunkRepoPath}, Branches: {paths.BranchesRepoPath}, Tags: {paths.TagsRepoPath}");
+            LogToBothPanels("<color=green>[Paths]</color> You can now use Switch and Merge operations.");
+        }
+
+        private async Task DetectPathsAsync()
+        {
+            if (!TryEnterProcessing())
+            {
+                LogToBothPanels("<color=yellow>[Paths]</color> Another operation is already in progress. Please wait.");
+                return;
+            }
+
+            try
+            {
+                SvnPathSettings paths = SvnPathSettings.LoadFor(svnManager?.WorkingDir);
+
+                if (!SvnPathSettingsOperations.TryPullFromUi(svnUI, paths, out string error))
+                {
+                    LogToBothPanels($"<color=#FFAA00>[Paths]</color> {error}");
+                    LogToBothPanels("<color=#FFAA00>[Paths]</color> Please fix the fields above before running Detect.");
+                    return;
+                }
+
+                string workingDir = svnManager?.WorkingDir;
+
+                LogToBothPanels("<color=blue>[Detect]</color> Scanning working copy...");
+
+                SvnPathDetectResult result = await SvnPathSettingsOperations
+                    .DetectAsync(svnManager, paths, CancellationToken.None)
+                    .ConfigureAwait(false);
+
+                if (!result.Ok)
+                {
+                    LogToBothPanels($"<color=#FFAA00>[Detect]</color> {result.Message}");
+                    LogToBothPanels("<color=#FFAA00>[Detect]</color> Please load a valid project first (Settings > Save Working Dir).");
+                    return;
+                }
+
+                paths.RepoRootUrl = result.RepoRoot;
+
+                await Task.Run(() => paths.SaveFor(workingDir)).ConfigureAwait(false);
+                SvnPathSettings.InvalidateCache();
+
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    SvnPathSettingsOperations.PushToUi(svnUI, paths);
+
+                    LogToBothPanels($"<color=green>[Detect]</color> Repository root detected:");
+                    LogToBothPanels($"<color=green>[Detect]</color>   URL: {result.RepoRoot}");
+                    LogToBothPanels($"<color=green>[Detect]</color>   Working copy: {result.RelativeUrl} @ r{result.Revision}");
+
+                    if (result.IsContainerCheckout)
+                    {
+                        LogToBothPanels($"<color=#FFAA00>[Detect] WARNING:</color> Your working copy is at '{result.RelativeUrl}' (root/container).");
+                        LogToBothPanels($"<color=#FFAA00>[Detect]</color> This will cause E195012 errors during Switch/Merge.");
+                        LogToBothPanels($"<color=#FFAA00>[Detect] FIX:</color> Set 'WC anchor' field to '{paths.TrunkPath}' (or your trunk folder name).");
+                        LogToBothPanels($"<color=#FFAA00>[Detect]</color> Then click 'Save paths' and retry your operation.");
+                    }
+                    else
+                    {
+                        LogToBothPanels($"<color=green>[Detect]</color> Working copy anchor is correct. Ready for Switch/Merge operations.");
+                    }
+                });
+            }
+            finally
+            {
+                ExitProcessing();
+            }
+        }
+
+        private async Task ValidateAncestryAsync()
+        {
+            if (!TryEnterProcessing())
+            {
+                LogToBothPanels("<color=yellow>[Paths]</color> Another operation is already in progress. Please wait.");
+                return;
+            }
+
+            try
+            {
+                // === FIX: jeśli dropdown jest pusty, załaduj listę branchy
+                if (svnUI?.MergeBranchesDropdown != null && svnUI.MergeBranchesDropdown.options.Count == 0)
+                {
+                    LogToBothPanels("<color=blue>[Validate]</color> Branch list is empty. Loading branches from server...");
+
+                    var mergeModule = svnManager?.GetModule<SVNMerge>();
+                    if (mergeModule != null)
+                    {
+                        try
+                        {
+                            string[] branches = await mergeModule.FetchAvailableBranches(true).ConfigureAwait(false);
+
+                            UnityMainThreadDispatcher.Enqueue(() =>
+                            {
+                                if (svnUI?.MergeBranchesDropdown != null)
+                                {
+                                    var options = new System.Collections.Generic.List<string> { "trunk" };
+                                    if (branches != null)
+                                    {
+                                        foreach (string b in branches)
+                                        {
+                                            string clean = b?.TrimEnd('/');
+                                            if (!string.IsNullOrEmpty(clean) && !clean.Equals("trunk", StringComparison.OrdinalIgnoreCase))
+                                                options.Add(clean);
+                                        }
+                                    }
+
+                                    svnUI.MergeBranchesDropdown.ClearOptions();
+                                    svnUI.MergeBranchesDropdown.AddOptions(options);
+                                    svnUI.MergeBranchesDropdown.value = 0;
+
+                                    if (svnUI.MergeSourceInput != null)
+                                        svnUI.MergeSourceInput.text = "trunk";
+
+                                    LogToBothPanels($"<color=green>[Validate]</color> Loaded {options.Count} branches.");
+                                }
+                            });
+
+                            await Task.Delay(100).ConfigureAwait(false); // daj czas na UI update
+                        }
+                        catch (Exception ex)
+                        {
+                            LogToBothPanels($"<color=#FFAA00>[Validate]</color> Failed to load branches: {ex.Message}");
+                        }
+                    }
+                }
+
+                SvnPathSettings paths = SvnPathSettings.LoadFor(svnManager?.WorkingDir);
+
+                if (!SvnPathSettingsOperations.TryPullFromUi(svnUI, paths, out string error))
+                {
+                    LogToBothPanels($"<color=#FFAA00>[Paths]</color> {error}");
+                    return;
+                }
+
+                // 1. Próba 1: czytamy z pola tekstowego
+                string source = svnUI?.MergeSourceInput?.text?.Trim() ?? "";
+
+                // 2. Próba 2: jeśli puste, czytamy z dropdowna
+                if (string.IsNullOrWhiteSpace(source) && svnUI?.MergeBranchesDropdown != null)
+                {
+                    int idx = svnUI.MergeBranchesDropdown.value;
+                    if (idx >= 0 && idx < svnUI.MergeBranchesDropdown.options.Count)
+                    {
+                        source = svnUI.MergeBranchesDropdown.options[idx].text;
+                        LogToBothPanels($"<color=blue>[Validate]</color> Source from dropdown: '{source}'");
+                    }
+                }
+
+                // 3. Próba 3: jeśli nadal puste, użyj "trunk" jako fallback
+                if (string.IsNullOrWhiteSpace(source))
+                    source = "trunk";
+
+                LogToBothPanels($"<color=blue>[Validate]</color> Final source: '{source}'");
+
+                if (string.IsNullOrWhiteSpace(source))
+                {
+                    LogToBothPanels("<color=#FFAA00>[Validate]</color> No merge source specified.");
+                    LogToBothPanels("<color=#FFAA00>[Validate]</color> Please enter a source in Merge > Source (e.g. 'trunk' or 'branches/New').");
+                    return;
+                }
+
+                LogToBothPanels($"<color=blue>[Validate]</color> Checking ancestry between working copy and '{source}'...");
+
+                SvnAncestryReport report = await SvnPathSettingsOperations
+                    .ValidateAsync(svnManager, paths, source, CancellationToken.None)
+                    .ConfigureAwait(false);
+
+                paths.MergeSourcePath = source ?? "";
+                string workingDir = svnManager?.WorkingDir;
+                await Task.Run(() => paths.SaveFor(workingDir)).ConfigureAwait(false);
+
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    SvnPathSettingsOperations.LogReport(report, LogToBothPanels);
+
+                    if (report.Ok)
+                    {
+                        LogToBothPanels("<color=green>[Validate] SUCCESS:</color> Ancestry check passed.");
+                        LogToBothPanels("<color=green>[Validate]</color> You can safely perform Merge or Switch operations.");
+                    }
+                    else
+                    {
+                        LogToBothPanels("<color=#FF5555>[Validate] FAILED:</color> Ancestry check failed.");
+                        LogToBothPanels("<color=#FFAA00>[Validate] FIX:</color> Run 'Detect from WC', then 'Save paths', then retry.");
+                    }
+                });
+            }
+            finally
+            {
+                ExitProcessing();
+            }
+        }
+
         private async Task SaveWorkingDirAsync()
         {
             if (!TryEnterProcessing()) return;
@@ -229,6 +475,10 @@ namespace SVN.Core
                     SVNLogBridge.LogLine($"<color=yellow>[Settings]</color> Auto-name update skipped: {ex.Message}");
                 }
 
+                // === Path Settings: nowy projekt = inny wpis = odśwież cache i pola.
+                SvnPathSettings.InvalidateCache();
+                UnityMainThreadDispatcher.Enqueue(UpdateUIFromManager);
+
                 SVNLogBridge.LogLine($"<color=green>Success:</color> Switched to project at {normalizedPath}");
             }
             catch (Exception ex)
@@ -260,6 +510,9 @@ namespace SVN.Core
                 bool loaded = await svnManager.LoadProject(current).ConfigureAwait(false);
                 if (!loaded)
                     SVNLogBridge.LogLine($"<color=#FFAA00>[Settings]</color> Last project '{current.projectName}' has no valid working copy — not loaded.");
+
+                SvnPathSettings.InvalidateCache();
+                UnityMainThreadDispatcher.Enqueue(UpdateUIFromManager);
             }
         }
 
@@ -286,5 +539,20 @@ namespace SVN.Core
             if (string.IsNullOrEmpty(path)) return "";
             return path.Replace("\\", "/").TrimEnd('/');
         }
+
+        private void LogToBothPanels(string message)
+        {
+            if (svnUI == null) return;
+
+            // Branch panel console
+            if (svnUI.BranchTagConsoleText != null)
+                SVNLogBridge.UpdateUIField(svnUI.BranchTagConsoleText, message, "BRANCH_TAG", append: true);
+
+            // Merge panel console
+            if (svnUI.MergeConsoleText != null)
+                SVNLogBridge.UpdateUIField(svnUI.MergeConsoleText, message, "MERGE", append: true);
+        }
+
+
     }
 }

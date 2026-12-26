@@ -9,12 +9,14 @@ using System.Threading.Tasks;
 using TMPro;
 using UnityEngine;
 using UnityEngine.Events;
+using UnityEngine.EventSystems;
 using UnityEngine.UI;
 
-public class SvnLineController : MonoBehaviour
+public class SvnLineController : MonoBehaviour, IPointerClickHandler
 {
     public event Action OnHoverEnter;
     public event Action OnHoverExit;
+    public event Action<SvnLineController, Vector2> OnSnapshotMenuRequested;
 
     [SerializeField] private bool isCommitDelegate;
     [SerializeField] private TextMeshProUGUI indentText;
@@ -43,8 +45,6 @@ public class SvnLineController : MonoBehaviour
     private const float DoubleClickThreshold = 0.3f;
     private CancellationTokenSource _destroyCts;
     private int _commitBusy;
-
-    // FIX: strażnik przed rekurencją Toggle -> UpdateParent -> Toggle -> ...
     private bool _isApplyingToggle;
 
     private CanvasGroup _canvasGroup;
@@ -60,6 +60,24 @@ public class SvnLineController : MonoBehaviour
 
     public SvnTreeElement Element => _element;
     public bool IsCommitDelegate => isCommitDelegate;
+
+    public void RequestSnapshotMenu(Vector2 screenPos)
+    {
+        if (_element == null || _element.IsFolder) return;
+        FileSnapshotPanel.GetOrFind()?.OpenForElement(_element, screenPos);
+    }
+
+    public void OnPointerClick(PointerEventData eventData)
+    {
+        if (eventData == null || eventData.button != PointerEventData.InputButton.Right)
+            return;
+
+        if (_element == null || _element.IsFolder)
+            return;
+
+        eventData.Use();
+        RequestSnapshotMenu(eventData.position);
+    }
 
     private void Awake()
     {
@@ -78,6 +96,10 @@ public class SvnLineController : MonoBehaviour
 
         _canvasGroup = GetComponent<CanvasGroup>();
 
+        AttachRightClickForwarder(gameObject);
+        if (fullRowButton != null)
+            AttachRightClickForwarder(fullRowButton.gameObject);
+
         _hoverHandlersCache = new Dictionary<Button, SVNHoverHandler>();
         Button[] allButtons = GetComponentsInChildren<Button>(true);
         foreach (var btn in allButtons)
@@ -88,6 +110,19 @@ public class SvnLineController : MonoBehaviour
 
             _hoverHandlersCache[btn] = handler;
         }
+    }
+
+    private void AttachRightClickForwarder(GameObject target)
+    {
+        if (target == null) return;
+        if (!target.TryGetComponent(out SvnRightClickForwarder forwarder))
+            forwarder = target.AddComponent<SvnRightClickForwarder>();
+        forwarder.Init(this);
+    }
+
+    private void OnDisable()
+    {
+        OnSnapshotMenuRequested = null;
     }
 
     private void OnDestroy()
@@ -274,11 +309,6 @@ public class SvnLineController : MonoBehaviour
 
         selectionToggle.onValueChanged.RemoveListener(_onToggleChangedDelegate);
 
-        // FIX: ? musi być zaznaczalne, inaczej Add Selected nigdy go nie zobaczy.
-        // IsCheckable może wykluczać ?, bo ? nie jest committable,
-        // ale do Add musi być checkable. Dotyczy pliku ? i folderu ?.
-        // Zaznaczenie folderu ? w Add Selected oznacza "dodaj jego dzieci",
-        // bo SVNAdd sam rozwija folder ze świeżego statusu.
         bool canCheck = _element.IsCheckable || _element.Status == "?";
         selectionToggle.interactable = canCheck;
 
@@ -293,13 +323,6 @@ public class SvnLineController : MonoBehaviour
         selectionToggle.onValueChanged.AddListener(_onToggleChangedDelegate);
     }
 
-    // FIX: to jest główny fix "1 plik -> 413".
-    // Wcześniej: plik -> UpdateParentSelection() -> rodzic IsChecked=true -> rodzic propaguje w dół -> rodzeństwo true.
-    // Teraz: nie wołamy ToggleChildrenSelection() ani UpdateParentSelection() z SVNStatus w ogóle.
-    // Propagacja jest tu, lokalnie, na GetCurrentData():
-    // - plik: tylko ten plik. Rodzic = true TYLKO jak wszystkie potomki true, inaczej false (partial).
-    // - folder kliknięty przez użytkownika: folder + całe poddrzewo = val (to jedyny poprawny przypadek "folder = wszystko").
-    // - nigdy nie ruszamy rodzeństwa.
     private void OnToggleChanged(bool val)
     {
         if (_isApplyingToggle) return;
@@ -318,7 +341,6 @@ public class SvnLineController : MonoBehaviour
             var all = _svnStatus.GetCurrentData();
             if (all == null || all.Count == 0)
             {
-                // Fallback: jak nie ma danych, to stare zachowanie, żeby się nie wysypać
                 if (_element.IsFolder)
                     _svnStatus.ToggleChildrenSelection(_element, val);
                 _svnStatus.UpdateParentSelection(_element.FullPath);
@@ -326,20 +348,14 @@ public class SvnLineController : MonoBehaviour
                 return;
             }
 
-            // GetCurrentData() może zwrócić kopię - zsynchronizuj odpowiednik _element w tej liście,
-            // bo to tę listę czyta SVNCommit jako Selected.
             string myPath = NormalizePath(_element.FullPath);
             var counterpart = all.FirstOrDefault(e => e != null && NormalizePath(e.FullPath) == myPath);
             if (counterpart != null && !ReferenceEquals(counterpart, _element))
                 counterpart.IsChecked = val;
 
             if (_element.IsFolder)
-            {
-                // Tylko świadomy klik folderu zaznacza całe poddrzewo
                 SetDescendantsChecked(all, myPath, val);
-            }
 
-            // Rodzice: tylko w górę, nigdy w dół
             UpdateParentsCorrect(all, myPath);
 
             _svnStatus.NotifySelectionChanged();
@@ -370,13 +386,11 @@ public class SvnLineController : MonoBehaviour
         string currentPath = changedPath;
         int lastSlash;
 
-        // Wędrujemy w górę drzewa, odcinając ostatni segment ścieżki
         while ((lastSlash = currentPath.LastIndexOf('/')) > 0)
         {
             string parentPath = currentPath.Substring(0, lastSlash);
             if (IsRootElement(parentPath)) break;
 
-            // 1. Znajdź rodzica (zakładamy, że FullPath jest już znormalizowane do '/')
             SvnTreeElement parent = null;
             foreach (var e in all)
             {
@@ -389,7 +403,6 @@ public class SvnLineController : MonoBehaviour
 
             if (parent == null) break;
 
-            // 2. Policz zaznaczone i wszystkie "możliwe do zaznaczenia" elementy podrzędne
             string prefix = parentPath + "/";
             int checkedCount = 0;
             int totalCheckableDescendants = 0;
@@ -398,27 +411,20 @@ public class SvnLineController : MonoBehaviour
             {
                 if (e == null) continue;
 
-                // Szybkie sprawdzenie prefiksu (bez alokacji nowych stringów)
                 if (e.FullPath.Length > prefix.Length &&
                     e.FullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 {
-                    // Uwzględniamy tylko te, które faktycznie mogą być zaznaczone
                     if (e.IsCheckable || e.Status == "?")
                     {
                         totalCheckableDescendants++;
                         if (e.IsChecked)
-                        {
                             checkedCount++;
-                        }
                     }
                 }
             }
 
-            // 3. Ustaw stan rodzica: zaznaczony TYLKO jeśli WSZYSTKIE możliwe do zaznaczenia dzieci są zaznaczone
             if (totalCheckableDescendants > 0)
-            {
-                parent.IsChecked = (checkedCount == totalCheckableDescendants);
-            }
+                parent.IsChecked = checkedCount == totalCheckableDescendants;
 
             currentPath = parentPath;
         }
@@ -463,7 +469,7 @@ public class SvnLineController : MonoBehaviour
             else if (_element.LockedByOther) tooltip.Append(" | Locked by another user");
             if (_element.IsProtected) tooltip.Append(" | Protected (svn:needs-lock)");
             if (_element.DiffStatsLoaded) tooltip.Append($" | Diff: +{_element.AddedLines} -{_element.RemovedLines}");
-            tooltip.Append(" | Click: Preview | Double-Click: External Diff");
+            tooltip.Append(" | Click: Preview | Double-Click: External Diff | Right-Click: Snapshots");
 
             BindHover(fullRowButton, tooltip.ToString());
         }
@@ -487,9 +493,6 @@ public class SvnLineController : MonoBehaviour
         bool isMissingOrDeleted = status == "!" || status == "D";
         bool hasChanges = !string.IsNullOrEmpty(status) && status != " ";
 
-        // FIX: folder ? nie może robić early return tylko do Explorera.
-        // Musi pokazać Add, bo inaczej nie da się dodać nowego katalogu z wiersza
-        // i nie da się dodać go przez Add Selected, gdy to katalog jest zaznaczony.
         if (_element.IsFolder)
         {
             if (explorerBtn != null)
@@ -551,7 +554,6 @@ public class SvnLineController : MonoBehaviour
         }
 
         SetupBlameButton(status);
-
         SetupHistoryRevisionButtons(status);
     }
 
@@ -560,9 +562,7 @@ public class SvnLineController : MonoBehaviour
         if (btn == null || action == null) return;
 
         btn.gameObject.SetActive(true);
-
         btn.onClick.RemoveAllListeners();
-
         btn.onClick.AddListener(() => action());
         BindHoverStatic(btn, tooltip);
     }
@@ -671,7 +671,6 @@ public class SvnLineController : MonoBehaviour
         SVNManager.Instance?.PanelHandler?.Button_OpenRevision();
 
         ui.RevisionFilePathInput.text = _element.FullPath;
-
         ui.UpdateRevisionInput.text = "";
         ui.UpdateRevisionInput.ActivateInputField();
 
@@ -792,7 +791,6 @@ public class SvnLineController : MonoBehaviour
     private void OnFoldClick()
     {
         if (_svnStatus == null || _element == null) return;
-
         _svnStatus.ToggleFolderVisibility(_element);
     }
 

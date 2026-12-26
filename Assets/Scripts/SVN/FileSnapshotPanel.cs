@@ -1,0 +1,347 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using SVN.Core;
+using TMPro;
+using UnityEngine;
+using UnityEngine.UI;
+
+public sealed class FileSnapshotPanel : MonoBehaviour
+{
+    public static FileSnapshotPanel Instance { get; private set; }
+
+    [SerializeField] private TextMeshProUGUI titleText;
+    [SerializeField] private TMP_InputField descriptionInput;
+    [SerializeField] private Button saveSnapshotButton;
+    [SerializeField] private Button openFolderButton;
+    [SerializeField] private Transform listContainer;
+    [SerializeField] private SnapshotRowController rowPrefab;
+    [SerializeField] private Toggle backupBeforeRestoreToggle;
+
+    private FileSnapshotService _service;
+    private string _boundWorkingDir;
+    private SvnTreeElement _currentElement;
+    private readonly List<SnapshotRowController> _spawnedRows = new();
+    private bool _listenersBound;
+    private string _boundProjectName;
+
+    public static FileSnapshotPanel GetOrFind()
+    {
+        if (Instance != null)
+            return Instance;
+
+        FileSnapshotPanel found = FindFirstObjectByType<FileSnapshotPanel>(FindObjectsInactive.Include);
+        if (found != null)
+        {
+            Instance = found;
+            found.EnsureInitialized();
+        }
+        return Instance;
+    }
+
+    private void Awake()
+    {
+        Instance = this;
+        EnsureInitialized();
+    }
+
+    private void OnEnable()
+    {
+        Instance = this;
+        EnsureInitialized();
+    }
+
+    private void OnDestroy()
+    {
+        if (Instance == this)
+            Instance = null;
+
+        if (saveSnapshotButton != null)
+            saveSnapshotButton.onClick.RemoveListener(OnSaveSnapshotClicked);
+
+        if (openFolderButton != null)
+            openFolderButton.onClick.RemoveListener(OnOpenSnapshotFolderClicked);
+
+        _listenersBound = false;
+    }
+
+    public void EnsureInitialized()
+    {
+        if (!_listenersBound)
+        {
+            bool boundAny = false;
+
+            if (saveSnapshotButton != null)
+            {
+                saveSnapshotButton.onClick.RemoveListener(OnSaveSnapshotClicked);
+                saveSnapshotButton.onClick.AddListener(OnSaveSnapshotClicked);
+                boundAny = true;
+            }
+
+            if (openFolderButton != null)
+            {
+                openFolderButton.onClick.RemoveListener(OnOpenSnapshotFolderClicked);
+                openFolderButton.onClick.AddListener(OnOpenSnapshotFolderClicked);
+                boundAny = true;
+            }
+
+            if (backupBeforeRestoreToggle != null)
+                backupBeforeRestoreToggle.isOn = true;
+
+            _listenersBound = boundAny;
+        }
+
+        EnsureServiceInitialized();
+    }
+
+    private void EnsureServiceInitialized()
+    {
+        var manager = SVNManager.Instance;
+        string workingDir = manager?.WorkingDir ?? string.Empty;
+
+        string projectName = manager?.CurrentProject?.projectName;
+        if (string.IsNullOrWhiteSpace(projectName) && !string.IsNullOrWhiteSpace(workingDir))
+            projectName = Path.GetFileName(workingDir.TrimEnd('\\', '/'));
+
+        if (string.IsNullOrWhiteSpace(projectName))
+            projectName = "UnknownProject";
+
+        if (_service == null ||
+            !string.Equals(_boundWorkingDir, workingDir, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(_boundProjectName, projectName, StringComparison.OrdinalIgnoreCase))
+        {
+            _boundWorkingDir = workingDir;
+            _boundProjectName = projectName;
+            _service = new FileSnapshotService(workingDir, Application.persistentDataPath, projectName);
+        }
+    }
+
+    private string ResolveTargetFilePath(SvnTreeElement element)
+    {
+        if (element == null || string.IsNullOrWhiteSpace(element.FullPath))
+            return string.Empty;
+
+        string raw = element.FullPath.Trim();
+
+        if (Path.IsPathRooted(raw))
+        {
+            string fullRooted = Path.GetFullPath(raw);
+            if (File.Exists(fullRooted))
+                return fullRooted;
+        }
+
+        string trimmedRel = raw.TrimStart('.', '/', '\\');
+        string workingDir = SVNManager.Instance?.WorkingDir;
+
+        if (!string.IsNullOrWhiteSpace(workingDir))
+        {
+            string combined = Path.GetFullPath(Path.Combine(workingDir, trimmedRel));
+            if (File.Exists(combined))
+                return combined;
+
+            // Obsługa przypadku, gdy FullPath zaczyna się od nazwy folderu WorkingDir
+            string workName = Path.GetFileName(workingDir.TrimEnd('\\', '/'));
+            string normalizedRel = trimmedRel.Replace('\\', '/');
+            if (!string.IsNullOrEmpty(workName) &&
+                normalizedRel.StartsWith(workName + "/", StringComparison.OrdinalIgnoreCase))
+            {
+                string withoutPrefix = normalizedRel.Substring(workName.Length + 1);
+                string alt = Path.GetFullPath(Path.Combine(workingDir, withoutPrefix));
+                if (File.Exists(alt))
+                    return alt;
+            }
+
+            return combined;
+        }
+
+        return Path.GetFullPath(trimmedRel);
+    }
+
+    public void OpenForElement(SvnTreeElement element, Vector2? screenPos = null)
+    {
+        if (element == null || element.IsFolder) return;
+
+        gameObject.SetActive(true);
+        EnsureInitialized();
+
+        _currentElement = element;
+
+        if (titleText != null)
+            titleText.text = $"Snapshots: {element.Name}";
+
+        if (descriptionInput != null)
+            descriptionInput.text = string.Empty;
+
+        CenterOnParent();
+        RebuildList();
+    }
+
+    private void CenterOnParent()
+    {
+        if (transform is not RectTransform rt) return;
+
+        rt.anchorMin = new Vector2(0.5f, 0.5f);
+        rt.anchorMax = new Vector2(0.5f, 0.5f);
+        rt.pivot = new Vector2(0.5f, 0.5f);
+        rt.anchoredPosition = Vector2.zero;
+        rt.localPosition = new Vector3(0f, 0f, rt.localPosition.z);
+    }
+
+    public void Hide() => gameObject.SetActive(false);
+
+    private void RebuildList()
+    {
+        foreach (var row in _spawnedRows)
+        {
+            if (row != null) Destroy(row.gameObject);
+        }
+        _spawnedRows.Clear();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (_service == null || string.IsNullOrEmpty(targetPath) || rowPrefab == null || listContainer == null)
+            return;
+
+        List<FileSnapshotEntry> entries = _service.GetSnapshots(targetPath);
+        foreach (var entry in entries)
+        {
+            SnapshotRowController row = Instantiate(rowPrefab, listContainer);
+            row.Bind(entry, OnRestoreClicked, OnDeleteClicked);
+            _spawnedRows.Add(row);
+        }
+    }
+
+    private void OnDeleteClicked(FileSnapshotEntry entry)
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath) || entry == null)
+        {
+            SVNLogBridge.LogWarning("[Snapshot] Delete aborted: missing target file or entry.");
+            return;
+        }
+
+        try
+        {
+            bool removed = _service.DeleteSnapshot(targetPath, entry.Id);
+            if (removed)
+            {
+                SVNLogBridge.LogLine($"<color={SVNColors.Warning}>Snapshot deleted:</color> {entry.StoredFileName}");
+                RebuildList();
+            }
+            else
+            {
+                SVNLogBridge.LogWarning($"[Snapshot] Snapshot not found: {entry.Id}");
+            }
+        }
+        catch (Exception ex)
+        {
+            SVNLogBridge.LogError($"Snapshot delete failed: {ex.Message}");
+        }
+    }
+
+    private void OnSaveSnapshotClicked()
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath) || !File.Exists(targetPath))
+        {
+            SVNLogBridge.LogError(
+                $"Snapshot save failed: Target file does not exist. raw='{_currentElement?.FullPath}', resolved='{targetPath}', workingDir='{SVNManager.Instance?.WorkingDir}'"
+            );
+            return;
+        }
+
+        try
+        {
+            string desc = descriptionInput != null ? descriptionInput.text : string.Empty;
+            var created = _service.CreateSnapshot(targetPath, desc);
+            SVNLogBridge.LogLine($"<color={SVNColors.Success}>Snapshot saved:</color> {created.StoredFileName}");
+            if (descriptionInput != null) descriptionInput.text = string.Empty;
+            RebuildList();
+        }
+        catch (Exception ex)
+        {
+            SVNLogBridge.LogError($"Snapshot save failed: {ex.Message}");
+        }
+    }
+
+    private void OnRestoreClicked(FileSnapshotEntry entry)
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath) || entry == null)
+        {
+            SVNLogBridge.LogWarning("[Snapshot] Restore aborted: missing target file or entry.");
+            return;
+        }
+
+        try
+        {
+            bool makeBackup = backupBeforeRestoreToggle == null || backupBeforeRestoreToggle.isOn;
+            _service.RestoreSnapshot(targetPath, entry.Id, makeBackup);
+
+            SVNLogBridge.LogLine($"<color={SVNColors.Header}>Snapshot restored:</color> {_currentElement.Name} ({entry.CreatedAtIso})");
+
+            var manager = SVNManager.Instance;
+            if (manager != null)
+            {
+                manager.DiskChangesDetected = true;
+                _ = manager.RefreshStatus(force: true);
+            }
+
+            Hide();
+        }
+        catch (Exception ex)
+        {
+            SVNLogBridge.LogError($"Snapshot restore failed: {ex.Message}");
+        }
+    }
+
+    private void OnOpenSnapshotFolderClicked()
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath))
+        {
+            SVNLogBridge.LogWarning("[Snapshot] Cannot open folder: no target file selected.");
+            return;
+        }
+
+        string dir = _service.GetFileSnapshotDirectory(targetPath);
+        Directory.CreateDirectory(dir);
+
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = dir,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            SVNLogBridge.LogError($"[Snapshot] Failed to open folder '{dir}': {ex.Message}");
+        }
+    }
+
+    private static Vector2 ClampToScreen(RectTransform rt, Vector2 pos)
+    {
+        Canvas canvas = rt.GetComponentInParent<Canvas>();
+        if (canvas == null || canvas.renderMode == RenderMode.ScreenSpaceOverlay)
+        {
+            Rect rect = rt.rect;
+            float halfW = rect.width * 0.5f;
+            float halfH = rect.height * 0.5f;
+            float x = Mathf.Clamp(pos.x, halfW, Math.Max(halfW, Screen.width - halfW));
+            float y = Mathf.Clamp(pos.y, halfH, Math.Max(halfH, Screen.height - halfH));
+            return new Vector2(x, y);
+        }
+
+        return pos;
+    }
+}

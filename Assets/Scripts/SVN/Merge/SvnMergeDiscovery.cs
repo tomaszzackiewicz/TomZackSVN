@@ -6,176 +6,193 @@ namespace SVN.Core
 {
     public static class SvnMergeDiscovery
     {
-        public static async Task<string[]> FetchAvailableBranchesAsync(SVNMerge merge, bool force = false)
+        public static async Task<string[]> FetchAvailableBranchesAsync(
+            SVNMerge merge,
+            bool force = false,
+            CancellationToken token = default)
         {
-            if (!merge.IsReady())
-            {
-                merge.LogInfo("[Branches] Project not ready yet — returning cached or empty.");
-                return merge._cachedBranches ?? Array.Empty<string>();
-            }
-
-            if (merge._isFetchingBranchesFlag == 1)
-            {
-                merge.LogInfo("[Branches] Fetch already in progress → returning cache.");
-                return merge._cachedBranches ?? Array.Empty<string>();
-            }
-
-            if (!force && merge._branchesCacheValid && merge._cachedBranches != null)
-            {
-                merge.LogInfo("[Cache] Using cached branches.");
-                return merge._cachedBranches;
-            }
-
-            if (!merge.TryStart()) return merge._cachedBranches ?? Array.Empty<string>();
-
-            if (Interlocked.CompareExchange(ref merge._isFetchingBranchesFlag, 1, 0) != 0)
-            {
-                merge.End();
-                return merge._cachedBranches ?? Array.Empty<string>();
-            }
-
-            try
-            {
-                // FIX: merge.svnManager -> merge.SVNManager
-                await merge.SVNManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
-
-                string repoRoot = merge.EnsureRepoRoot();
-                if (string.IsNullOrWhiteSpace(repoRoot))
-                {
-                    string rootOutput = await SvnRunner.RunAsync("info --show-item repos-root-url", merge.SVNManager.WorkingDir, false, CancellationToken.None).ConfigureAwait(false);
-                    repoRoot = rootOutput?.Trim().TrimEnd('/');
-                    if (string.IsNullOrWhiteSpace(repoRoot))
-                    {
-                        merge.LogErrorLocal("[Critical Error] Repo root missing.");
-                        return Array.Empty<string>();
-                    }
-                }
-
-                string branchesUrl = $"{repoRoot}/branches";
-                merge.LogInfo($"[Debug] Scanning branches at: {branchesUrl}");
-
-                var branchList = await merge.GetRepoListAsync(branchesUrl, CancellationToken.None).ConfigureAwait(false);
-                if (branchList.Length == 0)
-                {
-                    merge.LogInfo("[FetchAvailableBranches] No branches found (folder may be empty or not exist yet).");
-                    merge._cachedBranches = Array.Empty<string>();
-                    merge._branchesCacheValid = true;
-                    return merge._cachedBranches;
-                }
-
-                merge._cachedBranches = branchList;
-                merge._branchesCacheValid = true;
-                merge.LogSuccess($"Found {branchList.Length} branch(es).");
-                return branchList;
-            }
-            catch (Exception ex)
-            {
-                merge.LogErrorLocal($"[Critical Error] Scan failed: {ex.Message}");
-                return Array.Empty<string>();
-            }
-            finally
-            {
-                Interlocked.Exchange(ref merge._isFetchingBranchesFlag, 0);
-                merge.End();
-            }
+            return await FetchAvailableAsync(merge, true, force, token).ConfigureAwait(false);
         }
 
-        public static async Task<string[]> FetchAvailableTagsAsync(SVNMerge merge, bool force = false)
+        public static async Task<string[]> FetchAvailableTagsAsync(
+            SVNMerge merge,
+            bool force = false,
+            CancellationToken token = default)
         {
-            if (!merge.IsReady())
-            {
-                merge.LogInfo("[Tags] Project not ready yet — returning cached or empty.");
-                return merge._cachedTags ?? Array.Empty<string>();
-            }
-
-            if (merge._isFetchingTagsFlag == 1)
-            {
-                merge.LogInfo("[Tags] Fetch already in progress → returning cache.");
-                return merge._cachedTags ?? Array.Empty<string>();
-            }
-
-            if (!force && merge._tagsCacheValid && merge._cachedTags != null)
-            {
-                merge.LogInfo("[Cache] Using cached tags.");
-                return merge._cachedTags;
-            }
-
-            if (!merge.TryStart()) return merge._cachedTags ?? Array.Empty<string>();
-
-            if (Interlocked.CompareExchange(ref merge._isFetchingTagsFlag, 1, 0) != 0)
-            {
-                merge.End();
-                return merge._cachedTags ?? Array.Empty<string>();
-            }
-
-            try
-            {
-                using var cts = new CancellationTokenSource();
-                CancellationToken token = cts.Token;
-
-                string repoRoot = await merge.GetRepoRootSafeAsync(token).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(repoRoot))
-                {
-                    merge.LogErrorLocal("[Tags] Repo root not found.");
-                    return Array.Empty<string>();
-                }
-
-                string tagsUrl = $"{repoRoot}/tags";
-                merge.LogInfo($"[Tags] Scanning at: {tagsUrl}");
-
-                var tagList = await merge.GetRepoListAsync(tagsUrl, token).ConfigureAwait(false);
-                if (tagList.Length == 0)
-                {
-                    merge.LogInfo("[Tags] No tags found (folder may be empty or not exist yet).");
-                    merge._cachedTags = Array.Empty<string>();
-                    merge._tagsCacheValid = true;
-                    return merge._cachedTags;
-                }
-
-                merge._cachedTags = tagList;
-                merge._tagsCacheValid = true;
-                merge.LogSuccess($"[Tags] Found {tagList.Length} tag(s).");
-                return tagList;
-            }
-            catch (Exception ex)
-            {
-                merge.LogErrorLocal($"[Tags Error] {ex.Message}");
-                return Array.Empty<string>();
-            }
-            finally
-            {
-                Interlocked.Exchange(ref merge._isFetchingTagsFlag, 0);
-                merge.End();
-            }
+            return await FetchAvailableAsync(merge, false, force, token).ConfigureAwait(false);
         }
 
-        public static async Task RefreshIfEmptyAsync(SVNMerge merge)
+        public static async Task RefreshIfEmptyAsync(
+            SVNMerge merge,
+            CancellationToken token = default)
         {
+            if (merge == null)
+                return;
+
             if (!merge.IsReady())
             {
-                merge.LogInfo("[RefreshIfEmpty] Not ready — skipped.");
+                merge.LogInfo("[RefreshIfEmpty] Not ready, skipped.");
                 return;
             }
 
-            if (merge._cachedBranches == null || !merge._branchesCacheValid)
+            await Task.WhenAll(
+                FetchAvailableBranchesAsync(merge, false, token),
+                FetchAvailableTagsAsync(merge, false, token)).ConfigureAwait(false);
+        }
+
+        private static async Task<string[]> FetchAvailableAsync(
+            SVNMerge merge,
+            bool isBranch,
+            bool force,
+            CancellationToken token)
+        {
+            if (merge == null)
+                return Array.Empty<string>();
+
+            string kind = isBranch ? "Branches" : "Tags";
+            string folder = isBranch ? "branches" : "tags";
+
+            if (!merge.IsReady())
             {
-                merge.LogInfo("[RefreshIfEmpty] Branches cache empty/invalid — fetching...");
-                await FetchAvailableBranchesAsync(merge, force: false).ConfigureAwait(false);
-            }
-            else
-            {
-                merge.LogInfo("[RefreshIfEmpty] Branches cache valid — skipped.");
+                merge.LogInfo($"[{kind}] Project not ready yet, returning cached or empty.");
+                return GetCached(merge, isBranch) ?? Array.Empty<string>();
             }
 
-            if (merge._cachedTags == null || !merge._tagsCacheValid)
+            if (IsFetching(merge, isBranch))
             {
-                merge.LogInfo("[RefreshIfEmpty] Tags cache empty/invalid — fetching...");
-                await FetchAvailableTagsAsync(merge, force: false).ConfigureAwait(false);
+                merge.LogInfo($"[{kind}] Fetch already in progress, returning cache.");
+                return GetCached(merge, isBranch) ?? Array.Empty<string>();
+            }
+
+            if (!force && IsCacheValid(merge, isBranch) && GetCached(merge, isBranch) != null)
+            {
+                merge.LogInfo("[Cache] Using cached " + folder + ".");
+                return GetCached(merge, isBranch);
+            }
+
+            bool ownsOperation = false;
+
+            try
+            {
+                if (isBranch)
+                {
+                    if (Interlocked.CompareExchange(ref merge._isFetchingBranchesFlag, 1, 0) != 0)
+                        return GetCached(merge, isBranch) ?? Array.Empty<string>();
+                }
+                else
+                {
+                    if (Interlocked.CompareExchange(ref merge._isFetchingTagsFlag, 1, 0) != 0)
+                        return GetCached(merge, isBranch) ?? Array.Empty<string>();
+                }
+
+                ownsOperation = true;
+
+                if (!force && IsCacheValid(merge, isBranch) && GetCached(merge, isBranch) != null)
+                    return GetCached(merge, isBranch);
+
+                if (merge.SVNManager == null)
+                {
+                    merge.LogErrorLocal($"[{kind}] SVN Manager is not initialized.");
+                    return GetCached(merge, isBranch) ?? Array.Empty<string>();
+                }
+
+                token.ThrowIfCancellationRequested();
+
+                string repoRoot = await merge.GetRepoRootSafeAsync(token).ConfigureAwait(false);
+
+                if (string.IsNullOrWhiteSpace(repoRoot) || IsSvnErrorOutput(repoRoot))
+                {
+                    merge.LogErrorLocal($"[{kind}] Repo root not found.");
+                    return GetCached(merge, isBranch) ?? Array.Empty<string>();
+                }
+
+                string listUrl = $"{repoRoot.TrimEnd('/')}/{folder}";
+
+                merge.LogInfo($"[{kind}] Scanning at: {listUrl}");
+
+                string[] list = await merge.GetRepoListAsync(listUrl, token).ConfigureAwait(false);
+
+                if (list == null)
+                {
+                    merge.LogErrorLocal($"[{kind}] List failed, keeping cached value.");
+                    return GetCached(merge, isBranch) ?? Array.Empty<string>();
+                }
+
+                SetCache(merge, isBranch, list);
+
+                if (list.Length == 0)
+                {
+                    merge.LogInfo($"[{kind}] No {folder} found, folder may be empty or not exist yet.");
+                    return list;
+                }
+
+                merge.LogSuccess($"Found {list.Length} {folder}.");
+                return list;
+            }
+            catch (OperationCanceledException)
+            {
+                merge.LogWarning($"[{kind}] Fetch cancelled.");
+                return GetCached(merge, isBranch) ?? Array.Empty<string>();
+            }
+            catch (Exception ex)
+            {
+                merge.LogErrorLocal($"[{kind}] Scan failed: {ex.Message}");
+                return GetCached(merge, isBranch) ?? Array.Empty<string>();
+            }
+            finally
+            {
+                if (ownsOperation)
+                {
+                    if (isBranch)
+                        Interlocked.Exchange(ref merge._isFetchingBranchesFlag, 0);
+                    else
+                        Interlocked.Exchange(ref merge._isFetchingTagsFlag, 0);
+                }
+            }
+        }
+
+        private static string[] GetCached(SVNMerge merge, bool isBranch)
+        {
+            return isBranch ? merge._cachedBranches : merge._cachedTags;
+        }
+
+        private static bool IsCacheValid(SVNMerge merge, bool isBranch)
+        {
+            return isBranch
+                ? Volatile.Read(ref merge._branchesCacheValid)
+                : Volatile.Read(ref merge._tagsCacheValid);
+        }
+
+        private static bool IsFetching(SVNMerge merge, bool isBranch)
+        {
+            return isBranch
+                ? Interlocked.CompareExchange(ref merge._isFetchingBranchesFlag, 0, 0) == 1
+                : Interlocked.CompareExchange(ref merge._isFetchingTagsFlag, 0, 0) == 1;
+        }
+
+        private static void SetCache(SVNMerge merge, bool isBranch, string[] list)
+        {
+            if (isBranch)
+            {
+                merge._cachedBranches = list;
+                Volatile.Write(ref merge._branchesCacheValid, true);
             }
             else
             {
-                merge.LogInfo("[RefreshIfEmpty] Tags cache valid — skipped.");
+                merge._cachedTags = list;
+                Volatile.Write(ref merge._tagsCacheValid, true);
             }
+        }
+
+        private static bool IsSvnErrorOutput(string output)
+        {
+            if (string.IsNullOrWhiteSpace(output))
+                return false;
+
+            string trimmed = output.TrimStart();
+
+            return trimmed.StartsWith("svn: E", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.StartsWith("svn: W", StringComparison.OrdinalIgnoreCase);
         }
     }
 }

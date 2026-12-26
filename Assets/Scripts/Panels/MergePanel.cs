@@ -17,6 +17,8 @@ public class MergePanel : MonoBehaviour
         if (_svnManager == null || _mergeModule == null)
             ResolveReferences();
 
+        SvnPathSettingsOperations.RefreshPathStatus(_svnUI);
+
         SubscribeEvents();
         ClearMergeUI();
         if (_svnManager != null && string.IsNullOrEmpty(_svnManager.WorkingDir) && _svnManager.IsProcessing)
@@ -161,6 +163,18 @@ public class MergePanel : MonoBehaviour
     public void Button_CherryPickDryRun() => SafeFireAndForget(CherryPickDryRunAsync);
 
     #endregion
+
+    public void Button_ValidateAncestry()
+    {
+        var settings = _svnManager?.GetModule<SVNSettings>();
+        if (settings != null)
+            settings.ValidateAncestry();
+    }
+
+    public void Button_OpenPathSettings()
+    {
+        _svnManager?.PanelHandler?.Button_OpenSettings();
+    }
 
     private async void SafeFireAndForget(Func<Task> operation)
     {
@@ -482,5 +496,48 @@ public class MergePanel : MonoBehaviour
                 }
             }
         });
+    }
+
+    // W MergePanel dodaj metodę:
+
+    public async void Button_DetectPathSettings()
+    {
+        if (!EnsureReady()) return;
+
+        try
+        {
+            var settings = SvnPathSettings.Load();
+            var wc = await SvnWcInfo.ReadAsync(_svnManager.WorkingDir, System.Threading.CancellationToken.None);
+
+            settings.RepoRootUrl = wc.RepoRoot;
+            settings.AutoDetectRepoRoot = false;
+
+            UnityMainThreadDispatcher.Enqueue(() =>
+            {
+                if (_svnUI?.SettingsRepoRootUrlInput != null)
+                    _svnUI.SettingsRepoRootUrlInput.text = settings.RepoRootUrl;
+
+                SVNLogBridge.LogLine($"[Detect] Repo root: {settings.RepoRootUrl}");
+                SVNLogBridge.LogLine($"[Detect] WC: {wc.RelativeUrl} @ r{wc.Revision}");
+
+                if (wc.IsContainerCheckout(settings))
+                {
+                    SVNLogBridge.LogLine($"<color=yellow>[Detect] Warning: WC siedzi na '{wc.RelativeUrl}' (root/kontener).</color>");
+                    SVNLogBridge.LogLine($"<color=yellow>Ustaw 'WC anchor' na 'trunk' albo zrób checkout ^/{settings.TrunkRepoPath}</color>");
+                }
+                else
+                {
+                    SVNLogBridge.LogLine($"<color=green>[Detect] WC jest poprawnie zakotwiczony na branchu.</color>");
+                }
+
+                settings.Save();
+                SVNLogBridge.LogLine("[Detect] Settings saved to ProjectSettings/SvnPathSettings.json");
+            });
+        }
+        catch (Exception ex)
+        {
+            SVNLogBridge.LogError($"[Detect] Error: {ex.Message}");
+            Debug.LogException(ex);
+        }
     }
 }

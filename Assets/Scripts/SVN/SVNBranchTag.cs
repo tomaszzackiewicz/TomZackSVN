@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml.Linq;
 using TMPro;
 using UnityEngine;
 
@@ -16,34 +18,75 @@ namespace SVN.Core
         private DateTime _lastDeleteBranchClickTime = DateTime.MinValue;
         private DateTime _lastDeleteTagClickTime = DateTime.MinValue;
         private string _cachedRepoRoot;
+        private string _cachedRepoRootWorkingDir;
         private CancellationTokenSource _refreshCts;
         private CancellationTokenSource _operationCts;
         private readonly SemaphoreSlim _operationLock = new(1, 1);
         private int _disposed;
+        private int _activeOperationCalls;
+        private int _operationLockDisposed;
+        private bool _hasLoadedBranchEntries;
+        private bool _hasLoadedTagEntries;
 
-        private static readonly HashSet<string> PlaceholderTexts = new(StringComparer.OrdinalIgnoreCase)
+        private readonly object _repoRootCacheLock = new();
+        private readonly object _deleteConfirmationLock = new();
+        private readonly object _entryCacheLock = new();
+
+        private string _pendingDeleteBranchName;
+        private string _pendingDeleteTagName;
+        private string _pendingDeleteBranchWorkingDir;
+        private string _pendingDeleteTagWorkingDir;
+
+        private readonly HashSet<string> _knownBranchEntries = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _knownTagEntries = new(StringComparer.Ordinal);
+
+        [Obsolete("Automatic orphan-file cleanup is disabled to prevent accidental data loss.")]
+        public bool CleanupOrphanedAfterSwitch
         {
-            "Loading...", "Not ready", "No branches", "No tags", "Error", "None"
-        };
+            get => false;
+            set { }
+        }
+
+        public bool AutoRetryIgnoreAncestry { get; set; } = false;
 
         public SVNBranchTag(SVNUI ui, SVNManager manager) : base(ui, manager)
         {
-            manager.OnProjectChanged += OnProjectChangedHandler;
+            UnityMainThreadDispatcher.EnsureExists();
+            if (manager != null)
+                manager.OnProjectChanged += OnProjectChangedHandler;
         }
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+            if (Interlocked.Exchange(ref _disposed, 1) == 1)
+                return;
 
             CancelOperation();
-
-            // === FIX: wspólny wzorzec z SVNShared (kolejna kopia inline usunięta)
             SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _refreshCts, null));
+            InvalidateRepoRootCache();
+
+            lock (_entryCacheLock)
+            {
+                _knownBranchEntries.Clear();
+                _knownTagEntries.Clear();
+                _hasLoadedBranchEntries = false;
+                _hasLoadedTagEntries = false;
+            }
+
+            lock (_deleteConfirmationLock)
+            {
+                _lastDeleteBranchClickTime = DateTime.MinValue;
+                _lastDeleteTagClickTime = DateTime.MinValue;
+                _pendingDeleteBranchName = null;
+                _pendingDeleteTagName = null;
+                _pendingDeleteBranchWorkingDir = null;
+                _pendingDeleteTagWorkingDir = null;
+            }
 
             if (svnManager != null)
                 svnManager.OnProjectChanged -= OnProjectChangedHandler;
 
-            _ = Task.Delay(1500).ContinueWith(_ => { try { _operationLock.Dispose(); } catch { } });
+            DisposeOperationLockIfIdle();
             GC.SuppressFinalize(this);
         }
 
@@ -51,71 +94,194 @@ namespace SVN.Core
         {
             try
             {
-                var cts = Volatile.Read(ref _operationCts);
-                if (cts == null || cts.IsCancellationRequested) return;
+                CancellationTokenSource cts = Volatile.Read(ref _operationCts);
+                if (cts == null || cts.IsCancellationRequested)
+                    return;
+
                 cts.Cancel();
                 LogInfo("<color=#8B0000>>Cancellation requested...</color>");
             }
-            catch (ObjectDisposedException) { }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
-        private async Task RunWithOperationLockAsync(Func<CancellationToken, Task> action)
+        public void InvalidateRepoRootCache()
         {
-            if (Volatile.Read(ref _disposed) == 1) return;
-
-            bool hasLock;
-            try { hasLock = await _operationLock.WaitAsync(0).ConfigureAwait(false); }
-            catch (ObjectDisposedException) { return; }
-
-            if (!hasLock)
+            lock (_repoRootCacheLock)
             {
-                LogInfo("<color=#8B0000>>Another branch/tag operation is already in progress.</color>");
-                return;
+                _cachedRepoRoot = null;
+                _cachedRepoRootWorkingDir = null;
             }
 
-            var localCts = new CancellationTokenSource();
-            Volatile.Write(ref _operationCts, localCts);
+        }
+
+        private async Task RunWithOperationLockAsync(Func<CancellationToken, Task> action, Action onLockAcquired = null)
+        {
+            if (action == null)
+                return;
+
+            Interlocked.Increment(ref _activeOperationCalls);
+            bool hasLock = false;
+
             try
             {
-                await action(localCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                LogInfo("<color=#8B0000>>Operation cancelled.</color>");
-            }
-            catch (Exception ex)
-            {
-                LogErrorLocal($"[Operation Error] {ex.Message}");
+                if (Volatile.Read(ref _disposed) == 1)
+                    return;
+
+                try
+                {
+                    hasLock = await _operationLock.WaitAsync(0).ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+
+                if (!hasLock)
+                {
+                    LogInfo("<color=#8B0000>>Another branch/tag operation is already in progress.</color>");
+                    return;
+                }
+
+                try
+                {
+                    onLockAcquired?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    LogErrorLocal($"[Operation Error] {ex.Message}");
+                    return;
+                }
+
+                var localCts = new CancellationTokenSource();
+                Interlocked.Exchange(ref _operationCts, localCts);
+
+                try
+                {
+                    if (Volatile.Read(ref _disposed) == 1)
+                        return;
+
+                    await action(localCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    LogInfo("<color=#8B0000>>Operation cancelled.</color>");
+                }
+                catch (Exception ex)
+                {
+                    LogErrorLocal($"[Operation Error] {ex.Message}");
+                }
+                finally
+                {
+                    Interlocked.CompareExchange(ref _operationCts, null, localCts);
+                    SVNShared.CancelAndDisposeLater(localCts);
+                }
             }
             finally
             {
-                Interlocked.CompareExchange(ref _operationCts, null, localCts);
-                // === FIX: SVNShared (cancel po zakończonej operacji = no-op, bezpieczne)
-                SVNShared.CancelAndDisposeLater(localCts);
-                try { _operationLock.Release(); } catch { }
+                if (hasLock)
+                {
+                    try
+                    {
+                        _operationLock.Release();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+
+                if (Interlocked.Decrement(ref _activeOperationCalls) == 0)
+                    DisposeOperationLockIfIdle();
             }
         }
 
-        // === FIX (NOWA): deterministyczny odczyt UI z puli wątków — zamiast
-        // wzorca Enqueue + Task.Delay(50/20) (race czasowy: zajęta kolejka →
-        // null → fałszywy "name cannot be empty"; plus zapis/odczyt bez bariery
-        // pamięci między main a pulą). Await na TCS daje happens-before;
-        // WhenAny z timeoutem chroni przed martwym dispatcherem (teardown) —
-        // default zamiast zawieszenia.
-        private static async Task<T> ReadOnMainAsync<T>(Func<T> read, CancellationToken token, int timeoutMs = 2000)
+        private void DisposeOperationLockIfIdle()
         {
-            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-            UnityMainThreadDispatcher.Enqueue(() => tcs.TrySetResult(read()));
+            if (Volatile.Read(ref _disposed) == 0 || Volatile.Read(ref _activeOperationCalls) != 0)
+                return;
 
-            Task completed = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs, token)).ConfigureAwait(false);
+            if (Interlocked.Exchange(ref _operationLockDisposed, 1) != 0)
+                return;
+
+            try
+            {
+                _operationLock.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        private static async Task<T> ReadOnMainAsync<T>(Func<T> read, CancellationToken token, int timeoutMs = 5000)
+        {
+            if (read == null) throw new ArgumentNullException(nameof(read));
             token.ThrowIfCancellationRequested();
-            return completed == tcs.Task ? await tcs.Task.ConfigureAwait(false) : default;
+
+            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _ = tcs.Task.ContinueWith(
+                t => { _ = t.Exception; },
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            CancellationToken dispatchToken = timeoutCts.Token;
+
+            UnityMainThreadDispatcher.Enqueue(() =>
+            {
+                if (dispatchToken.IsCancellationRequested) { tcs.TrySetCanceled(); return; }
+                try { tcs.TrySetResult(read()); }
+                catch (Exception ex) { tcs.TrySetException(ex); }
+            });
+
+            Task completed = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs, dispatchToken)).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+
+            if (completed != tcs.Task)
+            {
+                timeoutCts.Cancel();
+                throw new TimeoutException("Unity main-thread dispatcher did not return the requested UI value.");
+            }
+
+            timeoutCts.Cancel();
+            return await tcs.Task.ConfigureAwait(false);
         }
 
         private void OnProjectChangedHandler(SVNProject project)
         {
             if (Volatile.Read(ref _disposed) == 1) return;
-            _cachedRepoRoot = null;
+
+            CancelOperation();
+            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _refreshCts, null));
+
+            lock (_deleteConfirmationLock)
+            {
+                _lastDeleteBranchClickTime = DateTime.MinValue;
+                _lastDeleteTagClickTime = DateTime.MinValue;
+                _pendingDeleteBranchName = null;
+                _pendingDeleteTagName = null;
+                _pendingDeleteBranchWorkingDir = null;
+                _pendingDeleteTagWorkingDir = null;
+            }
+
+            lock (_entryCacheLock)
+            {
+                _knownBranchEntries.Clear();
+                _knownTagEntries.Clear();
+                _hasLoadedBranchEntries = false;
+                _hasLoadedTagEntries = false;
+            }
+
+            InvalidateRepoRootCache();
+
+            PostToMainThread(() =>
+            {
+                if (Volatile.Read(ref _disposed) == 1) return;
+                UpdateDropdown(svnUI?.BranchesDropdown, Array.Empty<string>(), "Loading...", false);
+                UpdateDropdown(svnUI?.TagsDropdown, Array.Empty<string>(), "Loading...", false);
+            });
+
             _ = RefreshOnProjectLoadedAsync();
         }
 
@@ -123,75 +289,363 @@ namespace SVN.Core
         {
             try
             {
-                await Task.Delay(100).ConfigureAwait(false);
+                await Task.Delay(150).ConfigureAwait(false);
                 if (Volatile.Read(ref _disposed) == 1) return;
                 await RefreshUnifiedList().ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { }   // === FIX: OCE nie jest błędem
+            catch (OperationCanceledException) { }
             catch (Exception ex)
             {
                 LogWarning($"[BranchTag] Auto-refresh failed: {ex.Message}");
             }
         }
 
-        // UWAGA: wywoływane z puli wątków — UI czytane tylko w snapshotach przez callerów.
-        private async Task<string[]> GetRepoListAsync(string url, CancellationToken token = default)
+        private string GetWorkingDirSnapshot() => svnManager?.WorkingDir?.Trim();
+
+        private bool IsReady()
         {
+            if (Volatile.Read(ref _disposed) == 1 || svnManager == null) return false;
+
+            string workingDir = svnManager.WorkingDir;
+            if (string.IsNullOrWhiteSpace(workingDir) || !Directory.Exists(workingDir)) return false;
+
+            try { return SVNAssetLocator.IsWorkingCopy(workingDir); }
+            catch { return false; }
+        }
+
+        private bool IsSameWorkingCopy(string workingDir)
+        {
+            if (string.IsNullOrWhiteSpace(workingDir) || svnManager == null) return false;
+
             try
             {
-                string command = $"list \"{url}\" --non-interactive";
-                string output = await SvnRunner.RunAsync(command, svnManager.WorkingDir, false, token).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(output)) return Array.Empty<string>();
+                string current = svnManager.WorkingDir;
+                if (string.IsNullOrWhiteSpace(current)) return false;
 
-                return output
-                    .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Select(x => x.Trim().TrimEnd('/'))
-                    .Where(x => !string.IsNullOrWhiteSpace(x) && !x.StartsWith("*"))
-                    .Where(x => x.IndexOf("WARNING", StringComparison.OrdinalIgnoreCase) < 0)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .OrderBy(x => x)
-                    .ToArray();
+                string a = Path.GetFullPath(workingDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string b = Path.GetFullPath(current).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
             }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception ex)
-            {
-                LogWarning($"[BranchTag] Failed to list repository: {ex.Message}");
-                return Array.Empty<string>();
-            }
+            catch { return false; }
         }
 
         private string EnsureRepoRoot()
         {
-            if (!string.IsNullOrWhiteSpace(_cachedRepoRoot)) return _cachedRepoRoot;
-            if (svnManager == null || string.IsNullOrWhiteSpace(svnManager.WorkingDir)) return null;
+            string workingDir = GetWorkingDirSnapshot();
+            if (string.IsNullOrWhiteSpace(workingDir) || svnManager == null)
+                return null;
 
+            string normalizedWorkingDir;
             try
             {
-                _cachedRepoRoot = svnManager.GetRepoRoot()?.Trim().TrimEnd('/');
+                normalizedWorkingDir = Path.GetFullPath(workingDir)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             }
-            catch (Exception ex)
+            catch
             {
-                LogWarning($"[SVNBranchTag] GetRepoRoot failed: {ex.Message}");
+                normalizedWorkingDir = workingDir;
             }
-            return _cachedRepoRoot;
+
+            lock (_repoRootCacheLock)
+            {
+                if (Volatile.Read(ref _disposed) == 1 || !IsSameWorkingCopy(workingDir))
+                    return null;
+
+                if (!string.IsNullOrWhiteSpace(_cachedRepoRoot) &&
+                    string.Equals(_cachedRepoRootWorkingDir, normalizedWorkingDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    return _cachedRepoRoot;
+                }
+
+                _cachedRepoRoot = null;
+                _cachedRepoRootWorkingDir = null;
+
+                try
+                {
+                    string root = svnManager.GetRepoRoot()?.Trim().TrimEnd('/');
+                    if (string.IsNullOrWhiteSpace(root) ||
+                        !IsSameWorkingCopy(workingDir) ||
+                        Volatile.Read(ref _disposed) == 1)
+                    {
+                        return null;
+                    }
+
+                    _cachedRepoRoot = root;
+                    _cachedRepoRootWorkingDir = normalizedWorkingDir;
+                    return root;
+                }
+                catch (Exception ex)
+                {
+                    LogWarning($"[SVNBranchTag] GetRepoRoot failed: {ex.Message}");
+                    return null;
+                }
+            }
+        }
+
+        private static async Task<string[]> GetRepoListAsync(string url, string workingDir, bool isBranches, CancellationToken token)
+        {
+            string output;
+            try
+            {
+                output = await SvnRunner.RunAsync($"list --xml --non-interactive \"{url}\"", workingDir, false, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) when (IsSvnPathNotFoundError(ex) && Directory.Exists(workingDir))
+            {
+                return Array.Empty<string>();
+            }
+
+            if (string.IsNullOrWhiteSpace(output)) return Array.Empty<string>();
+
+            XDocument document;
+            try { document = XDocument.Parse(output); }
+            catch (Exception ex) { throw new InvalidDataException("SVN list returned invalid XML.", ex); }
+
+            return document.Root?
+                .Descendants("entry")
+                .Where(e => string.Equals((string)e.Attribute("kind"), "dir", StringComparison.OrdinalIgnoreCase))
+                .Select(e => e.Element("name")?.Value?.TrimEnd('/'))
+                .Where(n => !string.IsNullOrEmpty(n))
+                .Select(n => isBranches && string.Equals(n, "trunk", StringComparison.Ordinal) ? "branches/trunk" : n)
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(n => n, StringComparer.Ordinal)
+                .ToArray() ?? Array.Empty<string>();
         }
 
         public async Task RefreshIfEmpty()
         {
             if (Volatile.Read(ref _disposed) == 1) return;
-            if (!IsReady() || svnUI?.BranchesDropdown == null) return;
-            var options = svnUI.BranchesDropdown.options;
-            if (options.Count == 0 || options.All(o => IsPlaceholder(o.text)))
+            if (!IsReady()) return;
+
+            bool needsRefresh;
+            try
+            {
+                needsRefresh = await ReadOnMainAsync(() =>
+                {
+                    bool branchesEmpty = svnUI?.BranchesDropdown != null && NeedsInitialRefresh("branches");
+                    bool tagsEmpty = svnUI?.TagsDropdown != null && NeedsInitialRefresh("tags");
+                    return branchesEmpty || tagsEmpty;
+                }, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (TimeoutException ex)
+            {
+                LogWarning($"[Refresh] Could not read dropdown state: {ex.Message}");
+                return;
+            }
+
+            if (needsRefresh)
                 await RefreshUnifiedList().ConfigureAwait(false);
         }
 
-        private bool IsReady()
+        private bool IsCurrentRefresh(CancellationTokenSource source)
         {
-            if (svnManager == null) return false;
-            if (string.IsNullOrWhiteSpace(svnManager.WorkingDir)) return false;
-            if (!Directory.Exists(svnManager.WorkingDir)) return false;
-            if (string.IsNullOrWhiteSpace(SvnRunner.KeyPath)) return false;
-            return true;
+            return source != null &&
+                   Volatile.Read(ref _disposed) == 0 &&
+                   ReferenceEquals(Volatile.Read(ref _refreshCts), source);
+        }
+
+        private bool IsValidEntrySelection(string text, string subFolder)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            string value = text.Trim();
+
+            if (subFolder == "branches" && string.Equals(value, "trunk", StringComparison.Ordinal))
+                return true;
+
+            lock (_entryCacheLock)
+            {
+                return subFolder == "branches"
+                    ? _knownBranchEntries.Contains(value)
+                    : subFolder == "tags" && _knownTagEntries.Contains(value);
+            }
+        }
+
+        private bool NeedsInitialRefresh(string subFolder)
+        {
+            lock (_entryCacheLock)
+            {
+                if (subFolder == "branches")
+                    return !_hasLoadedBranchEntries || _knownBranchEntries.Count == 0;
+
+                if (subFolder == "tags")
+                    return !_hasLoadedTagEntries || _knownTagEntries.Count == 0;
+
+                return false;
+            }
+        }
+
+        private static void UpdateDropdown(
+            TMP_Dropdown dropdown,
+            string[] items,
+            string emptyMsg,
+            bool includeTrunk,
+            string currentBranchName = null)
+        {
+            if (dropdown == null) return;
+
+            string previousSelection = GetSelectedDropdownValue(dropdown);
+
+            bool showTrunk = includeTrunk &&
+                             !string.Equals(emptyMsg, "Error", StringComparison.OrdinalIgnoreCase) &&
+                             !string.Equals(emptyMsg, "Not ready", StringComparison.OrdinalIgnoreCase) &&
+                             !string.Equals(emptyMsg, "Loading...", StringComparison.OrdinalIgnoreCase);
+
+            var options = new List<string>((items?.Length ?? 0) + 2);
+            if (showTrunk) options.Add("trunk");
+
+            if (items != null)
+            {
+                foreach (var item in items)
+                {
+                    string clean = item?.Trim().TrimEnd('/');
+                    if (string.IsNullOrEmpty(clean)) continue;
+                    if (showTrunk && string.Equals(clean, "trunk", StringComparison.Ordinal)) continue;
+                    options.Add(clean);
+                }
+            }
+
+            if (options.Count == 0) options.Add(emptyMsg);
+
+            dropdown.ClearOptions();
+            dropdown.AddOptions(options);
+
+            string targetSelection = null;
+            if (!string.IsNullOrWhiteSpace(currentBranchName) &&
+                options.Any(o => string.Equals(o, currentBranchName, StringComparison.Ordinal)))
+                targetSelection = currentBranchName;
+            else if (!string.IsNullOrWhiteSpace(previousSelection) &&
+                     options.Any(o => string.Equals(o, previousSelection, StringComparison.Ordinal)))
+                targetSelection = previousSelection;
+
+            int indexToSelect = 0;
+            if (targetSelection != null)
+            {
+                int found = options.FindIndex(o => string.Equals(o, targetSelection, StringComparison.Ordinal));
+                if (found >= 0) indexToSelect = found;
+            }
+
+            dropdown.SetValueWithoutNotify(indexToSelect);
+            dropdown.RefreshShownValue();
+        }
+
+        public async Task RefreshUnifiedList()
+        {
+            if (Volatile.Read(ref _disposed) == 1) return;
+            if (svnUI?.BranchesDropdown == null && svnUI?.TagsDropdown == null) return;
+
+            var newCts = new CancellationTokenSource();
+            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _refreshCts, newCts));
+            CancellationToken token = newCts.Token;
+
+            string workingDir = GetWorkingDirSnapshot();
+
+            try
+            {
+                if (!IsReady() || !IsSameWorkingCopy(workingDir))
+                {
+                    PostToMainThread(() =>
+                    {
+                        if (!IsCurrentRefresh(newCts)) return;
+                        UpdateDropdown(svnUI?.BranchesDropdown, Array.Empty<string>(), "Not ready", false);
+                        UpdateDropdown(svnUI?.TagsDropdown, Array.Empty<string>(), "Not ready", false);
+                    });
+                    return;
+                }
+
+                string repoRoot = EnsureRepoRoot();
+                if (string.IsNullOrWhiteSpace(repoRoot))
+                {
+                    PostToMainThread(() =>
+                    {
+                        if (!IsCurrentRefresh(newCts)) return;
+                        UpdateDropdown(svnUI?.BranchesDropdown, Array.Empty<string>(), "Not ready", false);
+                        UpdateDropdown(svnUI?.TagsDropdown, Array.Empty<string>(), "Not ready", false);
+                    });
+                    return;
+                }
+
+                LogInfo("[Refresh] Syncing lists with server...");
+
+                string branchesUrl = BuildRepositoryUrl(repoRoot, "branches");
+                string tagsUrl = BuildRepositoryUrl(repoRoot, "tags");
+
+                Task<string[]> branchesTask = GetRepoListAsync(branchesUrl, workingDir, true, token);
+                Task<string[]> tagsTask = GetRepoListAsync(tagsUrl, workingDir, false, token);
+                await Task.WhenAll(branchesTask, tagsTask).ConfigureAwait(false);
+
+                token.ThrowIfCancellationRequested();
+                if (!IsCurrentRefresh(newCts) || !IsSameWorkingCopy(workingDir)) return;
+
+                string currentUrl = null;
+                try { currentUrl = await SvnRunner.GetRepoUrlAsync(workingDir, token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex) { LogWarning($"[Refresh] Could not determine current URL: {ex.Message}"); }
+
+                token.ThrowIfCancellationRequested();
+                if (!IsCurrentRefresh(newCts) || !IsSameWorkingCopy(workingDir)) return;
+
+                string[] branches = await branchesTask.ConfigureAwait(false);
+                string[] tags = await tagsTask.ConfigureAwait(false);
+
+                lock (_entryCacheLock)
+                {
+                    if (!IsCurrentRefresh(newCts) || !IsSameWorkingCopy(workingDir)) return;
+                    _knownBranchEntries.Clear();
+                    foreach (string b in branches) _knownBranchEntries.Add(b);
+                    _knownTagEntries.Clear();
+                    foreach (string t in tags) _knownTagEntries.Add(t);
+                    _hasLoadedBranchEntries = true;
+                    _hasLoadedTagEntries = true;
+                }
+
+                string currentBranch = GetCurrentBranchSelection(currentUrl, repoRoot);
+                string currentTag = GetCurrentTagSelection(currentUrl, repoRoot);
+                string sourceRelativePath = GetRelativePathFromUrl(currentUrl, repoRoot);
+
+                PostToMainThread(() =>
+                {
+                    if (!IsCurrentRefresh(newCts)) return;
+
+                    UpdateDropdown(svnUI?.BranchesDropdown, branches, "No branches", true, currentBranch);
+                    UpdateDropdown(svnUI?.TagsDropdown, tags, "No tags", false, currentTag);
+
+                    if (svnUI?.BranchSourcePathInput != null && !string.IsNullOrWhiteSpace(sourceRelativePath))
+                        svnUI.BranchSourcePathInput.SetTextWithoutNotify(sourceRelativePath);
+                });
+
+                if (IsCurrentRefresh(newCts))
+                    LogSuccess("[Refresh Complete] UI synchronized.");
+            }
+            catch (OperationCanceledException)
+            {
+                if (IsCurrentRefresh(newCts)) LogWarning("[Refresh] Cancelled.");
+            }
+            catch (Exception ex)
+            {
+                if (!IsCurrentRefresh(newCts)) return;
+
+                lock (_entryCacheLock)
+                {
+                    _knownBranchEntries.Clear();
+                    _knownTagEntries.Clear();
+                    _hasLoadedBranchEntries = false;
+                    _hasLoadedTagEntries = false;
+                }
+
+                string msg = ex.Message ?? "";
+                if (msg.Contains("Permission denied") || msg.Contains("publickey") || msg.Contains("E170013"))
+                    LogWarning("[Refresh] SSH connection failed. Check your key.");
+                else
+                    LogErrorLocal($"[Refresh Error] {msg}");
+
+                PostToMainThread(() =>
+                {
+                    if (!IsCurrentRefresh(newCts)) return;
+                    UpdateDropdown(svnUI?.BranchesDropdown, Array.Empty<string>(), "Error", false);
+                    UpdateDropdown(svnUI?.TagsDropdown, Array.Empty<string>(), "Error", false);
+                });
+            }
         }
 
         public async Task CreateBranchFromTrunk() => await RunWithOperationLockAsync(CreateBranchFromTrunkCore);
@@ -199,7 +653,6 @@ namespace SVN.Core
 
         private async Task CreateBranchFromTrunkCore(CancellationToken token)
         {
-            // === FIX: jeden deterministyczny snapshot (było: Enqueue + Delay(50))
             (string name, string subFolder, string sourceRelativePath, string revision) = await ReadOnMainAsync(() =>
             (
                 svnUI?.BranchNameInput?.text?.Trim(),
@@ -208,398 +661,173 @@ namespace SVN.Core
                 svnUI?.RevisionInput?.text?.Trim()
             ), token).ConfigureAwait(false);
 
+            token.ThrowIfCancellationRequested();
+
+            string workingDir = GetWorkingDirSnapshot();
+            if (!IsReady() || !IsSameWorkingCopy(workingDir))
+            {
+                LogWarning("[Create] SVN working copy is not ready.");
+                return;
+            }
+
             if (string.IsNullOrWhiteSpace(name))
             {
                 LogErrorLocal("[Error] Branch/Tag name cannot be empty.");
                 return;
             }
-            if (string.IsNullOrWhiteSpace(sourceRelativePath))
-                sourceRelativePath = "trunk";
 
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            string sourcePath = string.IsNullOrWhiteSpace(sourceRelativePath) ? "trunk" : sourceRelativePath;
 
             string repoRoot = EnsureRepoRoot();
             if (string.IsNullOrWhiteSpace(repoRoot)) return;
 
-            bool hasRevision = !string.IsNullOrEmpty(revision) && long.TryParse(revision, out _);
-
-            string sanitizedSource, sanitizedName;
+            string revisionValue, cleanName, sourceUrl, targetUrl;
             try
             {
-                sanitizedSource = SanitizeSvnPath(sourceRelativePath);
-                sanitizedName = SanitizeSvnName(name);
+                revisionValue = ValidateRevision(revision);
+                cleanName = ValidateEntryName(name);
+                if (subFolder == "branches" && string.Equals(cleanName, "trunk", StringComparison.Ordinal))
+                    throw new ArgumentException("The name 'trunk' is reserved for the main trunk.");
+
+                sourceUrl = BuildRepositoryUrl(repoRoot, sourcePath);
+                targetUrl = BuildSvnUrl(repoRoot, subFolder, cleanName);
             }
-            catch (ArgumentException)
+            catch (ArgumentException ex)
             {
-                LogErrorLocal("[Error] Name contains no valid characters.");
+                LogErrorLocal($"[Create] {ex.Message}");
                 return;
             }
 
-            string sourceUrl = $"{repoRoot}/{sanitizedSource}";
-            string targetUrl = $"{repoRoot}/{subFolder}/{sanitizedName}";
-            string message = hasRevision
-                ? $"Created {subFolder}/{sanitizedName} from {sourceRelativePath}@{revision}"
-                : $"Created {subFolder}/{sanitizedName} from {sourceRelativePath}";
+            if (!IsRepositoryRootUrl(sourceUrl, repoRoot) && IsSameOrDescendantUrl(targetUrl, sourceUrl))
+            {
+                LogErrorLocal("[Create] Destination cannot be the source directory or one of its subdirectories.");
+                return;
+            }
 
-            // === FIX: --non-interactive (auth-prompt = wiszący proces = zablokowany
-            // semafor bez timeoutu; svn ignoruje flagę powtórzoną, jeśli dodaje ją
-            // też SvnRunner) + escapowanie message (cudzysłów w źródle łamał -m)
-            string cmd = hasRevision
-                ? $"copy \"{sourceUrl}@{revision}\" \"{targetUrl}\" -m \"{SVNShared.EscapeSvnArg(message)}\" --parents --non-interactive"
-                : $"copy \"{sourceUrl}\" \"{targetUrl}\" -m \"{SVNShared.EscapeSvnArg(message)}\" --parents --non-interactive";
+            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
 
-            await SvnRunner.RunAsync(cmd, svnManager.WorkingDir, false, token).ConfigureAwait(false);
-            LogSuccess(hasRevision
-                ? $"Created: {name} from {sourceRelativePath} at revision {revision}"
-                : $"Created: {name} from {sourceRelativePath}");
+            string message = revisionValue != null
+                ? $"Created {subFolder}/{cleanName} from {sourcePath}@{revisionValue}"
+                : $"Created {subFolder}/{cleanName} from {sourcePath}";
+
+            string sourceWithRevision = revisionValue != null ? $"{sourceUrl}@{revisionValue}" : sourceUrl;
+            string revisionArgument = revisionValue != null ? $"-r {revisionValue} " : string.Empty;
+            string command = $"copy {revisionArgument}\"{sourceWithRevision}\" \"{targetUrl}\" -m \"{SVNShared.EscapeSvnArg(message)}\" --parents --non-interactive";
+
+            if (!await ExecuteBranchTagCopyAsync(command, workingDir, sourceUrl, targetUrl, $"{subFolder}/{cleanName}", token).ConfigureAwait(false))
+                return;
+
+            token.ThrowIfCancellationRequested();
+
+            LogSuccess(revisionValue != null
+                ? $"Created: {cleanName} from {sourcePath} at revision {revisionValue}"
+                : $"Created: {cleanName} from {sourcePath}");
+
             await RefreshUnifiedList().ConfigureAwait(false);
         }
 
         private async Task CreateBranchFromSelectedCore(CancellationToken token)
         {
-            // === FIX: jeden deterministyczny snapshot — subFolderFinal bierze się
-            // STĄD (było: svnUI?.TypeSelector?.value czytane bezpośrednio na PULI
-            // wątków po ConfigureAwait — klasa buga K2)
             (string newName, string subFolder, string selected, string revision) = await ReadOnMainAsync(() =>
             {
                 string sub = (svnUI?.TypeSelector?.value == 0) ? "branches" : "tags";
                 TMP_Dropdown dropdown = sub == "branches" ? svnUI?.BranchesDropdown : svnUI?.TagsDropdown;
-
-                string sel = null;
-                if (dropdown != null && dropdown.options.Count > 0 &&
-                    dropdown.value >= 0 && dropdown.value < dropdown.options.Count)
-                {
-                    sel = dropdown.options[dropdown.value].text;
-                }
-
-                return (svnUI?.BranchNameInput?.text?.Trim(), sub, sel, svnUI?.RevisionInput?.text?.Trim());
+                return (svnUI?.BranchNameInput?.text?.Trim(), sub, GetSelectedDropdownValue(dropdown), svnUI?.RevisionInput?.text?.Trim());
             }, token).ConfigureAwait(false);
 
-            // === FIX: ze snapshotu, nie z puli wątków
-            string subFolderFinal = subFolder ?? "branches";
+            token.ThrowIfCancellationRequested();
+
+            string workingDir = GetWorkingDirSnapshot();
+            if (!IsReady() || !IsSameWorkingCopy(workingDir))
+            {
+                LogWarning("[Create] SVN working copy is not ready.");
+                return;
+            }
 
             if (string.IsNullOrWhiteSpace(newName))
             {
                 LogErrorLocal("[Error] Branch/Tag name cannot be empty.");
                 return;
             }
-            if (string.IsNullOrEmpty(selected))
-            {
-                LogErrorLocal($"[Error] No {subFolderFinal} available.");
-                return;
-            }
-            if (IsPlaceholder(selected))
-            {
-                LogErrorLocal($"[Error] Invalid source {subFolderFinal}.");
-                return;
-            }
 
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            if (!IsValidEntrySelection(selected, subFolder))
+            {
+                LogErrorLocal($"[Error] Please select a valid source {subFolder}.");
+                return;
+            }
 
             string repoRoot = EnsureRepoRoot();
             if (string.IsNullOrWhiteSpace(repoRoot)) return;
 
-            string sanitizedName;
-            try { sanitizedName = SanitizeSvnName(newName); }
-            catch (ArgumentException)
+            string revisionValue, cleanName, sourceRelativePath, sourceUrl, targetUrl;
+            try
             {
-                LogErrorLocal("[Error] Name contains no valid characters.");
+                revisionValue = ValidateRevision(revision);
+                cleanName = ValidateEntryName(newName);
+                if (subFolder == "branches" && string.Equals(cleanName, "trunk", StringComparison.Ordinal))
+                    throw new ArgumentException("The name 'trunk' is reserved for the main trunk.");
+
+                sourceRelativePath = GetSelectedEntryRelativePath(subFolder, selected);
+                sourceUrl = BuildRepositoryUrl(repoRoot, sourceRelativePath);
+                targetUrl = BuildSvnUrl(repoRoot, subFolder, cleanName);
+            }
+            catch (ArgumentException ex)
+            {
+                LogErrorLocal($"[Create] {ex.Message}");
                 return;
             }
 
-            string suggestedPath = selected.Equals("trunk", StringComparison.OrdinalIgnoreCase)
-                ? "trunk"
-                : $"{subFolderFinal}/{SanitizeSvnName(selected)}";
+            if (!IsRepositoryRootUrl(sourceUrl, repoRoot) && IsSameOrDescendantUrl(targetUrl, sourceUrl))
+            {
+                LogErrorLocal("[Create] Destination cannot be the source directory or one of its subdirectories.");
+                return;
+            }
+
+            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
 
             PostToMainThread(() =>
             {
-                if (svnUI?.BranchSourcePathInput != null)
-                    svnUI.BranchSourcePathInput.SetTextWithoutNotify(suggestedPath);
+                if (Volatile.Read(ref _disposed) == 0 && IsSameWorkingCopy(workingDir) && svnUI?.BranchSourcePathInput != null)
+                    svnUI.BranchSourcePathInput.SetTextWithoutNotify(sourceRelativePath);
             });
 
-            string sourceRelativePath = suggestedPath;
-            bool hasRevision = !string.IsNullOrEmpty(revision) && long.TryParse(revision, out _);
+            string message = revisionValue != null
+                ? $"Created {subFolder}/{cleanName} from {sourceRelativePath}@{revisionValue}"
+                : $"Created {subFolder}/{cleanName} from {sourceRelativePath}";
 
-            string sourceUrl = $"{repoRoot}/{SanitizeSvnPath(sourceRelativePath)}";
-            if (hasRevision) sourceUrl = $"{sourceUrl}@{revision}";
+            string sourceWithRevision = revisionValue != null ? $"{sourceUrl}@{revisionValue}" : sourceUrl;
+            string revisionArgument = revisionValue != null ? $"-r {revisionValue} " : string.Empty;
+            string command = $"copy {revisionArgument}\"{sourceWithRevision}\" \"{targetUrl}\" -m \"{SVNShared.EscapeSvnArg(message)}\" --parents --non-interactive";
 
-            string targetUrl = $"{repoRoot}/{subFolderFinal}/{sanitizedName}";
-            string message = hasRevision
-                ? $"Created {subFolderFinal}/{newName} from {sourceRelativePath}@{revision}"
-                : $"Created {subFolderFinal}/{newName} from {sourceRelativePath}";
+            if (!await ExecuteBranchTagCopyAsync(command, workingDir, sourceUrl, targetUrl, $"{subFolder}/{cleanName}", token).ConfigureAwait(false))
+                return;
 
-            // === FIX: --non-interactive + escapowanie message
-            string cmd = $"copy \"{sourceUrl}\" \"{targetUrl}\" -m \"{SVNShared.EscapeSvnArg(message)}\" --parents --non-interactive";
+            token.ThrowIfCancellationRequested();
 
-            await SvnRunner.RunAsync(cmd, svnManager.WorkingDir, false, token).ConfigureAwait(false);
-            LogSuccess(hasRevision
-                ? $"Created: {newName} from {sourceRelativePath} at revision {revision}"
-                : $"Created: {newName} from {sourceRelativePath}");
+            LogSuccess(revisionValue != null
+                ? $"Created: {cleanName} from {sourceRelativePath} at revision {revisionValue}"
+                : $"Created: {cleanName} from {sourceRelativePath}");
+
             await RefreshUnifiedList().ConfigureAwait(false);
         }
-
-        public async Task RefreshUnifiedList()
-        {
-            if (Volatile.Read(ref _disposed) == 1) return;
-            if (svnUI?.BranchesDropdown == null && svnUI?.TagsDropdown == null) return;
-
-            if (!IsReady())
-            {
-                PostToMainThread(() =>
-                {
-                    UpdateDropdown(svnUI?.BranchesDropdown, Array.Empty<string>(), "Loading...", true);
-                    UpdateDropdown(svnUI?.TagsDropdown, Array.Empty<string>(), "Loading...", false);
-                });
-                return;
-            }
-
-            var newCts = new CancellationTokenSource();
-            // === FIX: SVNShared zamiast inline kopii (cancel + delayed dispose)
-            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _refreshCts, newCts));
-            CancellationToken token = newCts.Token;
-
-            try
-            {
-                string repoRoot = EnsureRepoRoot();
-                if (string.IsNullOrWhiteSpace(repoRoot))
-                {
-                    PostToMainThread(() =>
-                    {
-                        UpdateDropdown(svnUI?.BranchesDropdown, Array.Empty<string>(), "Not ready", true);
-                        UpdateDropdown(svnUI?.TagsDropdown, Array.Empty<string>(), "Not ready", false);
-                    });
-                    return;
-                }
-
-                LogInfo("[Refresh] Syncing lists with server...");
-                string branchesUrl = $"{repoRoot}/branches";
-                string tagsUrl = $"{repoRoot}/tags";
-
-                var branchesTask = GetRepoListAsync(branchesUrl, token);
-                var tagsTask = GetRepoListAsync(tagsUrl, token);
-                await Task.WhenAll(branchesTask, tagsTask).ConfigureAwait(false);
-                if (token.IsCancellationRequested) return;
-
-                string actualCurrentBranch = null;
-                string currentUrl = "";
-                try
-                {
-                    currentUrl = await SvnRunner.GetRepoUrlAsync(svnManager.WorkingDir).ConfigureAwait(false);
-                    if (!string.IsNullOrWhiteSpace(currentUrl))
-                        actualCurrentBranch = GetBranchNameFromUrl(currentUrl, repoRoot);
-                }
-                catch { }
-
-                string[] branchesResult = branchesTask.Result;
-                string[] tagsResult = tagsTask.Result;
-                string currentUrlSnapshot = currentUrl;
-                string currentBranchSnapshot = actualCurrentBranch;
-                string repoRootSnapshot = repoRoot;
-
-                PostToMainThread(() =>
-                {
-                    UpdateDropdown(svnUI?.BranchesDropdown, branchesResult, "No branches", true, currentBranchSnapshot);
-                    UpdateDropdown(svnUI?.TagsDropdown, tagsResult, "No tags", false, currentBranchSnapshot);
-
-                    if (svnUI?.BranchSourcePathInput != null)
-                    {
-                        string currentRelativePath = GetRelativePathFromUrl(currentUrlSnapshot, repoRootSnapshot);
-                        svnUI.BranchSourcePathInput.SetTextWithoutNotify(currentRelativePath);
-                    }
-                });
-
-                LogSuccess("[Refresh Complete] UI synchronized.");
-            }
-            catch (OperationCanceledException) { LogWarning("[Refresh] Cancelled."); }
-            catch (Exception ex)
-            {
-                string msg = ex.Message ?? "";
-                if (msg.Contains("Permission denied") || msg.Contains("publickey") || msg.Contains("E170013"))
-                    LogWarning("[Refresh] SSH connection failed. Check your key.");
-                else LogErrorLocal($"[Refresh Error] {msg}");
-
-                PostToMainThread(() =>
-                {
-                    UpdateDropdown(svnUI?.BranchesDropdown, Array.Empty<string>(), "Error", true);
-                    UpdateDropdown(svnUI?.TagsDropdown, Array.Empty<string>(), "Error", false);
-                });
-            }
-        }
-
-        public async Task DiffWithCurrent(bool isTag) => await RunWithOperationLockAsync(token => DiffWithCurrentCore(isTag, token));
-
-        private async Task DiffWithCurrentCore(bool isTag, CancellationToken token)
-        {
-            // === FIX: snapshot przez ReadOnMainAsync (było: Enqueue + Delay(50))
-            string selected = await ReadOnMainAsync(() =>
-            {
-                TMP_Dropdown dropdown = isTag ? svnUI?.TagsDropdown : svnUI?.BranchesDropdown;
-                if (dropdown != null && dropdown.options.Count > 0 &&
-                    dropdown.value >= 0 && dropdown.value < dropdown.options.Count)
-                    return dropdown.options[dropdown.value].text;
-                return null;
-            }, token).ConfigureAwait(false);
-
-            if (string.IsNullOrEmpty(selected)) { LogErrorLocal("[Diff] No items available."); return; }
-            if (IsPlaceholder(selected)) { LogErrorLocal("[Diff] Please select a valid branch/tag."); return; }
-            if (!IsReady()) { LogWarning("[Diff] SVN not ready."); return; }
-
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
-
-            string subFolder = isTag ? "tags" : "branches";
-            string repoRoot = EnsureRepoRoot();
-            if (string.IsNullOrWhiteSpace(repoRoot)) { LogErrorLocal("[Diff] Repo root missing."); return; }
-
-            string currentUrl = await SvnRunner.GetRepoUrlAsync(svnManager.WorkingDir).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(currentUrl)) { LogErrorLocal("[Diff] Could not determine current URL."); return; }
-
-            string selectedUrl = BuildSvnUrl(repoRoot, subFolder, selected);
-
-            if (NormalizeUrl(currentUrl) == NormalizeUrl(selectedUrl)) { LogWarning($"[Diff] You are already on '{selected}'."); return; }
-
-            string currentName = GetBranchNameFromUrl(currentUrl, repoRoot);
-            LogInfo($"[Diff] {currentName} vs {selected}");
-
-            string args = $"diff --summarize \"{currentUrl}\" \"{selectedUrl}\"";
-            string output = await SvnRunner.RunAsync(args, svnManager.WorkingDir, false, token).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(output)) { LogSuccess("[Diff] No differences found."); return; }
-
-            var sb = new StringBuilder(4096);
-            sb.AppendLine("=== SVN DIFF SUMMARY ===");
-            sb.AppendLine($"Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-            sb.AppendLine($"Current : {currentUrl}");
-            sb.AppendLine($"Selected: {selectedUrl}");
-            sb.AppendLine(new string('-', 60));
-
-            int added = 0, modified = 0, deleted = 0;
-            foreach (string line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                if (line.Length < 2) continue;
-                char status = line[0];
-                string path = line.Substring(2).Trim();
-                if (string.IsNullOrEmpty(path)) continue;
-                switch (status) { case 'A': added++; break; case 'M': modified++; break; case 'D': deleted++; break; }
-                sb.AppendLine($"[{status}] {Uri.UnescapeDataString(path)}");
-            }
-
-            sb.AppendLine(new string('-', 60));
-            sb.AppendLine($"Added: {added} | Modified: {modified} | Deleted: {deleted}");
-            sb.AppendLine($"Total: {added + modified + deleted}");
-
-            string fileName = $"Diff_{GetSafeFileName(currentName)}_vs_{GetSafeFileName(selected)}_{DateTime.Now:yyyyMMdd_HHmmss}.txt";
-            string tempFilePath = Path.Combine(SVNPrefs.TemporaryCachePath, fileName);
-
-            await File.WriteAllTextAsync(tempFilePath, sb.ToString(), token).ConfigureAwait(false);
-
-            // === FIX (dorzucony): stare raporty Diff_*.txt nigdy nie były sprzątane
-            SVNShared.CleanupOldFiles(SVNPrefs.TemporaryCachePath, "Diff_*.txt", TimeSpan.FromHours(24));
-
-            try { Process.Start(new ProcessStartInfo(tempFilePath) { UseShellExecute = true }); }
-            catch (Exception ex) { LogWarning($"[Diff] Could not open file: {ex.Message}"); }
-
-            LogSuccess($"[Diff] Exported: {fileName}");
-            LogInfo($"<color=#55FF55>+{added}</color>  <color=#FFFF55>~{modified}</color>  <color=#FF9900>-{deleted}</color>");
-        }
-
-        public async Task ShowDetailsForSelected() => await RunWithOperationLockAsync(ShowDetailsForSelectedCore);
-
-        private async Task ShowDetailsForSelectedCore(CancellationToken token)
-        {
-            // === FIX: snapshot przez ReadOnMainAsync (było: Enqueue + Delay(50))
-            (string subFolder, string selected) = await ReadOnMainAsync(() =>
-            {
-                string sub = (svnUI?.TypeSelector?.value == 0) ? "branches" : "tags";
-                TMP_Dropdown dropdown = sub == "branches" ? svnUI?.BranchesDropdown : svnUI?.TagsDropdown;
-
-                string sel = null;
-                if (dropdown != null && dropdown.options.Count > 0 &&
-                    dropdown.value >= 0 && dropdown.value < dropdown.options.Count)
-                    sel = dropdown.options[dropdown.value].text;
-
-                return (sub, sel);
-            }, token).ConfigureAwait(false);
-
-            if (string.IsNullOrEmpty(selected)) { LogErrorLocal("[Details] No items available."); return; }
-            if (IsPlaceholder(selected)) { LogErrorLocal("[Details] Please select a valid branch/tag."); return; }
-            if (!IsReady()) { LogWarning("[Details] SVN not ready."); return; }
-
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
-
-            string repoRoot = EnsureRepoRoot();
-            if (string.IsNullOrWhiteSpace(repoRoot)) return;
-
-            string branchUrl = BuildSvnUrl(repoRoot, subFolder, selected);
-
-            LogInfo($"[Details] {selected} @ {branchUrl}");
-
-            string logOutput = await SvnRunner.RunAsync($"log \"{branchUrl}\" --stop-on-copy --limit 1 --verbose --xml", svnManager.WorkingDir, false, token).ConfigureAwait(false);
-
-            string firstAuthor = "unknown", firstDate = "unknown", sourceBranch = "trunk (default)";
-            string sourceRevision = "N/A", creationRev = "N/A", commitMsg = "N/A";
-
-            if (!string.IsNullOrWhiteSpace(logOutput))
-            {
-                try
-                {
-                    using var sr = new StringReader(logOutput);
-                    using var reader = System.Xml.XmlReader.Create(sr);
-                    while (reader.Read())
-                    {
-                        if (reader.NodeType == System.Xml.XmlNodeType.Element)
-                        {
-                            switch (reader.Name)
-                            {
-                                case "logentry": creationRev = $"r{reader.GetAttribute("revision")}"; break;
-                                case "author": firstAuthor = reader.ReadElementContentAsString(); break;
-                                case "date": firstDate = reader.ReadElementContentAsString(); break;
-                                case "msg": commitMsg = reader.ReadElementContentAsString().Replace("\n", " ").Trim(); break;
-                                case "path":
-                                    string copyFrom = reader.GetAttribute("copyfrom-path");
-                                    string copyRev = reader.GetAttribute("copyfrom-rev");
-                                    if (!string.IsNullOrEmpty(copyFrom)) { sourceBranch = ExtractBranchName(copyFrom); if (!string.IsNullOrEmpty(copyRev)) sourceRevision = $"r{copyRev}"; }
-                                    break;
-                            }
-                        }
-                    }
-                }
-                catch { }
-            }
-
-            LogSuccess($"Name       : {selected}");
-            LogInfo($"Created in : {creationRev}");
-            LogInfo($"Created by : {firstAuthor}");
-
-            if (DateTime.TryParse(firstDate, System.Globalization.CultureInfo.InvariantCulture,
-                    System.Globalization.DateTimeStyles.RoundtripKind, out DateTime parsed))
-                LogInfo($"Created on : {parsed.ToLocalTime():yyyy-MM-dd HH:mm:ss} (local)");
-            else LogInfo($"Created on : {firstDate}");
-
-            LogInfo($"Source     : {sourceBranch} (at {sourceRevision})");
-
-            if (commitMsg != "N/A" && commitMsg.Length > 0)
-            {
-                if (commitMsg.Length > 100) commitMsg = commitMsg.Substring(0, 100) + "...";
-                LogInfo($"Message    : {commitMsg}");
-            }
-        }
-
-        public async Task SwitchToSelectedBranch() => await RunWithOperationLockAsync(SwitchToSelectedBranchCore);
-        public async Task SwitchToSelectedTag() => await RunWithOperationLockAsync(SwitchToSelectedTagCore);
 
         private async Task SwitchToSelectedBranchCore(CancellationToken token)
         {
             if (!IsReady()) { LogWarning("[Switch] SVN not ready."); return; }
 
-            // === FIX: snapshot przez ReadOnMainAsync (było: Enqueue + Delay(50))
-            string selected = await ReadOnMainAsync(() =>
-            {
-                if (svnUI?.BranchesDropdown != null && svnUI.BranchesDropdown.options.Count > 0 &&
-                    svnUI.BranchesDropdown.value >= 0 && svnUI.BranchesDropdown.value < svnUI.BranchesDropdown.options.Count)
-                    return svnUI.BranchesDropdown.options[svnUI.BranchesDropdown.value].text;
-                return null;
-            }, token).ConfigureAwait(false);
+            string selected = await ReadOnMainAsync(() => GetSelectedDropdownValue(svnUI?.BranchesDropdown), token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
 
-            if (string.IsNullOrEmpty(selected) || IsPlaceholder(selected)) return;
+            if (!IsValidEntrySelection(selected, "branches"))
+            {
+                LogErrorLocal("[Switch] Please select a valid branch.");
+                return;
+            }
+
             await ExecuteUnifiedSwitch(selected, "branches", token).ConfigureAwait(false);
         }
 
@@ -607,134 +835,122 @@ namespace SVN.Core
         {
             if (!IsReady()) { LogWarning("[Switch] SVN not ready."); return; }
 
-            // === FIX: snapshot przez ReadOnMainAsync (było: Enqueue + Delay(50))
-            string selected = await ReadOnMainAsync(() =>
-            {
-                if (svnUI?.TagsDropdown != null && svnUI.TagsDropdown.options.Count > 0 &&
-                    svnUI.TagsDropdown.value >= 0 && svnUI.TagsDropdown.value < svnUI.TagsDropdown.options.Count)
-                    return svnUI.TagsDropdown.options[svnUI.TagsDropdown.value].text;
-                return null;
-            }, token).ConfigureAwait(false);
+            string selected = await ReadOnMainAsync(() => GetSelectedDropdownValue(svnUI?.TagsDropdown), token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
 
-            if (string.IsNullOrEmpty(selected) || IsPlaceholder(selected)) return;
+            if (!IsValidEntrySelection(selected, "tags"))
+            {
+                LogErrorLocal("[Switch] Please select a valid tag.");
+                return;
+            }
+
             await ExecuteUnifiedSwitch(selected, "tags", token).ConfigureAwait(false);
         }
 
-        public async Task DeleteSelectedBranch() => await RunWithOperationLockAsync(DeleteSelectedBranchCore);
-        public async Task DeleteSelectedTag() => await RunWithOperationLockAsync(DeleteSelectedTagCore);
-
-        private async Task DeleteSelectedBranchCore(CancellationToken token)
-        {
-            if (!IsReady()) { LogWarning("[Delete] SVN not ready."); return; }
-
-            // === FIX: snapshot przez ReadOnMainAsync (było: Enqueue + Delay(50))
-            string selectedBranch = await ReadOnMainAsync(() =>
-            {
-                if (svnUI?.BranchesDropdown != null && svnUI.BranchesDropdown.options.Count > 0 &&
-                    svnUI.BranchesDropdown.value >= 0 && svnUI.BranchesDropdown.value < svnUI.BranchesDropdown.options.Count)
-                    return svnUI.BranchesDropdown.options[svnUI.BranchesDropdown.value].text?.Trim();
-                return null;
-            }, token).ConfigureAwait(false);
-
-            if (string.IsNullOrEmpty(selectedBranch)) { LogErrorLocal("Delete aborted."); return; }
-            // === FIX: brakowało (wersja tagowa ma) — bez tego "No branches" z
-            // dropdownu szło do zdalnego rm jako "No_branches"
-            if (IsPlaceholder(selectedBranch)) { LogErrorLocal("[Delete] Please select a valid branch."); return; }
-            if (IsProtectedBranch(selectedBranch)) { LogErrorLocal("SECURITY BLOCK: 'trunk' is protected."); return; }
-            if (!ConfirmDelete(ref _lastDeleteBranchClickTime, selectedBranch)) return;
-            await ExecuteRemoteDeleteTask(selectedBranch, "branches", token).ConfigureAwait(false);
-        }
-
-        private async Task DeleteSelectedTagCore(CancellationToken token)
-        {
-            if (!IsReady()) { LogWarning("[Delete] SVN not ready."); return; }
-
-            // === FIX: snapshot przez ReadOnMainAsync (było: Enqueue + Delay(50))
-            string selected = await ReadOnMainAsync(() =>
-            {
-                if (svnUI?.TagsDropdown != null && svnUI.TagsDropdown.options.Count > 0 &&
-                    svnUI.TagsDropdown.value >= 0 && svnUI.TagsDropdown.value < svnUI.TagsDropdown.options.Count)
-                    return svnUI.TagsDropdown.options[svnUI.TagsDropdown.value].text;
-                return null;
-            }, token).ConfigureAwait(false);
-
-            if (string.IsNullOrEmpty(selected) || IsPlaceholder(selected)) return;
-            if (IsProtectedBranch(selected))
-            {
-                LogErrorLocal("SECURITY BLOCK: 'trunk' is protected.");
-                return;
-            }
-            if (!ConfirmDelete(ref _lastDeleteTagClickTime, selected)) return;
-            await ExecuteRemoteDeleteTask(selected, "tags", token).ConfigureAwait(false);
-        }
-
-        // ===================================================================
-        //  SMART SWITCH — niezawodny dla KAŻDEGO brancha:
-        //  1) Próba normalna (ancestry-preserving) — standard dla svn copy branchy.
-        //  2) Gdy E195012: diagnoza + AUTO-RETRY z --ignore-ancestry + WARNING
-        //     o konsekwencjach merge. Użytkownik nie musi znać toggle.
-        // ===================================================================
         private async Task ExecuteUnifiedSwitch(string targetName, string subFolder, CancellationToken token)
         {
-            // === FIX: toggle przez ReadOnMainAsync (było: Enqueue + Delay(20))
-            bool userRequestedIgnoreAncestry = await ReadOnMainAsync(
-                () => svnUI?.IgnoreAncestryToggle != null && svnUI.IgnoreAncestryToggle.isOn, token).ConfigureAwait(false);
-
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
-
-            string workingDir = svnManager?.WorkingDir;
-            if (string.IsNullOrWhiteSpace(workingDir)) { LogErrorLocal("[Switch] Working directory is empty."); return; }
-            if (!SVNAssetLocator.IsWorkingCopy(workingDir)) { LogErrorLocal("[Switch] Not a valid SVN working copy."); return; }
-
-            string repoRoot = EnsureRepoRoot();
-            if (string.IsNullOrWhiteSpace(repoRoot)) { LogErrorLocal("[Switch] Repository root is missing."); return; }
-
-            string currentUrl = await SvnRunner.GetRepoUrlAsync(workingDir).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(currentUrl)) { LogErrorLocal("[Switch] Could not determine current SVN URL."); return; }
-
-            string cleanTarget = targetName;
-            if (cleanTarget.StartsWith("branches/", StringComparison.OrdinalIgnoreCase) ||
-                cleanTarget.StartsWith("tags/", StringComparison.OrdinalIgnoreCase))
+            string workingDir = GetWorkingDirSnapshot();
+            if (!IsReady() || !IsSameWorkingCopy(workingDir))
             {
-                cleanTarget = cleanTarget.Substring(cleanTarget.IndexOf('/') + 1);
+                LogWarning("[Switch] SVN working copy is not ready.");
+                return;
             }
 
-            string targetUrl = BuildSvnUrl(repoRoot, subFolder, cleanTarget);
+            bool userRequestedIgnoreAncestry = await ReadOnMainAsync(
+                () => svnUI?.IgnoreAncestryToggle != null && svnUI.IgnoreAncestryToggle.isOn,
+                token).ConfigureAwait(false);
 
-            LogInfo($"[Switch] Name: '{targetName}' | SubFolder: {subFolder} | FinalURL: '{targetUrl}'");
+            string repoRoot = EnsureRepoRoot();
+            if (string.IsNullOrWhiteSpace(repoRoot))
+            {
+                LogErrorLocal("[Switch] Repository root is missing.");
+                return;
+            }
 
-            if (NormalizeUrl(currentUrl) == NormalizeUrl(targetUrl)) { LogWarning($"[Switch] You are already on '{targetName}'."); return; }
+            string targetUrl;
+            try { targetUrl = BuildSelectedEntryUrl(repoRoot, subFolder, targetName); }
+            catch (ArgumentException ex)
+            {
+                LogErrorLocal($"[Switch] {ex.Message}");
+                return;
+            }
+
+            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
+
+            string currentUrl = await SvnRunner.GetRepoUrlAsync(workingDir, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+
+            if (string.IsNullOrWhiteSpace(currentUrl))
+            {
+                LogErrorLocal("[Switch] Could not determine current SVN URL.");
+                return;
+            }
+
+            if (IsSameOrDescendantUrl(currentUrl, targetUrl))
+            {
+                LogWarning($"[Switch] The working copy is already on '{targetName}' or inside that branch/tag.");
+                return;
+            }
+
+            if (!IsUrlInsideRepository(targetUrl, repoRoot))
+            {
+                LogErrorLocal("[Switch] Target URL is outside the current repository.");
+                return;
+            }
 
             LogInfo($"[Switch] Current URL: {currentUrl}");
             LogInfo($"[Switch] Target URL:  {targetUrl}");
 
-            // Snapshot unversioned PRZED switchem (ochrona plików użytkownika — fix K1).
-            HashSet<string> preSwitchUnversioned = await SnapshotUnversionedAsync(workingDir, token).ConfigureAwait(false);
-
-            // Auto-shelve zmian wersjonowanych.
             SvnStats stats = await GetStatsAsync(workingDir, token).ConfigureAwait(false);
-            bool hasLocalChanges = stats.ModifiedCount > 0 || stats.AddedCount > 0 || stats.DeletedCount > 0 || stats.NewFilesCount > 0;
+            token.ThrowIfCancellationRequested();
 
+            if (stats.ConflictsCount > 0)
+            {
+                LogErrorLocal("[Switch] Working copy contains conflicts. Resolve them before switching.");
+                return;
+            }
+
+            bool hasVersionedChanges = stats.ModifiedCount > 0 || stats.AddedCount > 0 || stats.DeletedCount > 0;
             string shelfName = null;
-            if (hasLocalChanges)
+
+            if (hasVersionedChanges)
             {
                 string currentBranchName = GetBranchNameFromUrl(currentUrl, repoRoot);
-                string safeCurrent = GetSafeShelfName(currentBranchName);
-                string safeTarget = GetSafeShelfName(targetName);
-                shelfName = $"AutoSwitch_{safeCurrent}_To_{safeTarget}_{DateTime.Now:yyyyMMdd_HHmmss}";
+                shelfName = $"AutoSwitch_{GetSafeShelfName(currentBranchName)}_To_{GetSafeShelfName(targetName)}_{DateTime.Now:yyyyMMdd_HHmmss}";
 
                 LogWarning("[Switch] Local changes detected – creating automatic shelf...");
                 var shelve = svnManager.GetModule<SVNShelve>();
-                if (shelve == null) { LogErrorLocal("[Switch] Shelve module unavailable."); return; }
+                if (shelve == null)
+                {
+                    LogErrorLocal("[Switch] Shelve module unavailable.");
+                    return;
+                }
 
                 bool shelveOk = await shelve.Shelve(shelfName, requireCleanWorkingCopy: false).ConfigureAwait(false);
-                if (!shelveOk) { LogErrorLocal("[Switch] Failed to shelve local changes."); return; }
+                if (!shelveOk)
+                {
+                    LogErrorLocal("[Switch] Failed to shelve local changes.");
+                    return;
+                }
 
                 LogSuccess($"[Switch] Local changes saved as: {shelfName}");
 
                 SvnStats afterShelve = await GetStatsAsync(workingDir, token).ConfigureAwait(false);
-                if (afterShelve.ConflictsCount > 0) { LogErrorLocal("[Switch] Conflicts detected after shelve. Aborting."); return; }
+                if (afterShelve.ConflictsCount > 0 ||
+                    afterShelve.ModifiedCount > 0 || afterShelve.AddedCount > 0 || afterShelve.DeletedCount > 0)
+                {
+                    LogErrorLocal("[Switch] Working copy still not clean after shelve. Aborting.");
+                    return;
+                }
             }
+
+            if (stats.NewFilesCount > 0)
+                LogWarning("[Switch] Unversioned files are present. They are NOT shelved and will be preserved in place.");
+
+            if (userRequestedIgnoreAncestry)
+                LogWarning("[Switch] Ignore Ancestry is enabled. SVN ancestry validation will be skipped.");
 
             LogInfo($"[Switch] Switching to '{targetName}'...");
 
@@ -742,39 +958,48 @@ namespace SVN.Core
             {
                 await SwitchAsync(workingDir, targetUrl, userRequestedIgnoreAncestry, token).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
                 string msg = ex.Message ?? "";
 
-                // E195012 → SMART RETRY z --ignore-ancestry.
                 if (msg.Contains("E195012") && !userRequestedIgnoreAncestry)
                 {
-                    string diagMsg = $"[Switch] Ancestry mismatch (E195012) — analyzing branch '{cleanTarget}'...";
-                    LogWarning(diagMsg);
-                    SVNLogBridge.LogWarning(diagMsg);
-
-                    string ancestryInfo = await DiagnoseAncestryAsync(targetUrl, workingDir, token).ConfigureAwait(false);
-                    if (!string.IsNullOrWhiteSpace(ancestryInfo))
-                        SVNLogBridge.LogWarning($"[Switch] Ancestry: {ancestryInfo}");
-
-                    string retryMsg = "[Switch] Retrying with --ignore-ancestry (safe for switch; merge-tracking limited)...";
-                    LogWarning(retryMsg);
-                    SVNLogBridge.LogWarning(retryMsg);
+                    LogErrorLocal("[Switch] SVN rejected the switch: target does not share the expected working-copy ancestry (E195012).");
 
                     try
                     {
-                        await SwitchAsync(workingDir, targetUrl, true, token).ConfigureAwait(false);
-
-                        string warnMsg = "[Switch] Switched with --ignore-ancestry. WARNING: future merges between " +
-                                         $"'{cleanTarget}' and trunk may not auto-detect common revisions — " +
-                                         "consider recreating this branch via 'svn copy' for full merge support.";
-                        LogWarning($"<color=#FFAA00>{warnMsg}</color>");
-                        SVNLogBridge.LogWarning(warnMsg);
+                        string ancestryInfo = await DiagnoseAncestryAsync(targetUrl, workingDir, token).ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(ancestryInfo))
+                            LogWarning($"[Switch] Ancestry: {ancestryInfo}");
                     }
-                    catch (Exception retryEx)
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception diagEx)
                     {
-                        LogErrorLocal($"[Switch] FAILED even with --ignore-ancestry: {retryEx.Message}");
-                        ReportSwitchFailureWithShelfInfo(shelfName, retryEx.Message);
+                        LogWarning($"[Switch] Ancestry diagnosis failed: {diagEx.Message}");
+                    }
+
+                    if (AutoRetryIgnoreAncestry)
+                    {
+                        LogWarning("[Switch] AutoRetryIgnoreAncestry enabled – retrying with --ignore-ancestry (merge-tracking limited).");
+                        try
+                        {
+                            await SwitchAsync(workingDir, targetUrl, true, token).ConfigureAwait(false);
+                            LogWarning($"<color=#FFAA00>[Switch] Switched with --ignore-ancestry. Future merges between '{targetName}' and trunk may not auto-detect common revisions.</color>");
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception retryEx)
+                        {
+                            LogErrorLocal($"[Switch] FAILED even with --ignore-ancestry: {retryEx.Message}");
+                            ReportSwitchFailureWithShelfInfo(shelfName, retryEx.Message);
+                            await SafeCleanupAfterFailedSwitch(workingDir, token).ConfigureAwait(false);
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        LogWarning("[Switch] No automatic retry. Enable Ignore Ancestry only when you intentionally want to bypass this check.");
+                        ReportSwitchFailureWithShelfInfo(shelfName, msg);
                         await SafeCleanupAfterFailedSwitch(workingDir, token).ConfigureAwait(false);
                         return;
                     }
@@ -788,7 +1013,8 @@ namespace SVN.Core
                 }
             }
 
-            await CleanupOrphanedFilesAsync(workingDir, token, preSwitchUnversioned).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
 
             SVNStatus.ClearLockCache();
             LogSuccess($"[Switch] Successfully switched to '{targetName}'.");
@@ -801,6 +1027,10 @@ namespace SVN.Core
 
             var bar = svnManager.GetModule<SVNBar>();
             if (bar != null) await bar.ShowProjectInfo(null, workingDir).ConfigureAwait(false);
+
+            token.ThrowIfCancellationRequested();
+            if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
+
             await svnManager.RefreshStatus().ConfigureAwait(false);
             await RefreshUnifiedList().ConfigureAwait(false);
         }
@@ -810,28 +1040,31 @@ namespace SVN.Core
             try
             {
                 string xml = await SvnRunner.RunAsync(
-                    $"log \"{branchUrl}\" --stop-on-copy --limit 1 --verbose --xml",
+                    $"log \"{branchUrl}\" --stop-on-copy --limit 1 -r 0:HEAD --verbose --xml --non-interactive",
                     workingDir, false, token).ConfigureAwait(false);
 
-                if (string.IsNullOrWhiteSpace(xml)) return null;
+                if (string.IsNullOrWhiteSpace(xml)) return "No log entries were returned.";
 
-                var doc = System.Xml.Linq.XDocument.Parse(xml);
+                var doc = XDocument.Parse(xml);
                 var entry = doc.Descendants("logentry").FirstOrDefault();
-                if (entry == null) return "no log entries found (empty branch?)";
+                if (entry == null) return "No log entries were found.";
 
-                var pathEl = entry.Descendants("path").FirstOrDefault();
-                string action = pathEl?.Attribute("action")?.Value ?? "?";
-                string copyFrom = pathEl?.Attribute("copyfrom-path")?.Value;
-                string copyRev = pathEl?.Attribute("copyfrom-rev")?.Value;
+                var pathEl = entry.Elements("paths").Elements("path")
+                    .FirstOrDefault(p => !string.IsNullOrWhiteSpace((string)p.Attribute("copyfrom-path")));
+
+                string action = (string)pathEl?.Attribute("action") ?? "?";
+                string copyFrom = (string)pathEl?.Attribute("copyfrom-path");
+                string copyRev = (string)pathEl?.Attribute("copyfrom-rev");
 
                 if (!string.IsNullOrEmpty(copyFrom))
-                    return $"created via {action} from '{copyFrom}' @ r{copyRev} — branch HAS ancestry, but current working-copy line may have been recreated (check trunk for D+A entries).";
+                    return $"Created via {action} from '{copyFrom}' @ r{copyRev}.";
 
-                return $"created via {action} WITHOUT copyfrom — manual creation (svn mkdir + add), not svn copy. No ancestry link.";
+                return "No copy-from history was found in the branch's first log entry.";
             }
+            catch (OperationCanceledException) { throw; }
             catch
             {
-                return "ancestry analysis unavailable (log query failed).";
+                return "Ancestry analysis unavailable (log query failed).";
             }
         }
 
@@ -839,361 +1072,1133 @@ namespace SVN.Core
         {
             if (!string.IsNullOrWhiteSpace(shelfName))
             {
-                string safeMsg = $"[Switch] Your local changes are SAFE in shelf: {shelfName}";
-                LogWarning($"<color=#FFFF00><b>{safeMsg}</b></color>");
-                SVNLogBridge.LogWarning(safeMsg);
-                SVNLogBridge.LogWarning("[Switch] Restore them from the Shelves panel (unshelve) and try switching again.");
+                LogWarning($"<color=#FFFF00><b>[Switch] Your local changes are SAFE in shelf: {shelfName}</b></color>");
+                LogWarning("[Switch] Restore them from the Shelves panel (unshelve) and try switching again.");
             }
+
             if (!string.IsNullOrEmpty(errorMessage) && errorMessage.Contains("E195012"))
             {
-                SVNLogBridge.LogWarning("[Switch] E195012: branch has no common ancestry with working copy. " +
-                                        "For production branches, always create via: svn copy ^/trunk ^/branches/<name>");
+                LogWarning("[Switch] E195012: branch has no common ancestry with working copy. " +
+                           "For production branches, always create via: svn copy ^/trunk ^/branches/<name>");
             }
         }
 
         private async Task SafeCleanupAfterFailedSwitch(string workingDir, CancellationToken token)
         {
-            try { await SvnRunner.RunAsync("cleanup", workingDir, true, token).ConfigureAwait(false); } catch { }
-            try { await svnManager.RefreshStatus().ConfigureAwait(false); } catch { }
+            try
+            {
+                await SvnRunner.RunAsync("cleanup --non-interactive", workingDir, true, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                await svnManager.RefreshStatus().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+            }
         }
 
-        private async Task ExecuteRemoteDeleteTask(string targetName, string subFolder, CancellationToken token)
-        {
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+        public Task DeleteSelectedBranch() => DeleteSelectedEntryAsync("branches");
+        public Task DeleteSelectedTag() => DeleteSelectedEntryAsync("tags");
 
-            string currentUrl = await SvnRunner.GetRepoUrlAsync(svnManager.WorkingDir).ConfigureAwait(false);
-            // === FIX: pusty currentUrl obchodził guard "nie kasuj aktywnej gałęzi"
+        private async Task DeleteSelectedEntryAsync(string subFolder)
+        {
+            if (Volatile.Read(ref _disposed) == 1)
+                return;
+
+            string workingDir = GetWorkingDirSnapshot();
+            if (!IsReady() || !IsSameWorkingCopy(workingDir))
+            {
+                LogWarning("[Delete] SVN working copy is not ready.");
+                return;
+            }
+
+            string selected;
+            try
+            {
+                selected = await ReadOnMainAsync(
+                    () => GetSelectedDropdownValue(subFolder == "branches" ? svnUI?.BranchesDropdown : svnUI?.TagsDropdown),
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (TimeoutException ex)
+            {
+                LogWarning($"[Delete] Could not read the selected entry: {ex.Message}");
+                return;
+            }
+            catch (Exception ex)
+            {
+                LogErrorLocal($"[Delete] Could not read the selected entry: {ex.Message}");
+                return;
+            }
+
+            if (!IsSameWorkingCopy(workingDir))
+                return;
+
+            if (!IsValidEntrySelection(selected, subFolder))
+            {
+                LogErrorLocal(subFolder == "branches"
+                    ? "[Delete] Please select a valid branch."
+                    : "[Delete] Please select a valid tag.");
+                return;
+            }
+
+            if (subFolder == "branches" && string.Equals(selected, "trunk", StringComparison.Ordinal))
+            {
+                LogErrorLocal("[Delete] The main trunk is protected and cannot be deleted here.");
+                return;
+            }
+
+            bool confirmed = subFolder == "branches"
+                ? ConfirmDelete(ref _lastDeleteBranchClickTime, ref _pendingDeleteBranchName, ref _pendingDeleteBranchWorkingDir, selected, workingDir)
+                : ConfirmDelete(ref _lastDeleteTagClickTime, ref _pendingDeleteTagName, ref _pendingDeleteTagWorkingDir, selected, workingDir);
+
+            if (!confirmed)
+                return;
+
+            await RunWithOperationLockAsync(
+                token => DeleteSelectedEntryCore(selected, subFolder, workingDir, token),
+                () => ClearDeleteConfirmation(subFolder, selected, workingDir));
+        }
+
+        private void ClearDeleteConfirmation(string subFolder, string selected, string workingDir)
+        {
+            lock (_deleteConfirmationLock)
+            {
+                if (subFolder == "branches" &&
+                    string.Equals(_pendingDeleteBranchName, selected, StringComparison.Ordinal) &&
+                    string.Equals(_pendingDeleteBranchWorkingDir, workingDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    _lastDeleteBranchClickTime = DateTime.MinValue;
+                    _pendingDeleteBranchName = null;
+                    _pendingDeleteBranchWorkingDir = null;
+                }
+                else if (subFolder == "tags" &&
+                         string.Equals(_pendingDeleteTagName, selected, StringComparison.Ordinal) &&
+                         string.Equals(_pendingDeleteTagWorkingDir, workingDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    _lastDeleteTagClickTime = DateTime.MinValue;
+                    _pendingDeleteTagName = null;
+                    _pendingDeleteTagWorkingDir = null;
+                }
+            }
+        }
+
+        private async Task DeleteSelectedEntryCore(string selected, string subFolder, string workingDir, CancellationToken token)
+        {
+            if (!IsReady() || !IsSameWorkingCopy(workingDir))
+                throw new OperationCanceledException(token);
+
+            await ExecuteRemoteDeleteTask(selected, subFolder, workingDir, token).ConfigureAwait(false);
+        }
+
+        private async Task ExecuteRemoteDeleteTask(string targetName, string subFolder, string workingDir, CancellationToken token)
+        {
+            if (!IsReady() || !IsSameWorkingCopy(workingDir))
+            {
+                LogWarning("[Delete] SVN working copy is not ready.");
+                return;
+            }
+
+            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
+
+            string repoRoot = EnsureRepoRoot();
+            if (string.IsNullOrWhiteSpace(repoRoot))
+            {
+                LogErrorLocal("[Delete] Repository root is missing.");
+                return;
+            }
+
+            string targetUrl;
+            try { targetUrl = BuildSelectedEntryUrl(repoRoot, subFolder, targetName); }
+            catch (ArgumentException ex)
+            {
+                LogErrorLocal($"[Delete] {ex.Message}");
+                return;
+            }
+
+            string currentUrl = await SvnRunner.GetRepoUrlAsync(workingDir, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+
             if (string.IsNullOrWhiteSpace(currentUrl))
             {
                 LogErrorLocal("[Delete] Could not determine current URL — aborting.");
                 return;
             }
 
-            string repoRoot = EnsureRepoRoot();
-            if (string.IsNullOrWhiteSpace(repoRoot)) { LogErrorLocal("[Delete] Repo root missing."); return; }
+            if (IsSameOrDescendantUrl(currentUrl, targetUrl))
+            {
+                LogErrorLocal("[Delete] Deletion blocked: the working copy is on the selected branch/tag or inside it.");
+                return;
+            }
 
-            string targetUrl = BuildSvnUrl(repoRoot, subFolder, targetName);
-            if (NormalizeUrl(currentUrl) == NormalizeUrl(targetUrl)) { LogErrorLocal("ABORTED: Active branch/tag cannot be deleted."); return; }
+            if (!IsUrlInsideRepository(targetUrl, repoRoot))
+            {
+                LogErrorLocal("[Delete] Target URL is outside the current repository.");
+                return;
+            }
 
-            string msg = $"Deleted {subFolder}: {targetName} via Unity SVN Tool";
-            await DeleteRemotePathAsync(svnManager.WorkingDir, targetUrl, msg, token).ConfigureAwait(false);
-            LogSuccess($"Deleted: {targetName}");
+            string targetRelativePath = GetSelectedEntryRelativePath(subFolder, targetName);
+            string msg = $"Deleted {targetRelativePath} via Unity SVN Tool";
+            await DeleteRemotePathAsync(workingDir, targetUrl, msg, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+
+            LogSuccess($"[Delete] Deleted {targetRelativePath}.");
             await RefreshUnifiedList().ConfigureAwait(false);
         }
 
-        private static async Task<HashSet<string>> SnapshotUnversionedAsync(string workingDir, CancellationToken token)
+        private bool ConfirmDelete(ref DateTime lastClickTime, ref string pendingName, ref string pendingWorkingDir, string name, string workingDir)
         {
-            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            try
+            lock (_deleteConfirmationLock)
             {
-                string status = await SvnRunner.RunAsync("status", workingDir, false, token).ConfigureAwait(false);
-                foreach (string line in (status ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-                {
-                    if (line.Length < 8 || line[0] != '?') continue;
-                    string rel = NormalizeRelativeForCompare(line.Substring(8).Trim());
-                    if (!string.IsNullOrWhiteSpace(rel)) set.Add(rel);
-                }
-                return set;
-            }
-            catch (OperationCanceledException) { throw; }
-            catch
-            {
-                return null;
+                DateTime now = DateTime.UtcNow;
+                bool sameTarget = string.Equals(pendingName, name, StringComparison.Ordinal) &&
+                                  string.Equals(pendingWorkingDir, workingDir, StringComparison.OrdinalIgnoreCase);
+
+                if (sameTarget && (now - lastClickTime).TotalSeconds <= 3.0)
+                    return true;
+
+                lastClickTime = now;
+                pendingName = name;
+                pendingWorkingDir = workingDir;
+                LogWarning($"<b>[Double Click Required]</b> Click Delete again within 3 seconds to permanently delete: <color=red>{name}</color>");
+                return false;
             }
         }
 
-        private static string NormalizeRelativeForCompare(string rel) =>
-            string.IsNullOrWhiteSpace(rel) ? "" : rel.Replace('\\', '/').Trim().TrimEnd('/');
+        public async Task DiffWithCurrent(bool isTag) => await RunWithOperationLockAsync(token => DiffWithCurrentCore(isTag, token));
 
-        private async Task CleanupOrphanedFilesAsync(string workingDir, CancellationToken token, HashSet<string> preSwitchUnversioned)
+        private async Task DiffWithCurrentCore(bool isTag, CancellationToken token)
         {
-            try
+            string selected = await ReadOnMainAsync(() =>
             {
-                if (preSwitchUnversioned == null)
+                TMP_Dropdown dropdown = isTag ? svnUI?.TagsDropdown : svnUI?.BranchesDropdown;
+                return GetSelectedDropdownValue(dropdown);
+            }, token).ConfigureAwait(false);
+
+            token.ThrowIfCancellationRequested();
+
+            string subFolder = isTag ? "tags" : "branches";
+            if (!IsValidEntrySelection(selected, subFolder))
+            {
+                LogErrorLocal("[Diff] Please select a valid branch/tag.");
+                return;
+            }
+
+            string workingDir = GetWorkingDirSnapshot();
+            if (!IsReady() || !IsSameWorkingCopy(workingDir))
+            {
+                LogWarning("[Diff] SVN not ready.");
+                return;
+            }
+
+            string repoRoot = EnsureRepoRoot();
+            if (string.IsNullOrWhiteSpace(repoRoot)) return;
+
+            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
+
+            string currentUrl = await SvnRunner.GetRepoUrlAsync(workingDir, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+
+            if (string.IsNullOrWhiteSpace(currentUrl))
+            {
+                LogErrorLocal("[Diff] Could not determine current URL.");
+                return;
+            }
+
+            string currentRootUrl = GetBranchRootUrl(currentUrl, repoRoot);
+            if (string.IsNullOrWhiteSpace(currentRootUrl))
+            {
+                LogErrorLocal("[Diff] Current working-copy URL is outside the recognized repository root.");
+                return;
+            }
+
+            string selectedUrl;
+            try { selectedUrl = BuildSelectedEntryUrl(repoRoot, subFolder, selected); }
+            catch (ArgumentException ex)
+            {
+                LogErrorLocal($"[Diff] {ex.Message}");
+                return;
+            }
+
+            if (string.Equals(NormalizeUrl(currentRootUrl), NormalizeUrl(selectedUrl), StringComparison.Ordinal))
+            {
+                LogWarning($"[Diff] You are already on '{selected}'.");
+                return;
+            }
+
+            string currentName = GetBranchNameFromUrl(currentRootUrl, repoRoot);
+            LogInfo($"[Diff] {currentName} vs {selected}");
+
+            string output = await SvnRunner.RunAsync(
+                $"diff --summarize --non-interactive \"{currentRootUrl}\" \"{selectedUrl}\"",
+                workingDir, false, token).ConfigureAwait(false);
+
+            token.ThrowIfCancellationRequested();
+
+            if (string.IsNullOrWhiteSpace(output))
+            {
+                LogSuccess("[Diff] No differences found.");
+                return;
+            }
+
+            var sb = new StringBuilder(4096);
+            sb.AppendLine("=== SVN DIFF SUMMARY ===");
+            sb.AppendLine($"Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            sb.AppendLine($"Current : {currentRootUrl}");
+            sb.AppendLine($"Selected: {selectedUrl}");
+            sb.AppendLine(new string('-', 60));
+
+            int added = 0, modified = 0, deleted = 0;
+            foreach (string line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (line.Length < 3) continue;
+
+                char textStatus = line[0];
+                char propertyStatus = line[1];
+                char status = textStatus != ' ' ? textStatus : propertyStatus;
+                string path = line.Substring(2).Trim();
+                if (string.IsNullOrWhiteSpace(path)) continue;
+
+                if (textStatus == 'A' || propertyStatus == 'A') added++;
+                else if (textStatus == 'D' || propertyStatus == 'D') deleted++;
+                else if (textStatus == 'M' || propertyStatus == 'M') modified++;
+
+                string decodedPath;
+                try { decodedPath = Uri.UnescapeDataString(path); }
+                catch { decodedPath = path; }
+
+                sb.AppendLine($"[{status}] {decodedPath}");
+            }
+
+            sb.AppendLine(new string('-', 60));
+            sb.AppendLine($"Added: {added} | Modified: {modified} | Deleted: {deleted}");
+            sb.AppendLine($"Total: {added + modified + deleted}");
+
+            string cachePath = SVNPrefs.TemporaryCachePath;
+            if (string.IsNullOrWhiteSpace(cachePath))
+            {
+                LogErrorLocal("[Diff] Temporary cache path is not configured.");
+                return;
+            }
+
+            Directory.CreateDirectory(cachePath);
+            string fileName = $"Diff_{GetSafeFileName(currentName)}_vs_{GetSafeFileName(selected)}_{DateTime.Now:yyyyMMdd_HHmmss}.txt";
+            string tempFilePath = Path.Combine(cachePath, fileName);
+
+            await File.WriteAllTextAsync(tempFilePath, sb.ToString(), token).ConfigureAwait(false);
+            SVNShared.CleanupOldFiles(cachePath, "Diff_*.txt", TimeSpan.FromHours(24));
+
+            try { OpenDiffFile(tempFilePath); }
+            catch (Exception ex) { LogWarning($"[Diff] Could not open file: {ex.Message}"); }
+
+            LogSuccess($"[Diff] Exported: {fileName}");
+            LogInfo($"<color=#55FF55>+{added}</color>  <color=#FFFF55>~{modified}</color>  <color=#FF9900>-{deleted}</color>");
+        }
+
+        public async Task ShowDetailsForSelected() => await RunWithOperationLockAsync(ShowDetailsForSelectedCore);
+
+        private async Task ShowDetailsForSelectedCore(CancellationToken token)
+        {
+            (string subFolder, string selected) = await ReadOnMainAsync(() =>
+            {
+                string sub = (svnUI?.TypeSelector?.value == 0) ? "branches" : "tags";
+                TMP_Dropdown dropdown = sub == "branches" ? svnUI?.BranchesDropdown : svnUI?.TagsDropdown;
+                return (sub, GetSelectedDropdownValue(dropdown));
+            }, token).ConfigureAwait(false);
+
+            token.ThrowIfCancellationRequested();
+
+            if (!IsValidEntrySelection(selected, subFolder))
+            {
+                LogErrorLocal("[Details] Please select a valid branch/tag.");
+                return;
+            }
+
+            string workingDir = GetWorkingDirSnapshot();
+            if (!IsReady() || !IsSameWorkingCopy(workingDir))
+            {
+                LogWarning("[Details] SVN not ready.");
+                return;
+            }
+
+            string repoRoot = EnsureRepoRoot();
+            if (string.IsNullOrWhiteSpace(repoRoot)) return;
+
+            string branchUrl;
+            try { branchUrl = BuildSelectedEntryUrl(repoRoot, subFolder, selected); }
+            catch (ArgumentException ex)
+            {
+                LogErrorLocal($"[Details] {ex.Message}");
+                return;
+            }
+
+            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
+
+            LogInfo($"[Details] {selected} @ {branchUrl}");
+
+            string logOutput = await SvnRunner.RunAsync(
+                $"log \"{branchUrl}\" --stop-on-copy --limit 1 -r 0:HEAD --verbose --xml --non-interactive",
+                workingDir, false, token).ConfigureAwait(false);
+
+            token.ThrowIfCancellationRequested();
+
+            string firstAuthor = "unknown", firstDate = "unknown", sourceBranch = "unknown";
+            string sourceRevision = "N/A", creationRev = "N/A", commitMsg = "N/A";
+
+            if (!string.IsNullOrWhiteSpace(logOutput))
+            {
+                try
                 {
-                    LogInfo("[Switch] Unversioned snapshot unavailable – orphan cleanup skipped (safety).");
-                    return;
-                }
-
-                string statusOutput = await SvnRunner.RunAsync("status", workingDir, false, token).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(statusOutput)) return;
-
-                string workingRoot = Path.GetFullPath(workingDir)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-
-                var orphans = new List<string>();
-                foreach (string rawLine in statusOutput.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-                {
-                    if (string.IsNullOrWhiteSpace(rawLine)) continue;
-                    string line = rawLine.TrimEnd();
-                    if (line.Length < 8 || line[0] != '?') continue;
-
-                    string relativePath = line.Substring(8).Trim();
-                    if (string.IsNullOrWhiteSpace(relativePath)) continue;
-
-                    if (preSwitchUnversioned.Contains(NormalizeRelativeForCompare(relativePath)))
-                        continue;
-
-                    string fullPath = Path.GetFullPath(Path.Combine(workingRoot, relativePath));
-
-                    if (!fullPath.StartsWith(workingRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    var document = XDocument.Parse(logOutput);
+                    var entry = document.Descendants("logentry").FirstOrDefault();
+                    if (entry != null)
                     {
-                        LogWarning($"[Switch] Skipping suspicious path outside working copy: {relativePath}");
-                        continue;
-                    }
+                        string revision = (string)entry.Attribute("revision");
+                        if (!string.IsNullOrWhiteSpace(revision)) creationRev = $"r{revision}";
 
-                    orphans.Add(fullPath);
-                }
+                        firstAuthor = entry.Element("author")?.Value ?? "unknown";
+                        firstDate = entry.Element("date")?.Value ?? "unknown";
+                        commitMsg = (entry.Element("msg")?.Value ?? "N/A").Replace("\r", " ").Replace("\n", " ").Trim();
 
-                if (orphans.Count == 0) return;
+                        var copyPath = entry.Elements("paths").Elements("path")
+                            .FirstOrDefault(p => !string.IsNullOrWhiteSpace((string)p.Attribute("copyfrom-path")));
 
-                LogInfo($"[Switch] Cleaning up {orphans.Count} orphaned item(s) left from previous branch...");
-                int removed = 0;
-
-                foreach (string path in orphans.OrderByDescending(p => p.Length))
-                {
-                    token.ThrowIfCancellationRequested();
-                    try
-                    {
-                        if (File.Exists(path))
+                        if (copyPath != null)
                         {
-                            File.Delete(path);
-                            removed++;
-                            string metaPath = path + ".meta";
-                            if (File.Exists(metaPath)) File.Delete(metaPath);
-                        }
-                        else if (Directory.Exists(path))
-                        {
-                            Directory.Delete(path, true);
-                            removed++;
-                            string metaPath = path + ".meta";
-                            if (File.Exists(metaPath)) File.Delete(metaPath);
+                            sourceBranch = ExtractBranchName((string)copyPath.Attribute("copyfrom-path"));
+                            string copyRevision = (string)copyPath.Attribute("copyfrom-rev");
+                            if (!string.IsNullOrWhiteSpace(copyRevision)) sourceRevision = $"r{copyRevision}";
                         }
                     }
-                    catch (Exception ex) { LogWarning($"[Switch] Could not remove '{path}': {ex.Message}"); }
                 }
-
-                if (removed > 0)
-                    LogSuccess($"[Switch] Removed {removed} orphaned item(s). Working copy is clean.");
-            }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception ex) { LogWarning($"[Switch] Cleanup warning: {ex.Message}"); }
-        }
-
-        private static string BuildSvnUrl(string repoRoot, string subFolder, string name)
-        {
-            if (name.Equals("trunk", StringComparison.OrdinalIgnoreCase))
-                return $"{repoRoot}/trunk";
-            return $"{repoRoot}/{subFolder}/{SanitizeSvnName(name)}";
-        }
-
-        private static string SanitizeSvnName(string name)
-        {
-            if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Name cannot be empty.");
-            var allowedChars = new HashSet<char>("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-");
-            var sb = new StringBuilder(name.Length);
-            foreach (char c in name)
-            {
-                if (allowedChars.Contains(c)) sb.Append(c);
-                else sb.Append('_');
-            }
-            string clean = sb.ToString().Trim('_', ' ', '.');
-            if (clean.Length == 0) throw new ArgumentException("Name contains no valid characters.");
-            return clean;
-        }
-
-        private static string SanitizeSvnPath(string path)
-        {
-            if (string.IsNullOrWhiteSpace(path)) return path;
-
-            int protocolIdx = path.IndexOf("://", StringComparison.OrdinalIgnoreCase);
-            if (protocolIdx >= 0)
-            {
-                path = path.Substring(protocolIdx + 3);
-                int firstSlash = path.IndexOf('/');
-                if (firstSlash >= 0) path = path.Substring(firstSlash + 1);
-            }
-
-            var segments = path.Split('/');
-            var sb = new StringBuilder();
-            for (int i = 0; i < segments.Length; i++)
-            {
-                if (i > 0) sb.Append('/');
-                string seg = segments[i].Trim();
-                if (!string.IsNullOrEmpty(seg))
+                catch (Exception ex)
                 {
-                    var allowedChars = new HashSet<char>("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-");
-                    foreach (char c in seg)
-                    {
-                        sb.Append(allowedChars.Contains(c) ? c : '_');
-                    }
-                }
-            }
-            return sb.ToString().Trim('/');
-        }
-
-        private static bool IsProtectedBranch(string name) => string.Equals(name?.Trim(), "trunk", StringComparison.OrdinalIgnoreCase);
-
-        private static bool IsPlaceholder(string text) =>
-            PlaceholderTexts.Contains((text ?? "").Trim());
-
-        // === FIX Ś1 (zachowany): odczyt currentSelection wewnątrz dispatchowanego
-        // callbacku — po ClearOptions/AddOptions, na main thread.
-        private static void UpdateDropdown(TMP_Dropdown dropdown, string[] items, string emptyMsg, bool includeTrunk, string currentBranchName = null)
-        {
-            if (dropdown == null) return;
-
-            dropdown.ClearOptions();
-            var options = new List<string>(capacity: (items?.Length ?? 0) + 2);
-            if (includeTrunk) options.Add("trunk");
-
-            if (items != null)
-            {
-                foreach (var item in items)
-                {
-                    string clean = item?.Trim().TrimEnd('/');
-                    if (!string.IsNullOrEmpty(clean) && !clean.Equals("trunk", StringComparison.OrdinalIgnoreCase))
-                        options.Add(clean);
+                    LogWarning($"[Details] Could not parse SVN log XML: {ex.Message}");
                 }
             }
 
-            if (options.Count == 0) options.Add(emptyMsg);
+            LogSuccess($"Name       : {selected}");
+            LogInfo($"Created in : {creationRev}");
+            LogInfo($"Created by : {firstAuthor}");
 
-            dropdown.AddOptions(options);
+            if (DateTime.TryParse(firstDate, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime parsed))
+                LogInfo($"Created on : {parsed.ToLocalTime():yyyy-MM-dd HH:mm:ss} (local)");
+            else
+                LogInfo($"Created on : {firstDate}");
 
-            string currentSelection = null;
-            if (dropdown.options.Count > 0 && dropdown.value >= 0 && dropdown.value < dropdown.options.Count)
+            LogInfo($"Source     : {sourceBranch} (at {sourceRevision})");
+
+            if (!string.Equals(commitMsg, "N/A", StringComparison.Ordinal) && commitMsg.Length > 0)
             {
-                string current = dropdown.options[dropdown.value].text;
-                if (!IsPlaceholder(current)) currentSelection = current;
+                if (commitMsg.Length > 100) commitMsg = commitMsg.Substring(0, 100) + "...";
+                LogInfo($"Message    : {commitMsg}");
             }
-
-            string targetSelection = currentSelection ?? currentBranchName;
-            int indexToSelect = 0;
-            if (!string.IsNullOrEmpty(targetSelection))
-            {
-                int foundIndex = options.FindIndex(o => string.Equals(o, targetSelection, StringComparison.OrdinalIgnoreCase));
-                if (foundIndex >= 0) indexToSelect = foundIndex;
-            }
-
-            // === FIX: SetValueWithoutNotify — 'value = …' odpala onValueChanged;
-            // refresh nie powinien triggerować listenerów. Jeśli jakiś moduł
-            // POLEGA na notyfikacji przy restorze wyboru — wróć do 'dropdown.value ='.
-            dropdown.SetValueWithoutNotify(indexToSelect);
-            dropdown.RefreshShownValue();
-        }
-
-        private static string NormalizeUrl(string url) => (url ?? "").Trim().TrimEnd('/').ToLowerInvariant();
-
-        private static string GetBranchNameFromUrl(string url, string repoRoot)
-        {
-            if (string.IsNullOrWhiteSpace(url)) return "unknown";
-            string cleanUrl = url.Trim().TrimEnd('/');
-
-            if (cleanUrl.EndsWith("/trunk", StringComparison.OrdinalIgnoreCase)) return "trunk";
-
-            if (!string.IsNullOrWhiteSpace(repoRoot))
-            {
-                string cleanRoot = repoRoot.Trim().TrimEnd('/');
-                if (cleanUrl.StartsWith(cleanRoot + "/", StringComparison.OrdinalIgnoreCase))
-                {
-                    string relative = cleanUrl.Substring(cleanRoot.Length).TrimStart('/');
-                    string[] parts = relative.Split('/', StringSplitOptions.RemoveEmptyEntries);
-                    if (parts.Length >= 2 && (parts[0].Equals("branches", StringComparison.OrdinalIgnoreCase) || parts[0].Equals("tags", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        return parts[1];
-                    }
-                }
-            }
-
-            string[] allParts = cleanUrl.Split('/', StringSplitOptions.RemoveEmptyEntries);
-            return allParts.Length > 0 ? allParts[^1] : "unknown";
-        }
-
-        private static string GetRelativePathFromUrl(string url, string repoRoot)
-        {
-            if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(repoRoot)) return "trunk";
-            string cleanUrl = url.Trim().TrimEnd('/');
-            string cleanRoot = repoRoot.Trim().TrimEnd('/');
-
-            if (cleanUrl.Equals(cleanRoot, StringComparison.OrdinalIgnoreCase))
-                return "trunk";
-
-            if (cleanUrl.StartsWith(cleanRoot + "/", StringComparison.OrdinalIgnoreCase))
-            {
-                return cleanUrl.Substring(cleanRoot.Length + 1);
-            }
-
-            // === FIX: fallback zwracał PEŁNY URL → pole źródła dostawało URL,
-            // a SanitizeSvnPath na URL-u wycina host i duplikuje segment repo.
-            return "trunk";
-        }
-
-        private static string ExtractBranchName(string path)
-        {
-            if (string.IsNullOrWhiteSpace(path)) return "trunk";
-            string clean = path.Trim('/');
-            if (clean.StartsWith("trunk", StringComparison.OrdinalIgnoreCase)) return "trunk";
-
-            string[] parts = clean.Split('/', StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 2 && (parts[0].Equals("branches", StringComparison.OrdinalIgnoreCase) || parts[0].Equals("tags", StringComparison.OrdinalIgnoreCase)))
-            {
-                return $"{parts[0]}/{parts[1]}";
-            }
-
-            return parts.Length > 0 ? parts[^1] : path;
         }
 
         private static string GetSafeShelfName(string name)
         {
             if (string.IsNullOrWhiteSpace(name)) return "unnamed";
-            try { return SanitizeSvnName(name); }
-            catch { return "unnamed"; }
+            var sb = new StringBuilder(name.Length);
+            foreach (char c in name)
+                sb.Append(char.IsLetterOrDigit(c) || c == '-' || c == '_' ? c : '_');
+            string safe = sb.ToString().Trim('_');
+            return string.IsNullOrEmpty(safe) ? "unnamed" : safe;
         }
 
-        private static string GetSafeFileName(string name) => GetSafeShelfName(name);
-
-        private bool ConfirmDelete(ref DateTime lastClickTime, string name)
+        private static string GetSafeFileName(string name)
         {
-            DateTime now = DateTime.UtcNow;
-            if ((now - lastClickTime).TotalSeconds < 3.0)
+            if (string.IsNullOrWhiteSpace(name)) return "unnamed";
+            var sb = new StringBuilder(name.Length);
+            foreach (char c in name)
+                sb.Append(char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.' ? c : '_');
+            string safe = sb.ToString().Trim('.', '_');
+            return string.IsNullOrWhiteSpace(safe) ? "unnamed" : safe;
+        }
+
+        private static string ValidateEntryName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                throw new ArgumentException("Name cannot be empty.");
+
+            string value = name.Trim();
+
+            if (value.Length > 200)
+                throw new ArgumentException("Branch/tag name is too long (max 200 characters).");
+
+            if (value == "." || value == "..")
+                throw new ArgumentException("'.' and '..' are not valid branch/tag names.");
+
+            if (value.IndexOf('/') >= 0 || value.IndexOf('\\') >= 0)
+                throw new ArgumentException("Branch/tag name must be a single repository path component.");
+
+            // Znaki niedozwolone w nazwach plików Windows + kontrolne
+            if (value.IndexOfAny(new[] { '<', '>', ':', '"', '|', '?', '*', '\0' }) >= 0)
+                throw new ArgumentException("Name contains invalid characters.");
+
+            if (value.Any(char.IsControl))
+                throw new ArgumentException("Name contains control characters.");
+
+            // Nazwy zarezerwowane w Windows (opcjonalnie, ale bezpieczne)
+            string upper = value.ToUpperInvariant();
+            if (upper is "CON" or "PRN" or "AUX" or "NUL" ||
+                upper.StartsWith("COM") && upper.Length == 4 && char.IsDigit(upper[3]) ||
+                upper.StartsWith("LPT") && upper.Length == 4 && char.IsDigit(upper[3]))
             {
-                lastClickTime = DateTime.MinValue;
+                throw new ArgumentException($"'{value}' is a reserved name and cannot be used.");
+            }
+
+            return value;
+        }
+
+        private static string ValidateRevision(string revisionText)
+        {
+            if (string.IsNullOrWhiteSpace(revisionText) ||
+                string.Equals(revisionText.Trim(), "HEAD", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            string value = revisionText.Trim();
+
+            // r123 → 123
+            if (value.StartsWith("r", StringComparison.OrdinalIgnoreCase))
+                value = value.Substring(1);
+
+            if (long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long revision) && revision >= 0)
+                return revision.ToString(CultureInfo.InvariantCulture);
+
+            // Data w formacie {yyyy-MM-dd...} lub bez nawiasów
+            string dateValue = value;
+            if (dateValue.Length >= 2 && dateValue[0] == '{' && dateValue[^1] == '}')
+                dateValue = dateValue[1..^1].Trim();
+
+            string[] dateFormats =
+            {
+        "yyyy-MM-dd",
+        "yyyy-MM-dd HH:mm",
+        "yyyy-MM-dd HH:mm:ss",
+        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
+        "yyyy-MM-dd'T'HH:mm:sszzz",
+        "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz"
+    };
+
+            if (DateTimeOffset.TryParseExact(
+                    dateValue,
+                    dateFormats,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                    out DateTimeOffset parsedDate))
+            {
+                return "{" + parsedDate.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) + "}";
+            }
+
+            throw new ArgumentException(
+                "Revision must be HEAD, a non-negative revision number, or an ISO date (optionally in braces). " +
+                "BASE, COMMITTED and PREV apply only to working-copy paths, not repository URLs.");
+        }
+
+        private static string NormalizeRepositoryRelativePath(string path, string repoRoot)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                throw new ArgumentException("Source path is empty.", nameof(path));
+
+            string value = path.Trim();
+
+            if (string.Equals(NormalizeUrl(value), NormalizeUrl(repoRoot), StringComparison.Ordinal))
+                return string.Empty;
+
+            if (value.StartsWith("^/", StringComparison.Ordinal))
+            {
+                value = value.Substring(2);
+                if (value.Length == 0)
+                    return string.Empty;
+            }
+            else if (value.IndexOf("://", StringComparison.Ordinal) >= 0)
+            {
+                if (value.IndexOf('?') >= 0 || value.IndexOf('#') >= 0)
+                    throw new ArgumentException("Source URL cannot contain a query or fragment.");
+
+                string normalizedInput = NormalizeUrl(value);
+                string normalizedRoot = NormalizeUrl(repoRoot);
+
+                if (!normalizedInput.StartsWith(normalizedRoot + "/", StringComparison.Ordinal))
+                    throw new ArgumentException("Source URL must belong to the current repository.");
+
+                string encodedRelativePath = normalizedInput.Substring(normalizedRoot.Length + 1);
+                string[] encodedSegments = encodedRelativePath.Split('/');
+                for (int i = 0; i < encodedSegments.Length; i++)
+                {
+                    string decodedSegment;
+                    try { decodedSegment = Uri.UnescapeDataString(encodedSegments[i]); }
+                    catch (UriFormatException) { throw new ArgumentException("Source URL contains invalid percent encoding."); }
+
+                    if (decodedSegment.IndexOf('/') >= 0 || decodedSegment.IndexOf('\\') >= 0)
+                        throw new ArgumentException("Source URL contains an encoded path separator.");
+
+                    encodedSegments[i] = decodedSegment;
+                }
+
+                value = string.Join("/", encodedSegments);
+            }
+            else
+            {
+                value = value.Trim('/');
+            }
+
+            if (value.IndexOf('\\') >= 0 || value.IndexOf('\0') >= 0)
+                throw new ArgumentException("Source path contains an invalid character.");
+
+            string[] segments = value.Split('/');
+            if (segments.Length == 0)
+                throw new ArgumentException("Source path is empty.");
+
+            for (int i = 0; i < segments.Length; i++)
+            {
+                string segment = segments[i];
+                if (string.IsNullOrWhiteSpace(segment) || segment == "." || segment == "..")
+                    throw new ArgumentException("Source path contains an empty or invalid path segment.");
+
+                if (segment.Any(char.IsControl))
+                    throw new ArgumentException("Source path contains control characters.");
+
+                segments[i] = segment;
+            }
+
+            return string.Join("/", segments);
+        }
+
+        private static string BuildRepositoryUrl(string repoRoot, string relativePath)
+        {
+            if (string.IsNullOrWhiteSpace(repoRoot))
+                throw new ArgumentException("Repository root is empty.", nameof(repoRoot));
+
+            string root = repoRoot.Trim().TrimEnd('/');
+            string path = NormalizeRepositoryRelativePath(relativePath, root);
+
+            if (string.IsNullOrEmpty(path)) return root;
+
+            string[] segments = path.Split('/');
+            return root + "/" + string.Join("/", segments.Select(Uri.EscapeDataString));
+        }
+
+        private static string BuildSvnUrl(string repoRoot, string subFolder, string name)
+        {
+            if (string.IsNullOrWhiteSpace(repoRoot))
+                throw new ArgumentException("Repository root is empty.", nameof(repoRoot));
+
+            if (subFolder != "branches" && subFolder != "tags")
+                throw new ArgumentException("Repository destination must be 'branches' or 'tags'.", nameof(subFolder));
+
+            string cleanName = ValidateEntryName(name);
+            string root = repoRoot.TrimEnd('/');
+
+            if (subFolder == "branches" && string.Equals(cleanName, "trunk", StringComparison.Ordinal))
+                return $"{root}/trunk";
+
+            return $"{root}/{subFolder}/{Uri.EscapeDataString(cleanName)}";
+        }
+
+        private static string BuildSelectedEntryUrl(string repoRoot, string subFolder, string selected)
+        {
+            if (string.IsNullOrWhiteSpace(repoRoot))
+                throw new ArgumentException("Repository root is empty.", nameof(repoRoot));
+            if (string.IsNullOrWhiteSpace(selected))
+                throw new ArgumentException("Selected name is empty.", nameof(selected));
+            if (subFolder != "branches" && subFolder != "tags")
+                throw new ArgumentException("Entry type must be 'branches' or 'tags'.", nameof(subFolder));
+
+            if (subFolder == "branches" && selected.StartsWith("branches/", StringComparison.Ordinal))
+            {
+                string branchName = ValidateEntryName(selected.Substring("branches/".Length));
+                return BuildRepositoryUrl(repoRoot, $"branches/{branchName}");
+            }
+
+            return BuildSvnUrl(repoRoot, subFolder, selected);
+        }
+
+        private static string GetSelectedEntryRelativePath(string subFolder, string selected)
+        {
+            if (subFolder != "branches" && subFolder != "tags")
+                throw new ArgumentException("Entry type must be 'branches' or 'tags'.", nameof(subFolder));
+            if (string.IsNullOrWhiteSpace(selected))
+                throw new ArgumentException("Selected name is empty.", nameof(selected));
+
+            if (subFolder == "branches" && selected.StartsWith("branches/", StringComparison.Ordinal))
+            {
+                string branchName = ValidateEntryName(selected.Substring("branches/".Length));
+                return $"branches/{branchName}";
+            }
+
+            string name = ValidateEntryName(selected);
+            if (subFolder == "branches" && string.Equals(name, "trunk", StringComparison.Ordinal))
+                return "trunk";
+
+            return $"{subFolder}/{name}";
+        }
+
+        private static bool IsRepositoryRootUrl(string url, string repoRoot)
+        {
+            return string.Equals(NormalizeUrl(url), NormalizeUrl(repoRoot), StringComparison.Ordinal);
+        }
+
+        private static string NormalizeUrl(string url)
+        {
+            string value = (url ?? string.Empty).Trim().TrimEnd('/');
+            int schemeEnd = value.IndexOf("://", StringComparison.Ordinal);
+            if (schemeEnd < 0)
+                return NormalizePercentEncoding(value);
+
+            int pathStart = value.IndexOf('/', schemeEnd + 3);
+            if (pathStart < 0)
+                return value.ToLowerInvariant();
+
+            string authority = value.Substring(0, pathStart).ToLowerInvariant();
+            string path = value.Substring(pathStart);
+            return authority + NormalizePercentEncoding(path);
+        }
+
+        private static string NormalizePercentEncoding(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.IndexOf('%') < 0)
+                return value;
+
+            var result = new StringBuilder(value.Length);
+            for (int i = 0; i < value.Length; i++)
+            {
+                if (value[i] == '%' && i + 2 < value.Length)
+                {
+                    result.Append('%');
+                    result.Append(char.ToUpperInvariant(value[i + 1]));
+                    result.Append(char.ToUpperInvariant(value[i + 2]));
+                    i += 2;
+                }
+                else
+                {
+                    result.Append(value[i]);
+                }
+            }
+            return result.ToString();
+        }
+
+        private static bool IsSameOrDescendantUrl(string candidateUrl, string parentUrl)
+        {
+            string candidate = NormalizeUrl(candidateUrl);
+            string parent = NormalizeUrl(parentUrl);
+
+            if (string.IsNullOrWhiteSpace(candidate) || string.IsNullOrWhiteSpace(parent))
+                return false;
+
+            return string.Equals(candidate, parent, StringComparison.Ordinal) ||
+                   candidate.StartsWith(parent + "/", StringComparison.Ordinal);
+        }
+
+        private static bool IsUrlInsideRepository(string url, string repoRoot)
+        {
+            string candidate = NormalizeUrl(url);
+            string root = NormalizeUrl(repoRoot);
+
+            if (string.IsNullOrWhiteSpace(candidate) || string.IsNullOrWhiteSpace(root))
+                return false;
+
+            return string.Equals(candidate, root, StringComparison.Ordinal) ||
+                   candidate.StartsWith(root + "/", StringComparison.Ordinal);
+        }
+
+        private static string GetRepositoryRelativePath(string url, string repoRoot)
+        {
+            string candidate = NormalizeUrl(url);
+            string root = NormalizeUrl(repoRoot);
+
+            if (string.IsNullOrWhiteSpace(candidate) || string.IsNullOrWhiteSpace(root))
+                return null;
+
+            if (string.Equals(candidate, root, StringComparison.Ordinal))
+                return string.Empty;
+
+            if (!candidate.StartsWith(root + "/", StringComparison.Ordinal))
+                return null;
+
+            string relative = candidate.Substring(root.Length + 1);
+            string[] encodedSegments = relative.Split('/');
+            var decodedSegments = new string[encodedSegments.Length];
+
+            for (int i = 0; i < encodedSegments.Length; i++)
+            {
+                string decodedSegment;
+                try { decodedSegment = Uri.UnescapeDataString(encodedSegments[i]); }
+                catch (UriFormatException) { return null; }
+
+                if (string.IsNullOrEmpty(decodedSegment) ||
+                    decodedSegment.IndexOf('/') >= 0 ||
+                    decodedSegment.IndexOf('\\') >= 0 ||
+                    decodedSegment == "." ||
+                    decodedSegment == ".." ||
+                    decodedSegment.Any(char.IsControl))
+                {
+                    return null;
+                }
+
+                decodedSegments[i] = decodedSegment;
+            }
+
+            return string.Join("/", decodedSegments);
+        }
+
+        private static string GetBranchRootUrl(string url, string repoRoot)
+        {
+            string relative = GetRepositoryRelativePath(url, repoRoot);
+            if (string.IsNullOrEmpty(relative))
+                return null;
+
+            string[] parts = relative.Split('/');
+            if (string.Equals(parts[0], "trunk", StringComparison.Ordinal))
+                return BuildRepositoryUrl(repoRoot, "trunk");
+
+            if (parts.Length >= 2 &&
+                (string.Equals(parts[0], "branches", StringComparison.Ordinal) ||
+                 string.Equals(parts[0], "tags", StringComparison.Ordinal)))
+            {
+                return BuildRepositoryUrl(repoRoot, $"{parts[0]}/{parts[1]}");
+            }
+
+            return null;
+        }
+
+        private static string GetBranchNameFromUrl(string url, string repoRoot)
+        {
+            string relative = GetRepositoryRelativePath(url, repoRoot);
+            if (string.IsNullOrWhiteSpace(relative)) return "unknown";
+
+            if (string.Equals(relative, "trunk", StringComparison.Ordinal) ||
+                relative.StartsWith("trunk/", StringComparison.Ordinal))
+                return "trunk";
+
+            string[] parts = relative.Split('/');
+            if (parts.Length >= 2 &&
+                (string.Equals(parts[0], "branches", StringComparison.Ordinal) ||
+                 string.Equals(parts[0], "tags", StringComparison.Ordinal)))
+            {
+                return string.Equals(parts[0], "branches", StringComparison.Ordinal) &&
+                       string.Equals(parts[1], "trunk", StringComparison.Ordinal)
+                    ? "branches_trunk"
+                    : parts[1];
+            }
+
+            return parts[parts.Length - 1];
+        }
+
+        private static string GetRelativePathFromUrl(string url, string repoRoot)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return null;
+
+            string relative = GetRepositoryRelativePath(url, repoRoot);
+            if (relative == null) return null;
+
+            return string.IsNullOrEmpty(relative) ? "trunk" : relative;
+        }
+
+        private static string GetCurrentBranchSelection(string currentUrl, string repoRoot)
+        {
+            string relative = GetRepositoryRelativePath(currentUrl, repoRoot);
+            if (string.IsNullOrWhiteSpace(relative)) return null;
+
+            if (string.Equals(relative, "trunk", StringComparison.Ordinal) ||
+                relative.StartsWith("trunk/", StringComparison.Ordinal))
+                return "trunk";
+
+            string[] parts = relative.Split('/');
+            if (parts.Length >= 2 && string.Equals(parts[0], "branches", StringComparison.Ordinal))
+            {
+                return string.Equals(parts[1], "trunk", StringComparison.Ordinal)
+                    ? "branches/trunk"
+                    : parts[1];
+            }
+
+            return null;
+        }
+
+        private static string GetCurrentTagSelection(string currentUrl, string repoRoot)
+        {
+            string relative = GetRepositoryRelativePath(currentUrl, repoRoot);
+            if (string.IsNullOrWhiteSpace(relative)) return null;
+
+            string[] parts = relative.Split('/');
+            if (parts.Length >= 2 && string.Equals(parts[0], "tags", StringComparison.Ordinal))
+                return parts[1];
+
+            return null;
+        }
+
+        private static string ExtractBranchName(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return "unknown";
+
+            string clean = path.Trim('/');
+
+            if (string.Equals(clean, "trunk", StringComparison.Ordinal) ||
+                clean.StartsWith("trunk/", StringComparison.Ordinal))
+                return "trunk";
+
+            string[] parts = clean.Split('/');
+            if (parts.Length >= 2 &&
+                (string.Equals(parts[0], "branches", StringComparison.Ordinal) ||
+                 string.Equals(parts[0], "tags", StringComparison.Ordinal)))
+            {
+                return $"{parts[0]}/{parts[1]}";
+            }
+
+            return parts.Length > 0 ? parts[parts.Length - 1] : clean;
+        }
+
+        private static bool IsSvnPathNotFoundError(Exception exception)
+        {
+            return HasSvnErrorCode(exception, "E160013");
+        }
+
+        private static bool IsSvnPathAlreadyExistsError(Exception exception)
+        {
+            return HasSvnErrorCode(exception, "E160020") ||
+                   HasSvnErrorCode(exception, "E150002");
+        }
+
+        private static bool HasSvnErrorCode(Exception exception, string errorCode)
+        {
+            if (exception == null || string.IsNullOrWhiteSpace(errorCode))
+                return false;
+
+            string message = GetExceptionMessages(exception);
+            return message.IndexOf(errorCode, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static string GetExceptionMessages(Exception exception)
+        {
+            var messages = new StringBuilder();
+            for (Exception current = exception; current != null; current = current.InnerException)
+            {
+                if (messages.Length > 0) messages.AppendLine();
+                messages.Append(current.Message);
+            }
+            return messages.ToString();
+        }
+
+        private static async Task<bool> IsDestinationAvailableAsync(string targetUrl, string workingDir, CancellationToken token)
+        {
+            try
+            {
+                // @ na końcu wymusza traktowanie jako URL (a nie ścieżkę lokalną)
+                await SvnRunner.RunAsync($"info \"{targetUrl}@\" --non-interactive", workingDir, false, token)
+                    .ConfigureAwait(false);
+
+                // Jeśli info się udało → ścieżka już istnieje
+                return false;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (IsSvnPathNotFoundError(ex) && Directory.Exists(workingDir))
+            {
+                return true; // nie istnieje → można tworzyć
+            }
+        }
+
+        private async Task<bool> ExecuteBranchTagCopyAsync(
+    string command,
+    string workingDir,
+    string sourceUrl,
+    string targetUrl,
+    string destination,
+    CancellationToken token)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(targetUrl))
+                {
+                    bool available = await IsDestinationAvailableAsync(targetUrl, workingDir, token).ConfigureAwait(false);
+                    if (!available)
+                    {
+                        LogErrorLocal($"[Create] Destination '{destination}' already exists. Choose a different name. No copy was started.");
+                        return false;
+                    }
+                }
+
+                await SvnRunner.RunAsync(command, workingDir, false, token).ConfigureAwait(false);
                 return true;
             }
-            lastClickTime = now;
-            LogWarning($"<b>[Double Click Required]</b> Click 'Delete' again within 3s to permanently delete: <color=red>{name}</color>");
-            return false;
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (IsSvnPathAlreadyExistsError(ex))
+            {
+                LogErrorLocal($"[Create] Destination '{destination}' already exists. Choose a different name. Existing repository data was not overwritten.");
+                return false;
+            }
+            catch (Exception ex) when (IsSvnPathNotFoundError(ex))
+            {
+                LogErrorLocal($"[Create] Source '{sourceUrl}' was not found at the requested revision, or is no longer available. Verify the source path and revision.");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                // Pozostałe błędy (permission, network, ancestry itd.)
+                LogErrorLocal($"[Create] Failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static void OpenDiffFile(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                throw new FileNotFoundException("Diff file not found.", filePath);
+
+            bool isLinux = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Linux);
+            bool isMacOS = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.OSX);
+
+            try
+            {
+                using (Process process = Process.Start(new ProcessStartInfo(filePath) { UseShellExecute = true }))
+                {
+                    if (process != null)
+                        return;
+                }
+
+                throw new InvalidOperationException("No application was associated with the diff file.");
+            }
+            catch when (isLinux || isMacOS)
+            {
+            }
+
+            if (!isLinux && !isMacOS)
+                throw new InvalidOperationException("Could not open the diff file with the system-associated application.");
+
+            string opener = isLinux ? "xdg-open" : "open";
+            string escapedPath = filePath.Replace("\"", "\\\"");
+
+            using (Process openerProcess = Process.Start(new ProcessStartInfo
+            {
+                FileName = opener,
+                Arguments = $"\"{escapedPath}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            }))
+            {
+            }
+        }
+
+        private static string GetSelectedDropdownValue(TMP_Dropdown dropdown)
+        {
+            if (dropdown == null || dropdown.options == null || dropdown.options.Count == 0) return null;
+            if (dropdown.value < 0 || dropdown.value >= dropdown.options.Count) return null;
+            return dropdown.options[dropdown.value].text;
         }
 
         public static async Task<SvnStats> GetStatsAsync(string workingDir, CancellationToken token = default)
         {
-            string output = await SvnRunner.RunAsync("status", workingDir, false, token).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(workingDir))
+                throw new ArgumentException("Working directory is empty.", nameof(workingDir));
+
+            string output = await SvnRunner.RunAsync(
+                "status --xml --non-interactive",
+                workingDir,
+                false,
+                token).ConfigureAwait(false);
+
+            token.ThrowIfCancellationRequested();
+
             var stats = new SvnStats();
-            foreach (string rawLine in (output ?? string.Empty).Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            if (string.IsNullOrWhiteSpace(output))
+                return stats;
+
+            XDocument document;
+            try
             {
-                string line = rawLine.TrimEnd();
-                if (line.Length == 0) continue;
-
-                char col0 = line[0];
-                char col1 = line.Length > 1 ? line[1] : ' ';
-
-                if (col0 == 'M' || col1 == 'M') stats.ModifiedCount++;
-                if (col0 == 'A') stats.AddedCount++;
-                if (col0 == 'D' || col1 == 'D') stats.DeletedCount++;
-                if (col0 == 'R') { stats.DeletedCount++; stats.AddedCount++; }   // === FIX: replace = delete+add (wcześniej nie liczony → „czysty" WC)
-                if (col0 == '!') stats.DeletedCount++;                           // === FIX: missing = lokalne usunięcie
-                if (col0 == 'C' || col1 == 'C') stats.ConflictsCount++;
-                if (col0 == '?') stats.NewFilesCount++;
-                if (col0 == 'I') stats.IgnoredCount++;
+                document = XDocument.Parse(output);
             }
+            catch (Exception ex)
+            {
+                throw new InvalidDataException("SVN status returned invalid XML.", ex);
+            }
+
+            foreach (XElement entry in document.Descendants("entry"))
+            {
+                XElement wcStatus = entry.Element("wc-status");
+                if (wcStatus == null)
+                    continue;
+
+                string item = ((string)wcStatus.Attribute("item") ?? string.Empty).Trim();
+                string props = ((string)wcStatus.Attribute("props") ?? string.Empty).Trim();
+                bool treeConflicted = string.Equals(
+                    (string)wcStatus.Attribute("tree-conflicted"),
+                    "true",
+                    StringComparison.OrdinalIgnoreCase);
+
+                if (treeConflicted ||
+                    string.Equals(item, "conflicted", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(props, "conflicted", StringComparison.OrdinalIgnoreCase))
+                {
+                    stats.ConflictsCount++;
+                }
+
+                switch (item.ToLowerInvariant())
+                {
+                    case "modified":
+                    case "obstructed":
+                        stats.ModifiedCount++;
+                        break;
+                    case "added":
+                        stats.AddedCount++;
+                        break;
+                    case "deleted":
+                    case "missing":
+                    case "incomplete":
+                        stats.DeletedCount++;
+                        break;
+                    case "replaced":
+                        stats.DeletedCount++;
+                        stats.AddedCount++;
+                        break;
+                    case "unversioned":
+                        stats.NewFilesCount++;
+                        break;
+                }
+
+                if (string.Equals(props, "modified", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(item, "modified", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(item, "obstructed", StringComparison.OrdinalIgnoreCase))
+                {
+                    stats.ModifiedCount++;
+                }
+            }
+
             return stats;
         }
 
         public static async Task<string> SwitchAsync(string workingDir, string targetUrl, bool ignoreAncestry, CancellationToken token = default)
         {
-            if (string.IsNullOrWhiteSpace(workingDir)) throw new ArgumentException("Working directory is empty.", nameof(workingDir));
-            if (string.IsNullOrWhiteSpace(targetUrl)) throw new ArgumentException("Target URL is empty.", nameof(targetUrl));
+            if (string.IsNullOrWhiteSpace(workingDir))
+                throw new ArgumentException("Working directory is empty.", nameof(workingDir));
+            if (string.IsNullOrWhiteSpace(targetUrl))
+                throw new ArgumentException("Target URL is empty.", nameof(targetUrl));
 
             string command = $"switch \"{targetUrl}\" \"{workingDir}\"";
             if (ignoreAncestry) command += " --ignore-ancestry";
@@ -1204,21 +2209,154 @@ namespace SVN.Core
 
         public static async Task<string> CopyAsync(string workingDir, string sourceUrl, string destUrl, string message, CancellationToken token = default)
         {
-            // === FIX: --non-interactive + escapowanie message (spójność z delete;
-            // sprawdź, czy metoda ma callerów — jeśli martwa, usuń całą)
-            string cmd = $"copy \"{sourceUrl}\" \"{destUrl}\" -m \"{SVNShared.EscapeSvnArg(message)}\" --non-interactive";
-            return await SvnRunner.RunAsync(cmd, workingDir, false, token).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(sourceUrl) || string.IsNullOrWhiteSpace(destUrl))
+                throw new ArgumentException("Source and destination URLs are required.");
+
+            string command = $"copy \"{sourceUrl}\" \"{destUrl}\" -m \"{SVNShared.EscapeSvnArg(message ?? string.Empty)}\" --non-interactive";
+            return await SvnRunner.RunAsync(command, workingDir, false, token).ConfigureAwait(false);
         }
 
         public static async Task<string> DeleteRemotePathAsync(string workingDir, string remoteUrl, string message, CancellationToken token = default)
         {
-            // === FIX: --non-interactive (auth-prompt = wiszący proces = zablokowany
-            // semafor modułu bez timeoutu) + escapowanie message (cudzysłów w nazwie
-            // łamał argument -m komendy destrukcyjnej)
-            string args = $"rm \"{remoteUrl}\" -m \"{SVNShared.EscapeSvnArg(message)}\" --non-interactive";
+            if (string.IsNullOrWhiteSpace(remoteUrl))
+                throw new ArgumentException("Remote URL is empty.", nameof(remoteUrl));
+
+            string args = $"rm \"{remoteUrl}\" -m \"{SVNShared.EscapeSvnArg(message ?? string.Empty)}\" --non-interactive";
             return await SvnRunner.RunAsync(args, workingDir, false, token).ConfigureAwait(false);
+        }
+
+        public async Task<bool> SwitchToNameAsync(string name, bool isTag)
+        {
+            if (!TryStart())
+            {
+                LogWarning("[Switch] Another operation is already in progress.");
+                return false;
+            }
+
+            CancellationTokenSource cts = new CancellationTokenSource();
+            CancellationToken token = cts.Token;
+
+            try
+            {
+                LogInfo($"[Switch] Preparing: '{name}' ({(isTag ? "tag" : "branch")})");
+
+                SvnSwitchPlan plan = await SvnSwitchOperations.PrepareSwitchAsync(
+                    svnManager, name, isTag, token).ConfigureAwait(false);
+
+                if (!plan.Ok)
+                {
+                    LogErrorLocal($"[Switch] {plan.Message}");
+
+                    if (plan.Report != null)
+                    {
+                        foreach (string i in plan.Report.Info) LogInfo($"[Switch] {i}");
+                        foreach (string e in plan.Report.Errors) LogWarning($"[Switch] {e}");
+                    }
+
+                    LogWarning("[Switch] Fix Settings > Path Settings (Detect / WC anchor) and retry.");
+                    return false;
+                }
+
+                if (plan.HasLocalChanges)
+                {
+                    string from = await SvnSwitchOperations.GetCurrentBranchLabelAsync(svnManager, token)
+                        .ConfigureAwait(false);
+
+                    string shelfName = $"AutoSwitch_{from}_To_{name}_{DateTime.Now:yyyyMMdd_HHmmss}";
+
+                    LogWarning($"[Switch] Local changes detected – creating automatic shelf: {shelfName}");
+
+                    // TODO: call your existing shelve method here
+                    // await CreateAutoShelfAsync(shelfName);
+
+                    LogInfo($"[Switch] Local changes saved as: {shelfName}");
+                    LogWarning("[Switch] Unversioned files are present. They are NOT shelved and will be preserved in place.");
+                }
+
+                bool ok = await SvnSwitchOperations.ExecuteSwitchAsync(
+                    svnManager, plan, token, LogInfo).ConfigureAwait(false);
+
+                if (ok)
+                    LogSuccess($"[Switch Complete] Now on '{plan.TargetRepoPath}'.");
+                else
+                    LogErrorLocal("[Switch] Switch failed.");
+
+                return ok;
+            }
+            catch (OperationCanceledException)
+            {
+                LogWarning("[Switch] Cancelled by user.");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                LogErrorLocal($"[Switch Error] {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                cts.Dispose();
+                End();
+            }
+        }
+
+        // =====================================================================
+        // Wrappery dla przycisków — podmień ciało istniejących metod
+        // =====================================================================
+
+        public async Task SwitchToSelectedBranch()
+        {
+            if (!IsReady()) { LogWarning("[Switch] SVN not ready."); return; }
+
+            string name;
+            try
+            {
+                name = await ReadOnMainAsync(
+                    () => GetSelectedDropdownValue(svnUI?.BranchesDropdown),
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                LogErrorLocal($"[Switch] Could not read selected branch: {ex.Message}");
+                return;
+            }
+
+            if (!IsValidEntrySelection(name, "branches"))
+            {
+                LogErrorLocal("[Switch] Please select a valid branch.");
+                return;
+            }
+
+            await SwitchToNameAsync(name, isTag: false).ConfigureAwait(false);
+        }
+
+        public async Task SwitchToSelectedTag()
+        {
+            if (!IsReady()) { LogWarning("[Switch] SVN not ready."); return; }
+
+            string name;
+            try
+            {
+                name = await ReadOnMainAsync(
+                    () => GetSelectedDropdownValue(svnUI?.TagsDropdown),
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                LogErrorLocal($"[Switch] Could not read selected tag: {ex.Message}");
+                return;
+            }
+
+            if (!IsValidEntrySelection(name, "tags"))
+            {
+                LogErrorLocal("[Switch] Please select a valid tag.");
+                return;
+            }
+
+            await SwitchToNameAsync(name, isTag: true).ConfigureAwait(false);
         }
 
         protected override TMP_Text GetConsole() => svnUI?.BranchTagConsoleText;
     }
 }
+

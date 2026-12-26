@@ -19,6 +19,17 @@ namespace SVN.Core
         public string sshOptions;
         public string cachedWorkingSize;   // ostatnio zmierzony rozmiar projektu
         public string cachedTotalSize;     // ostatnio zmierzony rozmiar repo (całość WC)
+        public bool trustUnknownCertificateAuthorities = false;
+
+        // === Path Settings (per projekt) ===
+        public string repoRootUrl = "";
+        public bool autoDetectRepoRoot = true;
+        public string layoutRoot = "";
+        public string trunkPath = "trunk";
+        public string branchesPath = "branches";
+        public string tagsPath = "tags";
+        public string wcAnchorLocalPath = "";
+        public string mergeSourcePath = "";
 
         [SerializeField]
         private string lastOpenedString;
