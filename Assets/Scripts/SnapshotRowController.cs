@@ -11,20 +11,25 @@ public sealed class SnapshotRowController : MonoBehaviour
     [SerializeField] private TextMeshProUGUI descText;
     [SerializeField] private TextMeshProUGUI sizeText;
     [SerializeField] private Button rowButton;
+    [SerializeField] private Button diffButton;
     [SerializeField] private Button deleteButton;
 
     private FileSnapshotEntry _entry;
     private Action<FileSnapshotEntry> _onSelect;
     private Action<FileSnapshotEntry> _onDelete;
+    private Action<FileSnapshotEntry> _onDiff;
 
     public void Bind(
         FileSnapshotEntry entry,
         Action<FileSnapshotEntry> onSelect,
-        Action<FileSnapshotEntry> onDelete)
+        Action<FileSnapshotEntry> onDelete,
+        Action<FileSnapshotEntry> onDiff = null,
+        bool canDiff = true)
     {
         _entry = entry;
         _onSelect = onSelect;
         _onDelete = onDelete;
+        _onDiff = onDiff;
 
         if (dateText != null)
             dateText.text = entry != null ? entry.CreatedAtIso : string.Empty;
@@ -41,6 +46,13 @@ public sealed class SnapshotRowController : MonoBehaviour
             rowButton.onClick.AddListener(HandleSelectClick);
         }
 
+        if (diffButton != null)
+        {
+            diffButton.onClick.RemoveListener(HandleDiffClick);
+            diffButton.onClick.AddListener(HandleDiffClick);
+            diffButton.interactable = canDiff && _onDiff != null;
+        }
+
         if (deleteButton != null)
         {
             deleteButton.onClick.RemoveListener(HandleDeleteClick);
@@ -54,6 +66,12 @@ public sealed class SnapshotRowController : MonoBehaviour
             _onSelect?.Invoke(_entry);
     }
 
+    private void HandleDiffClick()
+    {
+        if (_entry != null)
+            _onDiff?.Invoke(_entry);
+    }
+
     private void HandleDeleteClick()
     {
         if (_entry != null)
@@ -64,6 +82,9 @@ public sealed class SnapshotRowController : MonoBehaviour
     {
         if (rowButton != null)
             rowButton.onClick.RemoveListener(HandleSelectClick);
+
+        if (diffButton != null)
+            diffButton.onClick.RemoveListener(HandleDiffClick);
 
         if (deleteButton != null)
             deleteButton.onClick.RemoveListener(HandleDeleteClick);

@@ -14,12 +14,17 @@ namespace SVN.Core
     public class SVNDiff : SVNBase, IDisposable
     {
         private const int DiffTimeoutSeconds = 120;
-        private const int MaxPreviewLines = 500;
+        private const int MaxPreviewLines = 2500;
 
         private static readonly Regex DiffSectionRegex = new Regex(@"@@ -(\d+),?\d* \+(\d+),?\d* @@", RegexOptions.Compiled);
 
         private CancellationTokenSource _operationCts;
         private int _disposed;
+        private string _lastSnapshotDiffWorkingFilePath;
+        private bool _isSnapshotDiffContext;
+
+        public string LastSnapshotDiffWorkingFilePath => _lastSnapshotDiffWorkingFilePath;
+        public bool IsSnapshotDiffContext => _isSnapshotDiffContext;
 
         public SVNDiff(SVNUI ui, SVNManager manager) : base(ui, manager) { }
 
@@ -64,6 +69,49 @@ namespace SVN.Core
             catch (Exception ex) { PostLog($"<color=#FFAA00>Unhandled:</color> {ex.Message}"); }
         }
 
+        public void SetSnapshotDiffContext(string workingFilePath)
+        {
+            if (!string.IsNullOrWhiteSpace(workingFilePath))
+                _lastSnapshotDiffWorkingFilePath = Path.GetFullPath(workingFilePath);
+
+            _isSnapshotDiffContext = true;
+            PostToMainThread(() => DiffPanel.GetOrFind()?.SyncSnapshotButtonState());
+        }
+
+        private void ClearSnapshotDiffContext()
+        {
+            _isSnapshotDiffContext = false;
+            PostToMainThread(() => DiffPanel.GetOrFind()?.SyncSnapshotButtonState());
+        }
+
+        public void ReturnToSnapshotsFromDiff()
+        {
+            string targetPath = _lastSnapshotDiffWorkingFilePath;
+
+            if (string.IsNullOrWhiteSpace(targetPath))
+                targetPath = svnManager?.WorkingDir;
+
+            _isSnapshotDiffContext = false;
+
+            PostToMainThread(() =>
+            {
+                var panelHandler = svnManager?.PanelHandler;
+                panelHandler?.Button_OpenSnapshot();
+
+                var snapshotPanel = FileSnapshotPanel.GetOrFind();
+                if (snapshotPanel != null)
+                {
+                    snapshotPanel.gameObject.SetActive(true);
+                    snapshotPanel.EnsureInitialized();
+                }
+
+                DiffPanel.GetOrFind()?.SyncSnapshotButtonState();
+
+                if (string.IsNullOrWhiteSpace(targetPath))
+                    SVNLogBridge.LogWarning("Snapshots: No recent snapshot file context available.");
+            });
+        }
+
         // === FIX (clear): czyści dedykowany panel diffa przed nowym runem.
         // Nie dotyka LogText (główny log) — tylko DiffConsoleText i
         // CommitConsoleContent, które są zarezerwowane na podgląd diffa.
@@ -86,16 +134,23 @@ namespace SVN.Core
 
         public void ExecuteDiff()
         {
+            ClearSnapshotDiffContext();
             string relativePath = svnUI?.DiffTargetFileInput?.text?.Trim();
             string uiDiffToolPath = svnUI?.SettingsDiffToolPathInput?.text;
             SafeFireAndForget(() => RunDiffAsync(relativePath, openExternal: true, uiDiffToolPath));
         }
 
         public Task ShowDiff(string relativePath)
-            => RunDiffAsync(relativePath, openExternal: true, uiDiffToolPath: null);
+        {
+            ClearSnapshotDiffContext();
+            return RunDiffAsync(relativePath, openExternal: true, uiDiffToolPath: null);
+        }
 
         public Task ShowPreviewInUnity(string relativePath)
-            => RunDiffAsync(relativePath, openExternal: false, uiDiffToolPath: null);
+        {
+            ClearSnapshotDiffContext();
+            return RunDiffAsync(relativePath, openExternal: false, uiDiffToolPath: null);
+        }
 
         public void OpenExternalDiff(SvnTreeElement element)
         {
@@ -355,9 +410,6 @@ namespace SVN.Core
             return path ?? "";
         }
 
-        // ===================================================================
-        //  FormatDiffForUnity — podgląd w TMP (layout z separami │)
-        // ===================================================================
         private string FormatDiffForUnity(string rawDiff, string[] lines, int maxLines)
         {
             var sb = new StringBuilder(Math.Max(512, rawDiff.Length));
@@ -473,9 +525,6 @@ namespace SVN.Core
             return header.ToString() + sb.ToString();
         }
 
-        // ===================================================================
-        //  FormatDiffForExternalEditor — raport .diff
-        // ===================================================================
         private string FormatDiffForExternalEditor(string rawDiff, string[] lines)
         {
             var sb = new StringBuilder(rawDiff.Length * 2);
@@ -604,6 +653,213 @@ namespace SVN.Core
             if (string.IsNullOrEmpty(s)) return s ?? "";
             if (s.IndexOf('<') < 0 && s.IndexOf('>') < 0) return s;
             return s.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
+        }
+
+        public Task ShowFileDiffAsync(string baseFilePath, string workingFilePath, string baseLabel = "Snapshot", bool openExternal = true)
+            => RunFileDiffAsync(baseFilePath, workingFilePath, baseLabel, openExternal);
+
+        private async Task RunFileDiffAsync(
+            string baseFilePath,
+            string workingFilePath,
+            string baseLabel,
+            bool openExternal)
+        {
+            if (!string.IsNullOrWhiteSpace(workingFilePath))
+                SetSnapshotDiffContext(workingFilePath);
+
+            if (string.IsNullOrWhiteSpace(baseFilePath) || !File.Exists(baseFilePath))
+            {
+                PostLog("<color=#FFAA00>Diff error:</color> Snapshot file not found.");
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(workingFilePath) || !File.Exists(workingFilePath))
+            {
+                PostLog("<color=#FFAA00>Diff error:</color> Working file not found.");
+                return;
+            }
+
+            if (IsLikelyBinaryFile(baseFilePath) || IsLikelyBinaryFile(workingFilePath))
+            {
+                PostLog("<color=#8B0000>Binary File:</color> Snapshot diff is only supported for text files.");
+                return;
+            }
+
+            ClearDiffPanel();
+
+            string fileName = Path.GetFileName(workingFilePath);
+            string ext = Path.GetExtension(workingFilePath);
+            string tempDir = Path.Combine(SVNPrefs.TemporaryCachePath, "SnapshotDiff");
+            Directory.CreateDirectory(tempDir);
+
+            string baseNameNoExt = Path.GetFileNameWithoutExtension(fileName);
+            string tempBasePath = Path.Combine(tempDir, $"snap_{Guid.NewGuid():N}_{baseNameNoExt}{ext}");
+            File.Copy(baseFilePath, tempBasePath, overwrite: true);
+            File.SetAttributes(tempBasePath, File.GetAttributes(tempBasePath) | FileAttributes.ReadOnly);
+
+            string diffToolPath = ResolveDiffToolPath(svnUI?.SettingsDiffToolPathInput?.text);
+
+            if (openExternal && diffToolPath.Length > 0 && File.Exists(diffToolPath))
+            {
+                string workingCopyPath = Path.GetFullPath(workingFilePath);
+                bool isTortoise = diffToolPath.IndexOf("TortoiseMerge", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                string processArgs = isTortoise
+                    ? $"/base:\"{tempBasePath}\" /mine:\"{workingCopyPath}\" " +
+                      $"/basename:\"{fileName} ({baseLabel})\" /minename:\"{fileName} (Working)\""
+                    : $"\"{tempBasePath}\" \"{workingCopyPath}\"";
+
+                bool started = false;
+                await Task.Yield();
+                PostToMainThread(() =>
+                {
+                    started = SVNShared.TryStartProcess(new ProcessStartInfo
+                    {
+                        FileName = diffToolPath,
+                        Arguments = processArgs,
+                        UseShellExecute = true
+                    },
+                    ex => LogBoth($"<color=#FFAA00>Diff tool failed ({ex.GetType().Name}):</color> {ex.Message}"));
+
+                    if (started)
+                        LogBoth($"<color=green>[Snapshot Diff] Opened in external tool:</color> {fileName}");
+                });
+
+                SVNShared.CleanupOldFiles(tempDir, "snap_*", TimeSpan.FromHours(24));
+                if (started)
+                    return;
+            }
+
+            string[] baseLines = await File.ReadAllLinesAsync(tempBasePath, Encoding.UTF8).ConfigureAwait(false);
+            string[] workLines = await File.ReadAllLinesAsync(workingFilePath, Encoding.UTF8).ConfigureAwait(false);
+            string preview = BuildBlockDiffPreview(fileName, baseLabel, baseLines, workLines);
+
+            PostToMainThread(() =>
+            {
+                var targetField = svnUI?.DiffConsoleText ?? svnUI?.CommitConsoleContent ?? svnUI?.LogText;
+                if (targetField != null)
+                {
+                    targetField.text = preview;
+                    if (targetField.GetComponentInParent<UnityEngine.UI.ScrollRect>() is { } scrollRect)
+                        scrollRect.verticalNormalizedPosition = 1f;
+                }
+            });
+        }
+
+        private static bool IsLikelyBinaryFile(string path)
+        {
+            try
+            {
+                byte[] buf = new byte[4096];
+                using var fs = File.OpenRead(path);
+                int read = fs.Read(buf, 0, buf.Length);
+                for (int i = 0; i < read; i++)
+                    if (buf[i] == 0) return true;
+                return false;
+            }
+            catch { return true; }
+        }
+
+        private string BuildBlockDiffPreview(
+            string fileName,
+            string baseLabel,
+            string[] oldLines,
+            string[] newLines,
+            int contextLines = 3,
+            int maxLines = MaxPreviewLines)
+        {
+            BlockDiffBuilder.DiffResult diff = BlockDiffBuilder.Build(oldLines, newLines, contextLines);
+
+            int totalHunkLines = 0;
+            for (int i = 0; i < diff.Hunks.Count; i++)
+                totalHunkLines += 1 + diff.Hunks[i].Lines.Count + 1;
+
+            bool wasCapped = totalHunkLines > maxLines;
+
+            var sb = new StringBuilder(4096);
+            sb.AppendLine($"<color=#00D0FF><b>SNAPSHOT BLOCK DIFF</b></color> — {EscapeForTMP(fileName)} ({EscapeForTMP(baseLabel)} vs Working)");
+            sb.Append(
+                $"<color=#00D0FF>Summary:</color> " +
+                $"<color=#6AFF9E>+{diff.Added}</color> / <color=#800020>-{diff.Removed}</color> " +
+                $"(unchanged: {diff.Unchanged}, hunks: {diff.Hunks.Count})");
+
+            if (wasCapped)
+                sb.Append($" <color=#FFAA00>[CAPPED at {maxLines} lines, total ~{totalHunkLines}]</color>");
+
+            sb.AppendLine();
+
+            if (diff.UsedFastFallback)
+                sb.AppendLine("<color=#FFAA00>Notice: large change block — used fast fallback instead of full LCS.</color>");
+
+            sb.AppendLine();
+
+            if (diff.Hunks.Count == 0)
+            {
+                sb.AppendLine("<color=#CCCCCC>No differences detected.</color>");
+                return sb.ToString();
+            }
+
+            int emitted = 0;
+            foreach (var hunk in diff.Hunks)
+            {
+                if (emitted >= maxLines)
+                {
+                    sb.AppendLine($"<color=#FFAA00>... preview capped at {maxLines} lines (remaining hunks omitted).</color>");
+                    return sb.ToString();
+                }
+
+                sb.AppendLine($"<color=#FFD800>@@ -{hunk.OldStart},{hunk.OldCount} +{hunk.NewStart},{hunk.NewCount} @@</color>");
+                emitted++;
+
+                foreach (var line in hunk.Lines)
+                {
+                    if (emitted >= maxLines)
+                    {
+                        sb.AppendLine($"<color=#FFAA00>... preview capped at {maxLines} lines.</color>");
+                        return sb.ToString();
+                    }
+
+                    string op = line.Op switch
+                    {
+                        BlockDiffBuilder.DiffOp.Remove => "-",
+                        BlockDiffBuilder.DiffOp.Add => "+",
+                        _ => "\u00A0"
+                    };
+
+                    string oldCol = line.OldLine > 0
+                        ? line.OldLine.ToString().PadLeft(5, '\u00A0')
+                        : new string('\u00A0', 5);
+
+                    string newCol = line.NewLine > 0
+                        ? line.NewLine.ToString().PadLeft(5, '\u00A0')
+                        : new string('\u00A0', 5);
+
+                    string prefix = $"<mspace=0.6em>{op}\u00A0{oldCol}\u00A0{newCol}:</mspace>\u00A0";
+                    string text = EscapeForTMP((line.Text ?? string.Empty).Replace("\t", "    "));
+
+                    switch (line.Op)
+                    {
+                        case BlockDiffBuilder.DiffOp.Remove:
+                            sb.AppendLine($"<color=#800020>{prefix}{text}</color>");
+                            break;
+                        case BlockDiffBuilder.DiffOp.Add:
+                            sb.AppendLine($"<color=#6AFF9E>{prefix}{text}</color>");
+                            break;
+                        default:
+                            sb.AppendLine($"{prefix}{text}");
+                            break;
+                    }
+                    emitted++;
+                }
+
+                if (emitted < maxLines)
+                {
+                    sb.AppendLine();
+                    emitted++;
+                }
+            }
+
+            return sb.ToString();
         }
     }
 }

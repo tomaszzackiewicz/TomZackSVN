@@ -98,26 +98,144 @@ namespace SVN.Core
             return entry;
         }
 
-        public void RestoreSnapshot(string fullPath, string snapshotId, bool backupCurrentFirst = true)
+        public bool RestoreSnapshot(
+    string snapshotFullPath,
+    string workingFilePath,
+    bool createBackupBeforeRestore,
+    out string backupFullPath,
+    out string errorMessage)
         {
-            var manifest = LoadOrCreateManifest(fullPath);
-            var entry = manifest.Entries.FirstOrDefault(e => e.Id == snapshotId);
-            if (entry == null)
-                throw new InvalidOperationException($"Snapshot '{snapshotId}' not found.");
+            backupFullPath = null;
+            errorMessage = null;
 
-            string sourceFile = Path.Combine(GetFileDir(fullPath), entry.StoredFileName);
-            if (!File.Exists(sourceFile))
-                throw new FileNotFoundException("Snapshot payload missing.", sourceFile);
+            if (string.IsNullOrWhiteSpace(snapshotFullPath) || !File.Exists(snapshotFullPath))
+            {
+                errorMessage = "Snapshot file does not exist.";
+                return false;
+            }
 
-            if (backupCurrentFirst && File.Exists(fullPath))
-                CreateSnapshot(fullPath, $"Auto-backup before restore ({entry.CreatedAtIso})");
+            FileInfo snapInfo;
+            try
+            {
+                snapInfo = new FileInfo(snapshotFullPath);
+                if (snapInfo.Length <= 0)
+                {
+                    errorMessage = "Snapshot file is empty (0 bytes) — restore aborted.";
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                errorMessage = $"Cannot inspect snapshot file: {ex.Message}";
+                return false;
+            }
 
-            string targetDir = Path.GetDirectoryName(fullPath);
-            if (!string.IsNullOrEmpty(targetDir))
-                Directory.CreateDirectory(targetDir);
+            if (string.IsNullOrWhiteSpace(workingFilePath))
+            {
+                errorMessage = "Working file path is invalid.";
+                return false;
+            }
 
-            ClearReadOnlyIfNeeded(fullPath);
-            File.Copy(sourceFile, fullPath, overwrite: true);
+            string fullWorkingPath;
+            try
+            {
+                fullWorkingPath = Path.GetFullPath(workingFilePath);
+                string targetDir = Path.GetDirectoryName(fullWorkingPath);
+                if (!string.IsNullOrEmpty(targetDir))
+                    Directory.CreateDirectory(targetDir);
+            }
+            catch (Exception ex)
+            {
+                errorMessage = $"Invalid target directory: {ex.Message}";
+                return false;
+            }
+
+            // 1. Opcjonalny auto-backup przed nadpisaniem — musi się udać przed Restore
+            if (createBackupBeforeRestore && File.Exists(fullWorkingPath))
+            {
+                try
+                {
+                    FileInfo workingInfo = new FileInfo(fullWorkingPath);
+                    if (workingInfo.Length > 0)
+                    {
+                        string snapshotsBaseDir = Path.GetDirectoryName(snapshotFullPath);
+                        if (string.IsNullOrWhiteSpace(snapshotsBaseDir))
+                            snapshotsBaseDir = Path.GetDirectoryName(fullWorkingPath);
+
+                        string backupsDir = Path.Combine(snapshotsBaseDir, "_restore_backups");
+                        Directory.CreateDirectory(backupsDir);
+
+                        string safeName = Path.GetFileName(fullWorkingPath);
+                        string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
+                        string candidateBackup = Path.Combine(backupsDir, $"{safeName}.{stamp}.bak");
+
+                        File.Copy(fullWorkingPath, candidateBackup, overwrite: true);
+
+                        FileInfo backupInfo = new FileInfo(candidateBackup);
+                        if (!backupInfo.Exists || backupInfo.Length != workingInfo.Length)
+                        {
+                            errorMessage = "Auto-backup verification failed — restore aborted.";
+                            return false;
+                        }
+
+                        backupFullPath = candidateBackup;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errorMessage = $"Failed to create pre-restore backup: {ex.Message}";
+                    return false;
+                }
+            }
+
+            // 2. Nadpisanie pliku roboczego z obsługą ReadOnly i blokad I/O
+            try
+            {
+                if (File.Exists(fullWorkingPath))
+                {
+                    FileAttributes attrs = File.GetAttributes(fullWorkingPath);
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(fullWorkingPath, attrs & ~FileAttributes.ReadOnly);
+                }
+
+                string tempTarget = fullWorkingPath + ".restore_tmp";
+                File.Copy(snapshotFullPath, tempTarget, overwrite: true);
+
+                FileInfo tempInfo = new FileInfo(tempTarget);
+                if (!tempInfo.Exists || tempInfo.Length != snapInfo.Length)
+                {
+                    try { File.Delete(tempTarget); } catch { }
+                    errorMessage = "Restored temp file size mismatch — restore aborted.";
+                    return false;
+                }
+
+                if (File.Exists(fullWorkingPath))
+                    File.Replace(tempTarget, fullWorkingPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                else
+                    File.Move(tempTarget, fullWorkingPath);
+
+                return true;
+            }
+            catch (IOException ex)
+            {
+                errorMessage = $"File is locked or in use: {ex.Message}";
+                return false;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                errorMessage = $"Access denied while restoring snapshot: {ex.Message}";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = $"Restore failed: {ex.Message}";
+                return false;
+            }
+        }
+
+        public bool RestoreSnapshot(string snapshotFullPath, string workingFilePath, bool createBackupBeforeRestore = true)
+        {
+            return RestoreSnapshot(snapshotFullPath, workingFilePath, createBackupBeforeRestore, out _, out _);
         }
 
         private string GetFileDir(string fullPath)

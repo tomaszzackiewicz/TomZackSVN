@@ -15,16 +15,17 @@ public sealed class FileSnapshotPanel : MonoBehaviour
     [SerializeField] private TMP_InputField descriptionInput;
     [SerializeField] private Button saveSnapshotButton;
     [SerializeField] private Button openFolderButton;
+    [SerializeField] private Button diffButton;
     [SerializeField] private Transform listContainer;
     [SerializeField] private SnapshotRowController rowPrefab;
     [SerializeField] private Toggle backupBeforeRestoreToggle;
 
     private FileSnapshotService _service;
     private string _boundWorkingDir;
+    private string _boundProjectName;
     private SvnTreeElement _currentElement;
     private readonly List<SnapshotRowController> _spawnedRows = new();
     private bool _listenersBound;
-    private string _boundProjectName;
 
     public static FileSnapshotPanel GetOrFind()
     {
@@ -63,6 +64,9 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         if (openFolderButton != null)
             openFolderButton.onClick.RemoveListener(OnOpenSnapshotFolderClicked);
 
+        if (diffButton != null)
+            diffButton.onClick.RemoveListener(OnDiffWorkingFileClicked);
+
         _listenersBound = false;
     }
 
@@ -83,6 +87,13 @@ public sealed class FileSnapshotPanel : MonoBehaviour
             {
                 openFolderButton.onClick.RemoveListener(OnOpenSnapshotFolderClicked);
                 openFolderButton.onClick.AddListener(OnOpenSnapshotFolderClicked);
+                boundAny = true;
+            }
+
+            if (diffButton != null)
+            {
+                diffButton.onClick.RemoveListener(OnDiffWorkingFileClicked);
+                diffButton.onClick.AddListener(OnDiffWorkingFileClicked);
                 boundAny = true;
             }
 
@@ -140,7 +151,6 @@ public sealed class FileSnapshotPanel : MonoBehaviour
             if (File.Exists(combined))
                 return combined;
 
-            // Obsługa przypadku, gdy FullPath zaczyna się od nazwy folderu WorkingDir
             string workName = Path.GetFileName(workingDir.TrimEnd('\\', '/'));
             string normalizedRel = trimmedRel.Replace('\\', '/');
             if (!string.IsNullOrEmpty(workName) &&
@@ -206,8 +216,114 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         foreach (var entry in entries)
         {
             SnapshotRowController row = Instantiate(rowPrefab, listContainer);
-            row.Bind(entry, OnRestoreClicked, OnDeleteClicked);
+            row.Bind(entry, OnRestoreClicked, OnDeleteClicked, OnDiffClicked);
             _spawnedRows.Add(row);
+        }
+    }
+
+    private void OnDiffWorkingFileClicked()
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath))
+        {
+            SVNLogBridge.LogWarning("[Snapshot] Diff aborted: no target file selected.");
+            return;
+        }
+
+        var manager = SVNManager.Instance;
+        var diffModule = manager?.GetModule<SVNDiff>();
+        if (diffModule == null)
+        {
+            SVNLogBridge.LogWarning("[Snapshot] SVNDiff module is not available.");
+            return;
+        }
+
+        string workingDir = manager.WorkingDir;
+        string svnRelativePath = _currentElement?.FullPath;
+
+        if (!string.IsNullOrWhiteSpace(workingDir) &&
+            !SVNShared.TryGetRelativePath(workingDir, targetPath, out svnRelativePath))
+        {
+            svnRelativePath = targetPath;
+        }
+
+        ShowDiffWindowInApp(manager);
+        DiffPanel.GetOrFind()?.SyncSnapshotButtonState();
+        Hide();
+
+        _ = diffModule.ShowDiff(svnRelativePath);
+    }
+
+    private void OnDiffClicked(FileSnapshotEntry entry)
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath) || entry == null)
+        {
+            SVNLogBridge.LogWarning("[Snapshot] Diff aborted: missing target file or entry.");
+            return;
+        }
+
+        string snapDir = _service.GetFileSnapshotDirectory(targetPath);
+        string snapPath = Path.Combine(snapDir, entry.StoredFileName);
+        if (!File.Exists(snapPath))
+        {
+            SVNLogBridge.LogError($"[Snapshot] Snapshot file missing: {snapPath}");
+            return;
+        }
+
+        var manager = SVNManager.Instance;
+        var diffModule = manager?.GetModule<SVNDiff>();
+        if (diffModule == null)
+        {
+            SVNLogBridge.LogWarning("[Snapshot] SVNDiff module is not available.");
+            return;
+        }
+
+        diffModule.SetSnapshotDiffContext(targetPath);
+        ShowDiffWindowInApp(manager);
+        DiffPanel.GetOrFind()?.SyncSnapshotButtonState();
+        Hide();
+
+        _ = diffModule.ShowFileDiffAsync(snapPath, targetPath, entry.CreatedAtIso, openExternal: true);
+    }
+
+    private static void ShowDiffWindowInApp(SVNManager manager)
+    {
+        var diffPanel = DiffPanel.GetOrFind();
+        if (diffPanel != null)
+        {
+            diffPanel.gameObject.SetActive(true);
+            diffPanel.transform.SetAsLastSibling();
+        }
+
+        var diffConsole = SVNUI.Instance?.DiffConsoleText;
+        if (diffConsole != null)
+        {
+            Transform current = diffConsole.transform;
+            Canvas rootCanvas = diffConsole.GetComponentInParent<Canvas>();
+            Transform stopAt = rootCanvas != null ? rootCanvas.transform : null;
+
+            while (current != null && current != stopAt)
+            {
+                if (!current.gameObject.activeSelf)
+                    current.gameObject.SetActive(true);
+                current = current.parent;
+            }
+
+            if (diffPanel == null && current != null)
+                current.SetAsLastSibling();
+        }
+
+        if (manager?.PanelHandler != null)
+        {
+            var panelHandler = manager.PanelHandler;
+            var method = panelHandler.GetType().GetMethod("ShowDiffPanel",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+            method?.Invoke(panelHandler, null);
         }
     }
 
@@ -327,21 +443,5 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         {
             SVNLogBridge.LogError($"[Snapshot] Failed to open folder '{dir}': {ex.Message}");
         }
-    }
-
-    private static Vector2 ClampToScreen(RectTransform rt, Vector2 pos)
-    {
-        Canvas canvas = rt.GetComponentInParent<Canvas>();
-        if (canvas == null || canvas.renderMode == RenderMode.ScreenSpaceOverlay)
-        {
-            Rect rect = rt.rect;
-            float halfW = rect.width * 0.5f;
-            float halfH = rect.height * 0.5f;
-            float x = Mathf.Clamp(pos.x, halfW, Math.Max(halfW, Screen.width - halfW));
-            float y = Mathf.Clamp(pos.y, halfH, Math.Max(halfH, Screen.height - halfH));
-            return new Vector2(x, y);
-        }
-
-        return pos;
     }
 }
