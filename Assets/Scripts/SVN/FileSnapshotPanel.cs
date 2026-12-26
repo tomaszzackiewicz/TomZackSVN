@@ -18,8 +18,7 @@ public sealed class FileSnapshotPanel : MonoBehaviour
     [SerializeField] private Button diffButton;
     [SerializeField] private Button blameButton;
     [SerializeField] private Button logButton;
-    [SerializeField] private Button restoreRevisionButton;
-    [SerializeField] private Button extractRevisionButton;
+    [SerializeField] private Button svnRevisionButton;
     [SerializeField] private Transform listContainer;
     [SerializeField] private SnapshotRowController rowPrefab;
     [SerializeField] private Toggle backupBeforeRestoreToggle;
@@ -77,11 +76,8 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         if (logButton != null)
             logButton.onClick.RemoveListener(OnLogWorkingFileClicked);
 
-        if (restoreRevisionButton != null)
-            restoreRevisionButton.onClick.RemoveListener(OnRestoreFromRevisionClicked);
-
-        if (extractRevisionButton != null)
-            extractRevisionButton.onClick.RemoveListener(OnExtractFromRevisionClicked);
+        if (svnRevisionButton != null)
+            svnRevisionButton.onClick.RemoveListener(OnRestoreFromRevisionClicked);
 
         _listenersBound = false;
     }
@@ -127,17 +123,10 @@ public sealed class FileSnapshotPanel : MonoBehaviour
                 boundAny = true;
             }
 
-            if (restoreRevisionButton != null)
+            if (svnRevisionButton != null)
             {
-                restoreRevisionButton.onClick.RemoveListener(OnRestoreFromRevisionClicked);
-                restoreRevisionButton.onClick.AddListener(OnRestoreFromRevisionClicked);
-                boundAny = true;
-            }
-
-            if (extractRevisionButton != null)
-            {
-                extractRevisionButton.onClick.RemoveListener(OnExtractFromRevisionClicked);
-                extractRevisionButton.onClick.AddListener(OnExtractFromRevisionClicked);
+                svnRevisionButton.onClick.RemoveListener(OnRestoreFromRevisionClicked);
+                svnRevisionButton.onClick.AddListener(OnRestoreFromRevisionClicked);
                 boundAny = true;
             }
 
@@ -280,14 +269,14 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         return relativePath;
     }
 
-    private void OpenRevisionPanelForCurrentFile(string actionLabel)
+    private void OpenRevisionPanelForCurrentFile()
     {
         EnsureInitialized();
 
         string targetPath = ResolveTargetFilePath(_currentElement);
         if (string.IsNullOrEmpty(targetPath))
         {
-            SVNLogBridge.LogWarning($"[Snapshot] {actionLabel} aborted: no target file selected.");
+            SVNLogBridge.LogWarning($"[Snapshot] Action aborted: no target file selected.");
             return;
         }
 
@@ -312,13 +301,11 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         }
         else
         {
-            SVNLogBridge.LogWarning($"[Snapshot] {actionLabel}: RevisionPanel not found in scene.");
+            SVNLogBridge.LogWarning($"[Snapshot] RevisionPanel not found in scene.");
         }
     }
 
-    private void OnRestoreFromRevisionClicked() => OpenRevisionPanelForCurrentFile("Restore from revision");
-
-    private void OnExtractFromRevisionClicked() => OpenRevisionPanelForCurrentFile("Extract from revision");
+    private void OnRestoreFromRevisionClicked() => OpenRevisionPanelForCurrentFile();
 
     private void OnLogWorkingFileClicked()
     {

@@ -52,12 +52,7 @@ namespace SVN.Core
             _onBlameClick = ShowBlame;
             _onCheckoutFolderClick = CheckoutFolderAction;
 
-            // Initial arrow state = COLLAPSED (▶ visually), matching the most
-            // common case at first render. Awake runs synchronously during
-            // Instantiate, so this state is what frame 0 shows before
-            // UpdateArrowVisual runs. Without this, the prefab's default
-            // arrow (or our previous attempt at 0°) would flash wrong for
-            // one frame.
+            // Domyślny stan = collapsed (żeby nie migało)
             if (foldArrowText != null)
             {
                 if (HasTriangleGlyph())
@@ -79,20 +74,27 @@ namespace SVN.Core
             return font != null && font.HasCharacter('▼');
         }
 
-        public void Initialize(RepoNode node, SVNRepoBrowser browser)
+        /// <summary>
+        /// isFiltering = true → ukrywamy fold button (płaska lista wyników)
+        /// </summary>
+        public void Initialize(RepoNode node, SVNRepoBrowser browser, bool isFiltering = false)
         {
             _node = node;
             _browser = browser;
 
             RenderIndent();
             RenderName();
-            SetupFoldButton();
+            SetupFoldButton(isFiltering);
             SetupActionButtons();
+
+            // Od razu ustawiamy poprawny stan strzałki (bez migania)
+            if (node != null && node.IsDirectory && !isFiltering)
+                UpdateArrowVisual(node.IsExpanded);
         }
 
         private void RenderIndent()
         {
-            if (indentText == null) return;
+            if (indentText == null || _node == null) return;
 
             int depth = _node.Depth;
             float targetWidth = depth <= 0 ? 0f : depth * 30f;
@@ -119,7 +121,7 @@ namespace SVN.Core
 
         private void RenderName()
         {
-            if (nameText == null) return;
+            if (nameText == null || _node == null) return;
 
             string metaData = "";
             if (!string.IsNullOrEmpty(_node.LastChangedRev))
@@ -134,16 +136,12 @@ namespace SVN.Core
             nameText.fontStyle = _node.IsDirectory ? FontStyles.Bold : FontStyles.Normal;
         }
 
-        private void SetupFoldButton()
+        private void SetupFoldButton(bool isFiltering)
         {
             if (foldButton == null) return;
 
-            bool isFlatFilterResult =
-                _node.IsDirectory &&
-                _node.Parent == null &&
-                _node.Depth >= 0;
-
-            if (!_node.IsDirectory || isFlatFilterResult)
+            // Przy filtrze albo gdy to nie folder → ukryj przycisk
+            if (_node == null || !_node.IsDirectory || isFiltering)
             {
                 foldButton.gameObject.SetActive(false);
                 return;
@@ -161,22 +159,27 @@ namespace SVN.Core
 
         private void SetupActionButtons()
         {
-            SetButtonActive(logBtn, false); SetButtonActive(blameBtn, false);
-            SetButtonActive(exportBtn, false); SetButtonActive(copyPathBtn, false);
-            SetButtonActive(checkoutFolderBtn, false); SetButtonActive(copyRelPathBtn, false);
+            SetButtonActive(logBtn, false);
+            SetButtonActive(blameBtn, false);
+            SetButtonActive(exportBtn, false);
+            SetButtonActive(copyPathBtn, false);
+            SetButtonActive(checkoutFolderBtn, false);
+            SetButtonActive(copyRelPathBtn, false);
 
             if (copyPathBtn != null) ActivateButton(copyPathBtn, _onCopyUrlClick, "Copy full URL.");
             if (copyRelPathBtn != null) ActivateButton(copyRelPathBtn, _onCopyRelPathClick, "Copy relative path (without server URL).");
             if (logBtn != null) ActivateButton(logBtn, _onLogClick, "View Log.");
             if (exportBtn != null) ActivateButton(exportBtn, _onExportClick, "Export file or folder to disk.");
 
-            if (_node.IsDirectory)
+            if (_node != null && _node.IsDirectory)
             {
-                if (checkoutFolderBtn != null) ActivateButton(checkoutFolderBtn, _onCheckoutFolderClick, "Checkout this specific folder to disk.");
+                if (checkoutFolderBtn != null)
+                    ActivateButton(checkoutFolderBtn, _onCheckoutFolderClick, "Checkout this specific folder to disk.");
             }
             else
             {
-                if (blameBtn != null) ActivateButton(blameBtn, _onBlameClick, "Blame.");
+                if (blameBtn != null)
+                    ActivateButton(blameBtn, _onBlameClick, "Blame.");
             }
         }
 
@@ -190,8 +193,8 @@ namespace SVN.Core
             _browser?.CheckoutFolder(_node);
         }
 
-        private void ShowLog() => SVNManager.Instance?.GetModule<SVNLog>()?.ShowLogForPath(_node.FullUrl);
-        private void ShowBlame() => SVNManager.Instance?.GetModule<SVNBlame>()?.ShowBlameInMainConsole(_node.FullUrl);
+        private void ShowLog() => SVNManager.Instance?.GetModule<SVNLog>()?.ShowLogForPath(_node?.FullUrl);
+        private void ShowBlame() => SVNManager.Instance?.GetModule<SVNBlame>()?.ShowBlameInMainConsole(_node?.FullUrl);
 
         private void CopyUrlToClipboard()
         {
@@ -205,6 +208,8 @@ namespace SVN.Core
         {
             try
             {
+                if (_node == null) return;
+
                 string workingDir = SVNManager.Instance?.WorkingDir;
                 if (string.IsNullOrWhiteSpace(workingDir))
                 {
@@ -218,7 +223,9 @@ namespace SVN.Core
                 string safeName = _node.Name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
                     ? Guid.NewGuid().ToString("N").Substring(0, 8)
                     : _node.Name;
-                string tempPath = Path.Combine(cacheFolder, $"{safeName}_{DateTime.Now:HHmmss}_{Guid.NewGuid().ToString("N").Substring(0, 4)}");
+
+                string tempPath = Path.Combine(cacheFolder,
+                    $"{safeName}_{DateTime.Now:HHmmss}_{Guid.NewGuid().ToString("N").Substring(0, 4)}");
 
                 string command = $"export \"{_node.FullUrl}\" \"{tempPath}\" --force";
 
@@ -275,9 +282,6 @@ namespace SVN.Core
 
             if (HasTriangleGlyph())
             {
-                // Text stays "▼" (same glyph), only rotation differs.
-                // This matches SvnLineController behaviour — one glyph,
-                // two visual states via rotation.
                 foldArrowText.text = "▼";
                 foldArrowText.rectTransform.localEulerAngles =
                     new Vector3(0f, 0f, isExpanded ? 0f : 90f);
@@ -316,7 +320,6 @@ namespace SVN.Core
             if (btn == null) return;
 
             var handler = btn.GetComponent<SVNHoverHandler>();
-
             if (handler != null)
             {
                 handler.SetTooltip(tooltipText);

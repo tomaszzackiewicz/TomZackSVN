@@ -1521,5 +1521,86 @@ namespace SVN.Core
             else UnityMainThreadDispatcher.Enqueue(OpenPanel);
         }
 
+        public async Task DiffRevisionRangeAsync(string relativePath, string revisionInput, bool openExternal = false)
+        {
+            if (IsProcessing)
+            {
+                LogWarning("Another operation is currently in progress. Please wait...");
+                return;
+            }
+
+            string cleanPath = ResolveRelativeInsideWorkingDir(relativePath);
+            if (string.IsNullOrEmpty(cleanPath))
+            {
+                ClearLogPanel();
+                LogHeader("DIFF REVISION RANGE - INVALID PATH");
+                LogError("A valid file or folder path inside the working copy is required.");
+                LogEnd(false);
+                return;
+            }
+
+            var diffModule = svnManager?.GetModule<SVNDiff>();
+            if (diffModule == null)
+            {
+                ClearLogPanel();
+                LogHeader("DIFF REVISION RANGE - ERROR");
+                LogError("SVNDiff module is not available.");
+                LogEnd(false);
+                return;
+            }
+
+            string raw = (revisionInput ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                ClearLogPanel();
+                LogHeader("DIFF REVISION RANGE - NO INPUT");
+                LogWarning("Enter a revision range (e.g. 120:145, 120:HEAD, PREV:145).");
+                LogEnd(false);
+                return;
+            }
+
+            string fromRev;
+            string toRev;
+
+            if (raw.Contains(':'))
+            {
+                var parts = raw.Split(new[] { ':' }, 2);
+                fromRev = parts[0].Trim();
+                toRev = parts[1].Trim();
+            }
+            else
+            {
+                // Pojedyncza rewizja w UpdateRevisionInput -> poprzednia wersja pliku vs ta rewizja
+                fromRev = "PREV";
+                toRev = raw;
+            }
+
+            if (!TryEnterProcessing()) return;
+
+            ClearLogPanel();
+            LogHeader($"DIFF REVISION RANGE - {cleanPath} ({raw})");
+            StartOperationTimer();
+
+            try
+            {
+                await diffModule.ShowRevisionRangeDiffAsync(cleanPath, fromRev, toRev, openExternal);
+                LogSuccess($"Diff request dispatched for {cleanPath} ({fromRev}:{toRev}).");
+                StopOperationTimer();
+                LogDetail($"Elapsed time: {GetElapsedTime()}");
+                LogEnd(true);
+            }
+            catch (Exception ex)
+            {
+                StopOperationTimer();
+                LogError($"[Diff Range Error] {ex.Message}");
+                LogEnd(false);
+            }
+            finally
+            {
+                ExitProcessing();
+            }
+        }
+
+
     }
 }

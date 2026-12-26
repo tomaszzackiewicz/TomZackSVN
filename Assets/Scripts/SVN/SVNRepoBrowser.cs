@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Reflection;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
@@ -13,6 +15,17 @@ namespace SVN.Core
     public class SVNRepoBrowser : SVNBase, IDisposable
     {
         public static event Action RepoBrowserTabOpened;
+
+        public static void NotifyTabOpened()
+        {
+            RepoBrowserTabOpened?.Invoke();
+        }
+
+        private struct PathEntry
+        {
+            public string Path;
+            public bool IsDirectory;
+        }
 
         private CancellationTokenSource _cts;
         private readonly object _ctsLock = new object();
@@ -55,13 +68,14 @@ namespace SVN.Core
 
         private void HandleTabOpened()
         {
+            if (Volatile.Read(ref _disposed) == 1) return;
             if (IsTreeLoaded) return;
             _ = EnsureLoadedAsync();
         }
 
         private void HandleProjectChanged(SVNProject project)
         {
-            if (project == null) return;
+            if (project == null || Volatile.Read(ref _disposed) == 1) return;
 
             string newUrl = (project.repoUrl ?? "").TrimEnd('/');
             string currentRoot = (_rootNode?.FullUrl ?? "").TrimEnd('/');
@@ -81,6 +95,10 @@ namespace SVN.Core
 
         private void OnFilterChanged(string filter)
         {
+            if (Volatile.Read(ref _disposed) == 1) return;
+
+            _lastRenderFingerprint = null;
+
             if (string.IsNullOrWhiteSpace(filter))
             {
                 RefreshUI();
@@ -118,14 +136,44 @@ namespace SVN.Core
 
             RefreshUI();
 
-            if (wasLoaded)
+            if (wasLoaded && Volatile.Read(ref _disposed) == 0)
             {
                 _ = EnsureLoadedAsync();
             }
         }
 
+        private void CancelOperations()
+        {
+            lock (_ctsLock)
+            {
+                var oldCts = _cts;
+                _cts = null;
+                if (oldCts != null)
+                {
+                    try { oldCts.Cancel(); } catch (ObjectDisposedException) { }
+                    _ = Task.Delay(1000).ContinueWith(_ => { try { oldCts.Dispose(); } catch { } });
+                }
+            }
+        }
+
+        private void CancelPathsLoad()
+        {
+            lock (_allPathsCtsLock)
+            {
+                var oldCts = _allPathsCts;
+                _allPathsCts = null;
+                if (oldCts != null)
+                {
+                    try { oldCts.Cancel(); } catch (ObjectDisposedException) { }
+                    _ = Task.Delay(1000).ContinueWith(_ => { try { oldCts.Dispose(); } catch { } });
+                }
+            }
+        }
+
         private async Task EnsurePathsAsync()
         {
+            if (Volatile.Read(ref _disposed) == 1) return;
+
             if (ArePathsFresh)
             {
                 UpdateStatusLabel(null);
@@ -142,7 +190,7 @@ namespace SVN.Core
 
             try
             {
-                string url = ((_pendingProject?.repoUrl ?? svnManager.RepositoryUrl) ?? "").TrimEnd('/');
+                string url = ((_pendingProject?.repoUrl ?? svnManager?.RepositoryUrl) ?? "").TrimEnd('/');
                 if (string.IsNullOrEmpty(url))
                 {
                     SVNLogBridge.LogError("[RepoBrowser] RepositoryUrl is empty — cannot search server.");
@@ -166,15 +214,16 @@ namespace SVN.Core
 
                 SVNLogBridge.LogLine(
                     $"<color=#4FC3F7>[RepoBrowser]</color> SERVER SEARCH: " +
-                    $"svn list -R \"{url}\"  (source: {svnManager.CurrentProject?.projectName ?? "?"})");
+                    $"svn list -R \"{url}\"  (source: {svnManager?.CurrentProject?.projectName ?? "?"})");
 
                 UpdateStatusLabel("<color=#FFCC00>Searching server…</color>");
 
                 var entries = new List<PathEntry>();
+                var entriesLock = new object();
 
                 await SvnRunner.RunStreamedAsync(
                     $"list -R \"{EscapeSvnArg(url)}\"",
-                    svnManager.WorkingDir,
+                    svnManager?.WorkingDir,
                     (line) =>
                     {
                         if (string.IsNullOrWhiteSpace(line)) return;
@@ -186,15 +235,18 @@ namespace SVN.Core
                         string path = trimmed.TrimEnd('/').Replace('\\', '/').Trim();
                         if (string.IsNullOrEmpty(path)) return;
 
-                        entries.Add(new PathEntry { Path = path, IsDirectory = isDir });
-                        scannedLines++;
+                        int curCount;
+                        lock (entriesLock)
+                        {
+                            entries.Add(new PathEntry { Path = path, IsDirectory = isDir });
+                            curCount = ++scannedLines;
+                        }
 
                         int nowMs = (int)sw.ElapsedMilliseconds;
                         if (nowMs - lastUiUpdateMs >= 250)
                         {
                             lastUiUpdateMs = nowMs;
-                            int curCount = scannedLines;
-                            int elapsedSec = (int)(nowMs / 1000);
+                            int elapsedSec = nowMs / 1000;
                             UpdateStatusLabel(
                                 $"<color=#FFCC00>Scanning server… {curCount}, {elapsedSec}s</color>");
                         }
@@ -230,7 +282,7 @@ namespace SVN.Core
                     $"from server in {sw.Elapsed.TotalSeconds:F1}s.");
 
                 RefreshUI();
-                RunOnMainThread(() => UpdateStatusLabel(null));
+                UpdateStatusLabel(null);
             }
             catch (OperationCanceledException)
             {
@@ -259,22 +311,37 @@ namespace SVN.Core
         private static List<RepoNode> BuildFlatNodesFromPaths(List<PathEntry> entries, string baseUrl)
         {
             var result = new List<RepoNode>(entries.Count);
+            var byPath = new Dictionary<string, RepoNode>(entries.Count, StringComparer.OrdinalIgnoreCase);
 
             foreach (var entry in entries)
             {
-                string name = GetLastSegment(entry.Path);
+                string cleanPath = entry.Path.Trim('/');
+                if (string.IsNullOrEmpty(cleanPath)) continue;
+
+                string name = GetLastSegment(cleanPath);
                 if (string.IsNullOrEmpty(name)) continue;
 
-                result.Add(new RepoNode
+                int lastSlash = cleanPath.LastIndexOf('/');
+                string parentPath = lastSlash >= 0 ? cleanPath.Substring(0, lastSlash) : null;
+                byPath.TryGetValue(parentPath ?? "", out RepoNode parentNode);
+
+                var node = new RepoNode
                 {
                     Name = name,
-                    FullUrl = $"{baseUrl}/{entry.Path}",
+                    FullUrl = $"{baseUrl}/{cleanPath}",
                     IsDirectory = entry.IsDirectory,
                     IsLoaded = true,
                     IsExpanded = false,
-                    Depth = entry.Path.Count(c => c == '/'),
+                    Depth = cleanPath.Count(c => c == '/'),
+                    Parent = parentNode,
                     Children = new List<RepoNode>()
-                });
+                };
+
+                if (parentNode != null)
+                    parentNode.Children.Add(node);
+
+                byPath[cleanPath] = node;
+                result.Add(node);
             }
 
             return result;
@@ -284,13 +351,15 @@ namespace SVN.Core
 
         private void UpdateStatusLabel(string status)
         {
+            if (Volatile.Read(ref _disposed) == 1) return;
             if (svnUI?.RepoBrowserCurrentPathText == null) return;
 
             string baseUrl = svnManager?.RepositoryUrl ?? "";
             string text = status ?? $"<b>Server:</b> {baseUrl}";
 
-            RunOnMainThread(() =>
+            UnityMainThreadDispatcher.Enqueue(() =>
             {
+                if (Volatile.Read(ref _disposed) == 1) return;
                 if (svnUI?.RepoBrowserCurrentPathText != null)
                     svnUI.RepoBrowserCurrentPathText.text = text;
             });
@@ -300,6 +369,7 @@ namespace SVN.Core
 
         public async Task EnsureLoadedAsync()
         {
+            if (Volatile.Read(ref _disposed) == 1) return;
             if (IsTreeLoaded) return;
 
             if (Interlocked.CompareExchange(ref _ensureLoadingFlag, 1, 0) == 1)
@@ -318,6 +388,8 @@ namespace SVN.Core
 
         public async Task LoadInitialTreeAsync()
         {
+            if (Volatile.Read(ref _disposed) == 1) return;
+
             CancelOperations();
 
             _allPaths = null;
@@ -326,17 +398,19 @@ namespace SVN.Core
             _allPathsSourceUrl = null;
             _lastRenderFingerprint = null;
 
-            string repoUrl = ((_pendingProject?.repoUrl ?? svnManager.RepositoryUrl) ?? "").TrimEnd('/');
+            string repoUrl = ((_pendingProject?.repoUrl ?? svnManager?.RepositoryUrl) ?? "").TrimEnd('/');
             _pendingProject = null;
 
             if (string.IsNullOrEmpty(repoUrl))
             {
                 SVNLogBridge.LogError("[RepoBrowser] RepositoryUrl is empty. Cannot load tree.");
+                UpdateStatusLabel("<color=#FF4444>Error: no repository URL set.</color>");
                 return;
             }
 
             UpdatePathDisplay(repoUrl);
             SVNLogBridge.LogLine("<color=yellow>[RepoBrowser]</color> Loading server tree...");
+            UpdateStatusLabel("<color=#FFCC00>Loading tree…</color>");
 
             _rootNode = new RepoNode
             {
@@ -344,60 +418,37 @@ namespace SVN.Core
                 FullUrl = repoUrl,
                 IsDirectory = true,
                 IsLoaded = false,
-                IsExpanded = true,
+                IsExpanded = true,          // root zawsze rozwinięty
                 Depth = -1,
                 Children = new List<RepoNode>()
             };
 
             await FetchChildrenAsync(_rootNode).ConfigureAwait(false);
+
+            if (Volatile.Read(ref _disposed) == 1) return;
+
+            // Po załadowaniu dzieci root musi być widoczny
+            _rootNode.IsLoaded = true;
+            _rootNode.IsExpanded = true;
+
             RefreshUI();
+            UpdateStatusLabel(null);
 
-            string activeFilter = svnUI?.RepoBrowserFilterInput?.text;
-            if (!string.IsNullOrWhiteSpace(activeFilter))
+            UnityMainThreadDispatcher.Enqueue(() =>
             {
-                _ = EnsurePathsAsync();
-            }
-        }
-
-        public async void ToggleNode(RepoNode node)
-        {
-            try
-            {
-                await ToggleNodeAsync(node);
-            }
-            catch (Exception ex)
-            {
-                SVNLogBridge.LogError($"[RepoBrowser] Toggle error: {ex.Message}");
-            }
-        }
-
-        private async Task ToggleNodeAsync(RepoNode node)
-        {
-            if (node == null || !node.IsDirectory) return;
-            if (node.IsLoading) return;
-
-            if (node.IsExpanded)
-            {
-                node.IsExpanded = false;
-                RefreshUI();
-                return;
-            }
-
-            if (!node.IsLoaded)
-            {
-                await FetchChildrenAsync(node).ConfigureAwait(false);
-                if (!node.IsLoaded) return;
-            }
-
-            node.IsExpanded = true;
-            RefreshUI();
+                if (Volatile.Read(ref _disposed) == 1) return;
+                string activeFilter = svnUI?.RepoBrowserFilterInput?.text;
+                if (!string.IsNullOrWhiteSpace(activeFilter))
+                    _ = EnsurePathsAsync();
+            });
         }
 
         private async Task FetchChildrenAsync(RepoNode parentNode)
         {
-            if (parentNode == null) return;
+            if (parentNode == null || Volatile.Read(ref _disposed) == 1) return;
 
-            if (Interlocked.CompareExchange(ref parentNode._isLoadingFlag, 1, 0) != 0) return;
+            if (Interlocked.CompareExchange(ref parentNode._isLoadingFlag, 1, 0) != 0)
+                return;
 
             if (parentNode.Children == null)
                 parentNode.Children = new List<RepoNode>();
@@ -421,7 +472,7 @@ namespace SVN.Core
             {
                 string output = await SvnRunner.RunAsync(
                     $"list --xml \"{EscapeSvnArg(parentNode.FullUrl)}\"",
-                    svnManager.WorkingDir,
+                    svnManager?.WorkingDir,
                     token: cts.Token).ConfigureAwait(false);
 
                 if (generation != Volatile.Read(ref _fetchGeneration))
@@ -444,6 +495,7 @@ namespace SVN.Core
                     catch (Exception parseEx)
                     {
                         SVNLogBridge.LogError($"[RepoBrowser] XML parse error: {parseEx.Message}");
+                        UpdateStatusLabel("<color=#FF4444>XML parse error.</color>");
                         return;
                     }
 
@@ -455,8 +507,8 @@ namespace SVN.Core
                         if (string.IsNullOrEmpty(path)) continue;
 
                         bool isDir = kind == "dir";
-                        string cleanName = isDir ? path.TrimEnd('/') : path;
-                        if (cleanName == "." || cleanName == "..") continue;
+                        string cleanName = path.Trim('/');
+                        if (string.IsNullOrEmpty(cleanName) || cleanName == "." || cleanName == "..") continue;
 
                         var commitElement = entry.Elements().FirstOrDefault(e => e.Name.LocalName == "commit");
                         string rev = commitElement?.Attribute("revision")?.Value ?? "";
@@ -487,12 +539,16 @@ namespace SVN.Core
                 parentNode.Children = newChildren;
                 parentNode.IsLoaded = true;
 
+                SVNLogBridge.LogLine(
+                    $"<color=#4FC3F7>[RepoBrowser]</color> Loaded {newChildren.Count} item(s) for '{parentNode.Name}'.");
+
                 _lastRenderFingerprint = null;
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
                 SVNLogBridge.LogError($"[RepoBrowser] Fetch error: {ex.Message}");
+                UpdateStatusLabel("<color=#FF4444>Failed to load folder from server.</color>");
             }
             finally
             {
@@ -505,6 +561,220 @@ namespace SVN.Core
                 }
                 _ = Task.Delay(1000).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
             }
+        }
+
+        private void RefreshUIImpl()
+        {
+            if (svnUI?.RepoBrowserContentRoot == null) return;
+            if (svnUI?.RepoBrowserItemPrefab == null)
+            {
+                SVNLogBridge.LogError("[RepoBrowser] RepoBrowserItemPrefab is null!");
+                return;
+            }
+
+            string filter = svnUI.RepoBrowserFilterInput != null
+                ? svnUI.RepoBrowserFilterInput.text
+                : "";
+
+            bool isFiltering = !string.IsNullOrWhiteSpace(filter);
+
+            List<RepoNode> nodesToDisplay;
+
+            if (isFiltering)
+            {
+                nodesToDisplay = BuildFilteredNodes(filter.Trim());
+
+                SVNLogBridge.LogLine(
+                    $"<color=#4FC3F7>[RepoBrowser]</color> Filter '{filter}' → " +
+                    $"{nodesToDisplay.Count} match(es) of {(_allPaths?.Count ?? 0)}");
+
+                if (nodesToDisplay.Count == 0)
+                {
+                    if (_allPaths == null)
+                        UpdateStatusLabel("<color=#FFCC00>Searching server…</color>");
+                    else
+                        UpdateStatusLabel(
+                            $"<color=#FF8800>No match for '{filter}' ({_allPaths.Count} paths).</color>");
+                }
+                else
+                {
+                    UpdateStatusLabel(
+                        $"<color=#66FF66>{nodesToDisplay.Count} match(es) of {_allPaths.Count}</color>");
+                }
+            }
+            else
+            {
+                if (_rootNode == null)
+                {
+                    ClearRoot();
+                    _lastRenderFingerprint = null;
+                    UpdateStatusLabel("<color=#FFCC00>Tree not loaded.</color>");
+                    return;
+                }
+
+                nodesToDisplay = new List<RepoNode>();
+                GetVisibleNodesNormal(_rootNode, nodesToDisplay);
+
+                // Debug – pokaż ile węzłów mamy
+                SVNLogBridge.LogLine(
+                    $"<color=#4FC3F7>[RepoBrowser]</color> Visible nodes: {nodesToDisplay.Count} " +
+                    $"(root loaded={_rootNode.IsLoaded}, children={_rootNode.Children?.Count ?? 0})");
+            }
+
+            string fingerprint = BuildFingerprint(nodesToDisplay, isFiltering, filter);
+            if (fingerprint == _lastRenderFingerprint &&
+                svnUI.RepoBrowserContentRoot.childCount > 0)
+                return;
+
+            _lastRenderFingerprint = fingerprint;
+
+            bool capped = false;
+            if (nodesToDisplay.Count > MaxRenderedNodes)
+            {
+                nodesToDisplay = nodesToDisplay.GetRange(0, MaxRenderedNodes);
+                capped = true;
+            }
+
+            RenderNodeList(nodesToDisplay, isFiltering);
+
+            if (capped)
+            {
+                UpdateStatusLabel(
+                    $"<color=#FF8800>Showing first {MaxRenderedNodes} items — refine the filter.</color>");
+            }
+        }
+
+        private void GetVisibleNodesNormal(RepoNode node, List<RepoNode> result)
+        {
+            if (node == null) return;
+            if (result.Count >= MaxRenderedNodes * 2) return;
+
+            // Root (Depth == -1) NIE dodajemy – tylko jego dzieci
+            if (node.Depth >= 0)
+                result.Add(node);
+
+            if (node.IsDirectory && node.IsExpanded && node.IsLoaded && node.Children != null)
+            {
+                foreach (var child in node.Children)
+                {
+                    GetVisibleNodesNormal(child, result);
+                    if (result.Count >= MaxRenderedNodes * 2) return;
+                }
+            }
+        }
+
+        private void RenderNodeList(List<RepoNode> nodesToDisplay, bool isFiltering)
+        {
+            var contentRoot = svnUI.RepoBrowserContentRoot;
+            if (contentRoot == null) return;
+
+            var layoutGroup = contentRoot.GetComponent<VerticalLayoutGroup>();
+            var sizeFitter = contentRoot.GetComponent<ContentSizeFitter>();
+
+            bool layoutWasEnabled = layoutGroup != null && layoutGroup.enabled;
+            bool fitterWasEnabled = sizeFitter != null && sizeFitter.enabled;
+
+            if (layoutGroup != null) layoutGroup.enabled = false;
+            if (sizeFitter != null) sizeFitter.enabled = false;
+
+            try
+            {
+                ClearRoot();
+
+                if (nodesToDisplay != null && nodesToDisplay.Count > 0)
+                {
+                    foreach (var node in nodesToDisplay)
+                    {
+                        var obj = UnityEngine.Object.Instantiate(
+                            svnUI.RepoBrowserItemPrefab, contentRoot);
+
+                        var ui = obj.GetComponent<RepoBrowserItemUI>();
+                        if (ui != null)
+                        {
+                            // Przekazujemy isFiltering – fold button będzie ukryty przy filtrze
+                            ui.Initialize(node, this, isFiltering);
+
+                            if (node.IsDirectory && !isFiltering)
+                            {
+                                ui.UpdateArrowVisual(node.IsExpanded);
+                            }
+
+                            node.UiInstance = ui;
+                        }
+                    }
+                }
+                else
+                {
+                    SVNLogBridge.LogLine("<color=#FF8800>[RepoBrowser]</color> No nodes to render.");
+                }
+
+                if (layoutGroup != null && layoutWasEnabled) layoutGroup.enabled = true;
+                if (sizeFitter != null && fitterWasEnabled) sizeFitter.enabled = true;
+
+                foreach (Transform child in contentRoot)
+                {
+                    var tmps = child.GetComponentsInChildren<TMPro.TMP_Text>(true);
+                    foreach (var tmp in tmps)
+                    {
+                        if (tmp != null)
+                            tmp.ForceMeshUpdate(true, true);
+                    }
+                }
+
+                Canvas.ForceUpdateCanvases();
+
+                if (contentRoot is RectTransform rect)
+                {
+                    LayoutRebuilder.ForceRebuildLayoutImmediate(rect);
+
+                    var scrollRect = rect.GetComponentInParent<ScrollRect>();
+                    if (scrollRect != null)
+                        scrollRect.verticalNormalizedPosition = 1f;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (layoutGroup != null && layoutWasEnabled) layoutGroup.enabled = true;
+                if (sizeFitter != null && fitterWasEnabled) sizeFitter.enabled = true;
+                SVNLogBridge.LogError($"[RepoBrowser] RenderNodeList error: {ex.Message}");
+                throw;
+            }
+        }
+
+        public async void ToggleNode(RepoNode node)
+        {
+            try
+            {
+                await ToggleNodeAsync(node);
+            }
+            catch (Exception ex)
+            {
+                SVNLogBridge.LogError($"[RepoBrowser] Toggle error: {ex.Message}");
+            }
+        }
+
+        private async Task ToggleNodeAsync(RepoNode node)
+        {
+            if (node == null || !node.IsDirectory) return;
+            if (node.IsLoading) return;
+
+            if (node.IsExpanded)
+            {
+                node.IsExpanded = false;
+                _lastRenderFingerprint = null;
+                RefreshUI();
+                return;
+            }
+
+            if (!node.IsLoaded)
+            {
+                await FetchChildrenAsync(node).ConfigureAwait(false);
+                if (!node.IsLoaded) return;
+            }
+
+            node.IsExpanded = true;
+            _lastRenderFingerprint = null;
+            RefreshUI();
         }
 
         public void RefreshUI()
@@ -535,82 +805,10 @@ namespace SVN.Core
             }
         }
 
-        private void RefreshUIImpl()
+        private static string BuildFingerprint(List<RepoNode> nodes, bool isFiltering, string filter)
         {
-            if (svnUI?.RepoBrowserContentRoot == null) return;
-            if (svnUI?.RepoBrowserItemPrefab == null) return;
-
-            string filter = svnUI.RepoBrowserFilterInput != null
-                ? svnUI.RepoBrowserFilterInput.text
-                : "";
-
-            bool isFiltering = !string.IsNullOrWhiteSpace(filter);
-
-            List<RepoNode> nodesToDisplay;
-
-            if (isFiltering)
-            {
-                nodesToDisplay = BuildFilteredNodes(filter.Trim());
-
-                SVNLogBridge.LogLine(
-                    $"<color=#4FC3F7>[RepoBrowser]</color> Filter '{filter}' [name] → " +
-                    $"{nodesToDisplay.Count} match(es) of {(_allPaths?.Count ?? 0)}");
-
-                if (nodesToDisplay.Count == 0)
-                {
-                    if (_allPaths == null)
-                        UpdateStatusLabel("<color=#FFCC00>Searching server…</color>");
-                    else
-                        UpdateStatusLabel(
-                            $"<color=#FF8800>No match for '{filter}' on server " +
-                            $"({_allPaths.Count} paths).</color>");
-                }
-                else
-                {
-                    UpdateStatusLabel(
-                        $"<color=#66FF66>{nodesToDisplay.Count} match(es) of {_allPaths.Count}</color>");
-                }
-            }
-            else
-            {
-                if (_rootNode == null)
-                {
-                    ClearRoot();
-                    _lastRenderFingerprint = null;
-                    return;
-                }
-
-                nodesToDisplay = new List<RepoNode>();
-                GetVisibleNodesNormal(_rootNode, nodesToDisplay);
-            }
-
-            string fingerprint = BuildFingerprint(nodesToDisplay, isFiltering);
-            if (fingerprint == _lastRenderFingerprint &&
-                svnUI.RepoBrowserContentRoot.childCount > 0)
-                return;
-
-            _lastRenderFingerprint = fingerprint;
-
-            bool capped = false;
-            if (nodesToDisplay.Count > MaxRenderedNodes)
-            {
-                nodesToDisplay = nodesToDisplay.GetRange(0, MaxRenderedNodes);
-                capped = true;
-            }
-
-            RenderNodeList(nodesToDisplay, isFiltering);
-
-            if (capped)
-            {
-                UpdateStatusLabel(
-                    $"<color=#FF8800>Showing first {MaxRenderedNodes} items — refine the filter to narrow down.</color>");
-            }
-        }
-
-        private static string BuildFingerprint(List<RepoNode> nodes, bool isFiltering)
-        {
-            var sb = new System.Text.StringBuilder(64 + (nodes?.Count ?? 0) * 24);
-            sb.Append(isFiltering ? "F|" : "T|");
+            var sb = new StringBuilder(64 + (nodes?.Count ?? 0) * 24);
+            sb.Append(isFiltering ? $"F|{filter}|" : "T|");
             if (nodes == null || nodes.Count == 0) return sb.ToString();
 
             sb.Append(nodes.Count).Append('|');
@@ -648,129 +846,39 @@ namespace SVN.Core
             return idx < 0 ? path : path.Substring(idx + 1);
         }
 
-        private void GetVisibleNodesNormal(RepoNode node, List<RepoNode> result)
+        private void BindExpandButtonIfPresent(RepoBrowserItemUI ui, RepoNode node)
         {
-            if (node == null) return;
+            if (ui == null || node == null) return;
 
-            if (result.Count >= MaxRenderedNodes * 2) return;
+            var type = ui.GetType();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
-            if (node.Depth >= 0)
-                result.Add(node);
-
-            if (node.IsDirectory && node.IsExpanded && node.IsLoaded && node.Children != null)
+            string[] candidateNames = { "expandButton", "ExpandButton", "arrowButton", "ArrowButton", "toggleButton", "ToggleButton" };
+            foreach (var name in candidateNames)
             {
-                foreach (var child in node.Children)
+                var field = type.GetField(name, flags);
+                if (field?.GetValue(ui) is Button fieldBtn)
                 {
-                    GetVisibleNodesNormal(child, result);
-                    if (result.Count >= MaxRenderedNodes * 2) return;
-                }
-            }
-        }
-
-        private void RenderNodeList(List<RepoNode> nodesToDisplay, bool isFiltering)
-        {
-            var contentRoot = svnUI.RepoBrowserContentRoot;
-            if (contentRoot == null) return;
-
-            var layoutGroup = contentRoot.GetComponent<VerticalLayoutGroup>();
-            var sizeFitter = contentRoot.GetComponent<ContentSizeFitter>();
-
-            bool layoutWasEnabled = layoutGroup != null && layoutGroup.enabled;
-            bool fitterWasEnabled = sizeFitter != null && sizeFitter.enabled;
-
-            if (layoutGroup != null) layoutGroup.enabled = false;
-            if (sizeFitter != null) sizeFitter.enabled = false;
-
-            try
-            {
-                ClearRoot();
-
-                if (nodesToDisplay != null && nodesToDisplay.Count > 0)
-                {
-                    HashSet<RepoNode> nodesWithVisibleChildren = null;
-                    if (isFiltering)
-                    {
-                        nodesWithVisibleChildren = new HashSet<RepoNode>();
-                        foreach (var n in nodesToDisplay)
-                        {
-                            if (n.Parent != null)
-                                nodesWithVisibleChildren.Add(n.Parent);
-                        }
-                    }
-
-                    foreach (var node in nodesToDisplay)
-                    {
-                        var obj = UnityEngine.Object.Instantiate(
-                            svnUI.RepoBrowserItemPrefab, contentRoot);
-
-                        var ui = obj.GetComponent<RepoBrowserItemUI>();
-                        if (ui != null)
-                        {
-                            ui.Initialize(node, this);
-
-                            if (node.IsDirectory)
-                            {
-                                bool arrowExpanded = isFiltering
-                                    ? nodesWithVisibleChildren.Contains(node)
-                                    : node.IsExpanded;
-
-                                ui.UpdateArrowVisual(arrowExpanded);
-                            }
-
-                            node.UiInstance = ui;
-                        }
-                    }
+                    fieldBtn.interactable = true;
+                    fieldBtn.onClick.RemoveAllListeners();
+                    fieldBtn.onClick.AddListener(() => ToggleNode(node));
+                    return;
                 }
 
-                if (layoutGroup != null && layoutWasEnabled) layoutGroup.enabled = true;
-                if (sizeFitter != null && fitterWasEnabled) sizeFitter.enabled = true;
-
-                // Wymuś TMP mesh rebuild — bez tego layout widzi wysokości 0
-                // i układa wszystkie wiersze na Y=0.
-                foreach (Transform child in contentRoot)
+                var prop = type.GetProperty(name, flags);
+                if (prop?.GetValue(ui) is Button propBtn)
                 {
-                    var tmps = child.GetComponentsInChildren<TMPro.TMP_Text>(true);
-                    foreach (var tmp in tmps)
-                    {
-                        if (tmp != null)
-                            tmp.ForceMeshUpdate(true, true);
-                    }
+                    propBtn.interactable = true;
+                    propBtn.onClick.RemoveAllListeners();
+                    propBtn.onClick.AddListener(() => ToggleNode(node));
+                    return;
                 }
-
-                Canvas.ForceUpdateCanvases();
-
-                if (contentRoot is RectTransform rect)
-                    LayoutRebuilder.ForceRebuildLayoutImmediate(rect);
             }
-            catch
-            {
-                if (layoutGroup != null && layoutWasEnabled) layoutGroup.enabled = true;
-                if (sizeFitter != null && fitterWasEnabled) sizeFitter.enabled = true;
-                throw;
-            }
-        }
-
-        private void ShowContentNextFrame(CanvasGroup canvasGroup)
-        {
-            if (canvasGroup == null) return;
-
-            if (svnManager != null && svnManager.isActiveAndEnabled)
-                svnManager.StartCoroutine(ShowContentNextFrameRoutine(canvasGroup));
-            else
-                canvasGroup.alpha = 1f;
-        }
-
-        private System.Collections.IEnumerator ShowContentNextFrameRoutine(CanvasGroup canvasGroup)
-        {
-            yield return null;
-
-            if (canvasGroup != null)
-                canvasGroup.alpha = 1f;
         }
 
         private void ClearRoot()
         {
-            if (svnUI.RepoBrowserContentRoot == null) return;
+            if (svnUI?.RepoBrowserContentRoot == null) return;
 
             var toDestroy = new List<GameObject>(svnUI.RepoBrowserContentRoot.childCount);
             foreach (Transform child in svnUI.RepoBrowserContentRoot)
@@ -794,23 +902,31 @@ namespace SVN.Core
                     child.IsExpanded = false;
             }
 
+            _lastRenderFingerprint = null;
             RefreshUI();
             SVNLogBridge.LogLine("<color=yellow>[RepoBrowser]</color> Tree collapsed to root.");
         }
 
         private void UpdatePathDisplay(string path)
         {
-            if (svnUI.RepoBrowserCurrentPathText != null)
-                svnUI.RepoBrowserCurrentPathText.text = $"<b>Server:</b> {path}";
+            if (Volatile.Read(ref _disposed) == 1) return;
+            if (svnUI?.RepoBrowserCurrentPathText == null) return;
+
+            UnityMainThreadDispatcher.Enqueue(() =>
+            {
+                if (Volatile.Read(ref _disposed) == 1) return;
+                if (svnUI?.RepoBrowserCurrentPathText != null)
+                    svnUI.RepoBrowserCurrentPathText.text = $"<b>Server:</b> {path}";
+            });
         }
 
         public void GoUp()
         {
             if (_rootNode == null) return;
 
-            if (!string.IsNullOrEmpty(svnUI.RepoBrowserFilterInput?.text))
+            if (!string.IsNullOrEmpty(svnUI?.RepoBrowserFilterInput?.text))
             {
-                SVNLogBridge.LogLine("<color=#8B0000>>[RepoBrowser]</color> Clear filter first.");
+                SVNLogBridge.LogLine("<color=#8B0000>[RepoBrowser]</color> Clear filter first.");
                 return;
             }
 
@@ -820,11 +936,12 @@ namespace SVN.Core
             if (deepestExpanded != null)
             {
                 deepestExpanded.IsExpanded = false;
+                _lastRenderFingerprint = null;
                 RefreshUI();
             }
             else
             {
-                SVNLogBridge.LogLine("<color=#8B0000>>[RepoBrowser]</color> Already at the root.");
+                SVNLogBridge.LogLine("<color=#8B0000>[RepoBrowser]</color> Already at the root.");
             }
         }
 
@@ -857,7 +974,7 @@ namespace SVN.Core
             if (svnUI.CheckoutRepoUrlInput != null)
                 svnUI.CheckoutRepoUrlInput.text = node.FullUrl;
 
-            if (svnUI.CheckoutDestFolderInput != null && !string.IsNullOrEmpty(svnManager.WorkingDir))
+            if (svnUI.CheckoutDestFolderInput != null && !string.IsNullOrEmpty(svnManager?.WorkingDir))
                 svnUI.CheckoutDestFolderInput.text = svnManager.WorkingDir;
 
             if (svnUI.CheckoutPrivateKeyInput != null)
@@ -871,7 +988,7 @@ namespace SVN.Core
         {
             if (node == null) return;
 
-            string baseUrl = (svnManager.RepositoryUrl ?? "").TrimEnd('/');
+            string baseUrl = (svnManager?.RepositoryUrl ?? "").TrimEnd('/');
             string fullPath = (node.FullUrl ?? "").TrimEnd('/');
 
             if (!string.IsNullOrEmpty(baseUrl) &&
@@ -883,44 +1000,8 @@ namespace SVN.Core
             }
             else
             {
-                GUIUtility.systemCopyBuffer = node.Name;
-                SVNLogBridge.LogLine($"<color=yellow>[RepoBrowser]</color> Copied name: {node.Name}");
-            }
-        }
-
-        private void RunOnMainThread(Action action)
-        {
-            if (action == null) return;
-            UnityMainThreadDispatcher.Enqueue(action);
-        }
-
-        private void CancelOperations()
-        {
-            Interlocked.Increment(ref _fetchGeneration);
-
-            lock (_ctsLock)
-            {
-                var oldCts = _cts;
-                _cts = null;
-                if (oldCts != null)
-                {
-                    try { oldCts.Cancel(); } catch (ObjectDisposedException) { }
-                    _ = Task.Delay(1000).ContinueWith(_ => { try { oldCts.Dispose(); } catch { } });
-                }
-            }
-        }
-
-        private void CancelPathsLoad()
-        {
-            lock (_allPathsCtsLock)
-            {
-                var oldCts = _allPathsCts;
-                _allPathsCts = null;
-                if (oldCts != null)
-                {
-                    try { oldCts.Cancel(); } catch (ObjectDisposedException) { }
-                    _ = Task.Delay(1000).ContinueWith(_ => { try { oldCts.Dispose(); } catch { } });
-                }
+                GUIUtility.systemCopyBuffer = fullPath;
+                SVNLogBridge.LogLine($"<color=yellow>[RepoBrowser]</color> Copied path: {fullPath}");
             }
         }
 
@@ -933,22 +1014,11 @@ namespace SVN.Core
             if (svnManager != null)
                 svnManager.OnProjectChanged -= HandleProjectChanged;
 
-            CancelOperations();
-            CancelPathsLoad();
-
             if (svnUI?.RepoBrowserFilterInput != null)
                 svnUI.RepoBrowserFilterInput.onValueChanged.RemoveListener(OnFilterChanged);
-        }
 
-        private sealed class PathEntry
-        {
-            public string Path;
-            public bool IsDirectory;
-        }
-
-        public static void NotifyTabOpened()
-        {
-            RepoBrowserTabOpened?.Invoke();
+            CancelOperations();
+            CancelPathsLoad();
         }
     }
 }

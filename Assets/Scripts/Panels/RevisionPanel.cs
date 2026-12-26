@@ -32,6 +32,8 @@ public class RevisionPanel : MonoBehaviour
     public void Button_ExtractSingleFileFromRevision() => ExtractSingleFileFromRevisionAsync();
     public void Button_ExtractFolderFromRevision() => ExtractFolderFromRevisionAsync();
     public void Button_RevertForPath() => RevertPathFromInputAsync();
+    public void Button_DiffRevisionRange() => DiffRevisionRangeFromInputAsync();
+    public void Button_DiffRevisionRangeExternal() => DiffRevisionRangeFromInputAsync(openExternal: true);
 
     public void Button_BackToSnapshots()
     {
@@ -277,4 +279,25 @@ public class RevisionPanel : MonoBehaviour
         if (focusRevisionInput && svnUI?.UpdateRevisionInput != null)
             svnUI.UpdateRevisionInput.ActivateInputField();
     }
+
+    private async void DiffRevisionRangeFromInputAsync(bool openExternal = false)
+    {
+        if (svnUI == null) svnUI = SVNUI.Instance;
+        if (svnManager == null) svnManager = SVNManager.Instance;
+
+        if (svnUI == null)
+        {
+            SVNLogBridge.LogError("[RevisionPanel] SVNUI.Instance is not ready yet.");
+            return;
+        }
+
+        string filePath = svnUI.RevisionFilePathInput?.text?.Trim();
+        string revInput = svnUI.UpdateRevisionInput?.text?.Trim();
+
+        var module = GetModule();
+        if (module == null) return;
+
+        await module.DiffRevisionRangeAsync(filePath, revInput, openExternal);
+    }
+
 }
