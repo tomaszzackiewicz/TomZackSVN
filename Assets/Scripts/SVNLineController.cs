@@ -27,16 +27,12 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
     [SerializeField] private Toggle selectionToggle;
     [SerializeField] private Button fullRowButton;
     [SerializeField] private Button revertBtn;
-    [SerializeField] private Button logBtn;
     [SerializeField] private Button explorerBtn;
     [SerializeField] private Button addBtn;
     [SerializeField] private Button lockBtn;
     [SerializeField] private TextMeshProUGUI lockBtnText;
-    [SerializeField] private Button blameBtn;
     [SerializeField] private Button resolveBtn;
     [SerializeField] private Button commitBtn;
-    [SerializeField] private Button restoreFromRevBtn;
-    [SerializeField] private Button extractToRevBtn;
 
     private SvnTreeElement _element;
     private SVNStatus _svnStatus;
@@ -167,9 +163,7 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
     {
         SetButtonActive(addBtn, false);
         SetButtonActive(revertBtn, false);
-        SetButtonActive(logBtn, false);
         SetButtonActive(lockBtn, false);
-        SetButtonActive(blameBtn, false);
         SetButtonActive(explorerBtn, false);
         SetButtonActive(resolveBtn, false);
         if (commitBtn != null)
@@ -177,8 +171,6 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             commitBtn.gameObject.SetActive(false);
             commitBtn.onClick.RemoveListener(_onCommitClickDelegate);
         }
-        SetButtonActive(restoreFromRevBtn, false);
-        SetButtonActive(extractToRevBtn, false);
     }
 
     private void RenderIndent()
@@ -540,9 +532,6 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         if (!isUnversioned && revertBtn != null)
             ActivateButton(revertBtn, () => SVNManager.Instance?.GetModule<SVNRevert>()?.RevertSingleItem(_element), "Discard local changes and restore to repository version.");
 
-        if (!isUnversioned && status != "A" && logBtn != null)
-            ActivateButton(logBtn, () => SVNManager.Instance?.GetModule<SVNLog>()?.ShowLogForPath(_element.FullPath), "Open SVN Log history for this file.");
-
         if (explorerBtn != null)
         {
             ActivateButton(explorerBtn, () =>
@@ -552,9 +541,6 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
                 else ext?.OpenInExplorerAndSelect(_element.FullPath);
             }, "Open file location in Windows Explorer.");
         }
-
-        SetupBlameButton(status);
-        SetupHistoryRevisionButtons(status);
     }
 
     private static void ActivateButton(Button btn, Action action, string tooltip)
@@ -611,72 +597,6 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
                 ? "Click to lock. File is protected (svn:needs-lock) — read-only until you hold the lock."
                 : "Click to lock.");
         }
-    }
-
-    private void SetupBlameButton(string status)
-    {
-        if (blameBtn == null) return;
-
-        bool canBlame = !_element.IsFolder && status != "?" && status != "A" && !string.IsNullOrEmpty(status);
-        blameBtn.gameObject.SetActive(canBlame);
-
-        if (!canBlame) return;
-
-        blameBtn.onClick.RemoveAllListeners();
-        blameBtn.onClick.AddListener(() =>
-        {
-            SVNManager.Instance?.GetModule<SVNBlame>()?.ShowBlameInMainConsole(_element.FullPath);
-        });
-        BindHover(blameBtn, "See who last modified each line of this file.");
-    }
-
-    private void SetupHistoryRevisionButtons(string status)
-    {
-        bool hasHistory = !_element.IsFolder && status != "?" && status != "A" && !string.IsNullOrEmpty(status);
-
-        if (restoreFromRevBtn != null)
-        {
-            restoreFromRevBtn.gameObject.SetActive(hasHistory);
-            if (hasHistory)
-            {
-                restoreFromRevBtn.onClick.RemoveAllListeners();
-                restoreFromRevBtn.onClick.AddListener(OnSendToRevisionPanelClick);
-                BindHover(restoreFromRevBtn, "Send to Revision Panel to OVERWRITE this file with an older version from history.");
-            }
-        }
-
-        if (extractToRevBtn != null)
-        {
-            extractToRevBtn.gameObject.SetActive(hasHistory);
-            if (hasHistory)
-            {
-                extractToRevBtn.onClick.RemoveAllListeners();
-                extractToRevBtn.onClick.AddListener(OnSendToRevisionPanelClick);
-                BindHover(extractToRevBtn, "Send to Revision Panel to SAVE A COPY of this file from history to a chosen location.");
-            }
-        }
-    }
-
-    private void OnSendToRevisionPanelClick()
-    {
-        var ui = SVNUI.Instance;
-        if (ui == null) return;
-
-        if (ui.RevisionFilePathInput == null || ui.UpdateRevisionInput == null)
-        {
-            SVNLogBridge.LogError("<color=red>[Setup Error]</color> RevisionFilePathInput or UpdateRevisionInput is not assigned in SVNUI Inspector!");
-            return;
-        }
-
-        SVNManager.Instance?.PanelHandler?.Button_OpenRevision();
-
-        ui.RevisionFilePathInput.text = _element.FullPath;
-        ui.UpdateRevisionInput.text = "";
-        ui.UpdateRevisionInput.ActivateInputField();
-
-        SVNLogBridge.LogLine($"<color={SVNColors.Header}><b>[Revision Tool]</b></color> File path sent to the Revision Panel successfully.");
-        SVNLogBridge.LogLine($"<color={SVNColors.Warning}>-> Now, type the revision number in the highlighted field (e.g., <b>150</b>).</color>");
-        SVNLogBridge.LogLine($"<color={SVNColors.Warning}>-> Then click <b>'Restore'</b> to overwrite the file, or <b>'Extract'</b> to save a copy elsewhere.</color>");
     }
 
     private async Task OnCommitClickAsync()

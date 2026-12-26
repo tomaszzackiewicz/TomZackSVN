@@ -16,6 +16,10 @@ public sealed class FileSnapshotPanel : MonoBehaviour
     [SerializeField] private Button saveSnapshotButton;
     [SerializeField] private Button openFolderButton;
     [SerializeField] private Button diffButton;
+    [SerializeField] private Button blameButton;
+    [SerializeField] private Button logButton;
+    [SerializeField] private Button restoreRevisionButton;
+    [SerializeField] private Button extractRevisionButton;
     [SerializeField] private Transform listContainer;
     [SerializeField] private SnapshotRowController rowPrefab;
     [SerializeField] private Toggle backupBeforeRestoreToggle;
@@ -67,6 +71,18 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         if (diffButton != null)
             diffButton.onClick.RemoveListener(OnDiffWorkingFileClicked);
 
+        if (blameButton != null)
+            blameButton.onClick.RemoveListener(OnBlameWorkingFileClicked);
+
+        if (logButton != null)
+            logButton.onClick.RemoveListener(OnLogWorkingFileClicked);
+
+        if (restoreRevisionButton != null)
+            restoreRevisionButton.onClick.RemoveListener(OnRestoreFromRevisionClicked);
+
+        if (extractRevisionButton != null)
+            extractRevisionButton.onClick.RemoveListener(OnExtractFromRevisionClicked);
+
         _listenersBound = false;
     }
 
@@ -94,6 +110,34 @@ public sealed class FileSnapshotPanel : MonoBehaviour
             {
                 diffButton.onClick.RemoveListener(OnDiffWorkingFileClicked);
                 diffButton.onClick.AddListener(OnDiffWorkingFileClicked);
+                boundAny = true;
+            }
+
+            if (blameButton != null)
+            {
+                blameButton.onClick.RemoveListener(OnBlameWorkingFileClicked);
+                blameButton.onClick.AddListener(OnBlameWorkingFileClicked);
+                boundAny = true;
+            }
+
+            if (logButton != null)
+            {
+                logButton.onClick.RemoveListener(OnLogWorkingFileClicked);
+                logButton.onClick.AddListener(OnLogWorkingFileClicked);
+                boundAny = true;
+            }
+
+            if (restoreRevisionButton != null)
+            {
+                restoreRevisionButton.onClick.RemoveListener(OnRestoreFromRevisionClicked);
+                restoreRevisionButton.onClick.AddListener(OnRestoreFromRevisionClicked);
+                boundAny = true;
+            }
+
+            if (extractRevisionButton != null)
+            {
+                extractRevisionButton.onClick.RemoveListener(OnExtractFromRevisionClicked);
+                extractRevisionButton.onClick.AddListener(OnExtractFromRevisionClicked);
                 boundAny = true;
             }
 
@@ -221,6 +265,166 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         }
     }
 
+    private string ResolveRelativeTargetPath(SVNManager manager, string targetPath)
+    {
+        string relativePath = _currentElement?.FullPath;
+        string workingDir = manager?.WorkingDir;
+
+        if (string.IsNullOrWhiteSpace(relativePath) ||
+            (!string.IsNullOrWhiteSpace(workingDir) &&
+             !SVNShared.TryGetRelativePath(workingDir, targetPath, out relativePath)))
+        {
+            relativePath = targetPath;
+        }
+
+        return relativePath;
+    }
+
+    private void OpenRevisionPanelForCurrentFile(string actionLabel)
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath))
+        {
+            SVNLogBridge.LogWarning($"[Snapshot] {actionLabel} aborted: no target file selected.");
+            return;
+        }
+
+        var manager = SVNManager.Instance;
+        string relativePath = ResolveRelativeTargetPath(manager, targetPath);
+
+        Hide();
+
+        var revModule = manager?.GetModule<SVNRevision>();
+        if (revModule != null)
+        {
+            revModule.OpenRevisionForPath(relativePath, revision: string.Empty, focusRevisionInput: true);
+            return;
+        }
+
+        var revPanel = FindFirstObjectByType<RevisionPanel>(FindObjectsInactive.Include);
+        if (revPanel != null)
+        {
+            ActivateHierarchy(revPanel.transform);
+            revPanel.transform.SetAsLastSibling();
+            revPanel.ShowForPath(relativePath, revision: string.Empty, focusRevisionInput: true);
+        }
+        else
+        {
+            SVNLogBridge.LogWarning($"[Snapshot] {actionLabel}: RevisionPanel not found in scene.");
+        }
+    }
+
+    private void OnRestoreFromRevisionClicked() => OpenRevisionPanelForCurrentFile("Restore from revision");
+
+    private void OnExtractFromRevisionClicked() => OpenRevisionPanelForCurrentFile("Extract from revision");
+
+    private void OnLogWorkingFileClicked()
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath))
+        {
+            SVNLogBridge.LogWarning("[Snapshot] Log aborted: no target file selected.");
+            return;
+        }
+
+        var manager = SVNManager.Instance;
+        var logModule = manager?.GetModule<SVNLog>();
+        if (logModule == null)
+        {
+            SVNLogBridge.LogWarning("[Snapshot] SVNLog module is not available.");
+            return;
+        }
+
+        string relativePath = ResolveRelativeTargetPath(manager, targetPath);
+
+        Hide();
+        logModule.OpenLogForPath(relativePath);
+    }
+
+    private void OnBlameWorkingFileClicked()
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath))
+        {
+            SVNLogBridge.LogWarning("[Snapshot] Blame aborted: no target file selected.");
+            return;
+        }
+
+        var manager = SVNManager.Instance;
+        var blameModule = manager?.GetModule<SVNBlame>();
+        if (blameModule == null)
+        {
+            SVNLogBridge.LogWarning("[Snapshot] SVNBlame module is not available.");
+            return;
+        }
+
+        string svnRelativePath = ResolveRelativeTargetPath(manager, targetPath);
+
+        if (SVNUI.Instance?.BlameTargetFileInput != null)
+            SVNUI.Instance.BlameTargetFileInput.text = svnRelativePath;
+
+        SvnTreeElement elementForPanel = _currentElement ?? new SvnTreeElement
+        {
+            FullPath = svnRelativePath,
+            Name = Path.GetFileName(targetPath),
+            IsFolder = false
+        };
+
+        Hide();
+
+        var blamePanel = FindFirstObjectByType<BlamePanel>(FindObjectsInactive.Include);
+        if (blamePanel != null)
+        {
+            ActivateHierarchy(blamePanel.transform);
+            blamePanel.transform.SetAsLastSibling();
+            blamePanel.OpenForSnapshotElement(elementForPanel, runImmediately: false);
+        }
+        else
+        {
+            ShowBlameWindowInApp(manager);
+        }
+
+        _ = blameModule.ShowBlame(svnRelativePath);
+    }
+
+    private static void ActivateHierarchy(Transform target)
+    {
+        Transform current = target;
+        Canvas rootCanvas = target.GetComponentInParent<Canvas>();
+        Transform stopAt = rootCanvas != null ? rootCanvas.transform : null;
+
+        while (current != null && current != stopAt)
+        {
+            if (!current.gameObject.activeSelf)
+                current.gameObject.SetActive(true);
+            current = current.parent;
+        }
+    }
+
+    private static void ShowBlameWindowInApp(SVNManager manager)
+    {
+        var blamePanel = FindFirstObjectByType<BlamePanel>(FindObjectsInactive.Include);
+        if (blamePanel != null)
+        {
+            blamePanel.gameObject.SetActive(true);
+            blamePanel.transform.SetAsLastSibling();
+        }
+
+        if (manager?.PanelHandler != null)
+        {
+            var panelHandler = manager.PanelHandler;
+            var method = panelHandler.GetType().GetMethod("Button_OpenBlame",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+            method?.Invoke(panelHandler, null);
+        }
+    }
+
     private void OnDiffWorkingFileClicked()
     {
         EnsureInitialized();
@@ -240,14 +444,12 @@ public sealed class FileSnapshotPanel : MonoBehaviour
             return;
         }
 
-        string workingDir = manager.WorkingDir;
-        string svnRelativePath = _currentElement?.FullPath;
+        string svnRelativePath = ResolveRelativeTargetPath(manager, targetPath);
 
-        if (!string.IsNullOrWhiteSpace(workingDir) &&
-            !SVNShared.TryGetRelativePath(workingDir, targetPath, out svnRelativePath))
-        {
-            svnRelativePath = targetPath;
-        }
+        if (SVNUI.Instance?.DiffTargetFileInput != null)
+            SVNUI.Instance.DiffTargetFileInput.text = svnRelativePath;
+
+        diffModule.SetDiffTargetPath(svnRelativePath);
 
         ShowDiffWindowInApp(manager);
         DiffPanel.GetOrFind()?.SyncSnapshotButtonState();
@@ -282,6 +484,9 @@ public sealed class FileSnapshotPanel : MonoBehaviour
             SVNLogBridge.LogWarning("[Snapshot] SVNDiff module is not available.");
             return;
         }
+
+        if (SVNUI.Instance?.DiffTargetFileInput != null)
+            SVNUI.Instance.DiffTargetFileInput.text = targetPath;
 
         diffModule.SetSnapshotDiffContext(targetPath);
         ShowDiffWindowInApp(manager);

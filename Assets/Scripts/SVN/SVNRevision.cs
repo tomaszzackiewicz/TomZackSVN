@@ -1460,5 +1460,66 @@ namespace SVN.Core
             }
             return null;
         }
+
+        public void SetRevisionTargetPath(string relativePath, string revision = null, bool focusRevisionInput = false)
+        {
+            if (relativePath == null) return;
+
+            string normalized = NormalizePath(relativePath);
+            string workingDir = svnManager?.WorkingDir;
+            if (!string.IsNullOrWhiteSpace(workingDir))
+            {
+                string resolved = ResolveRelativeInsideWorkingDir(normalized);
+                if (!string.IsNullOrEmpty(resolved))
+                    normalized = resolved;
+            }
+
+            void Apply()
+            {
+                try
+                {
+                    if (svnUI?.RevisionFilePathInput != null)
+                    {
+                        svnUI.RevisionFilePathInput.text = normalized;
+                        svnUI.RevisionFilePathInput.ForceLabelUpdate();
+                    }
+
+                    if (revision != null && svnUI?.UpdateRevisionInput != null)
+                    {
+                        svnUI.UpdateRevisionInput.text = revision;
+                        svnUI.UpdateRevisionInput.ForceLabelUpdate();
+                    }
+
+                    if (focusRevisionInput && svnUI?.UpdateRevisionInput != null)
+                        svnUI.UpdateRevisionInput.ActivateInputField();
+                }
+                catch { }
+            }
+
+            if (UnityMainThreadDispatcher.IsMainThread) Apply();
+            else UnityMainThreadDispatcher.Enqueue(Apply);
+        }
+
+        public void OpenRevisionForPath(string relativePath, string revision = null, bool focusRevisionInput = true)
+        {
+            SetRevisionTargetPath(relativePath, revision, focusRevisionInput);
+
+            void OpenPanel()
+            {
+                try
+                {
+                    svnManager?.PanelHandler?.Button_OpenRevision();
+
+                    var revPanel = UnityEngine.Object.FindFirstObjectByType<RevisionPanel>();
+                    if (revPanel != null)
+                        revPanel.gameObject.SetActive(true);
+                }
+                catch { }
+            }
+
+            if (UnityMainThreadDispatcher.IsMainThread) OpenPanel();
+            else UnityMainThreadDispatcher.Enqueue(OpenPanel);
+        }
+
     }
 }

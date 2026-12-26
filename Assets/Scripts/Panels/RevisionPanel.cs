@@ -33,6 +33,20 @@ public class RevisionPanel : MonoBehaviour
     public void Button_ExtractFolderFromRevision() => ExtractFolderFromRevisionAsync();
     public void Button_RevertForPath() => RevertPathFromInputAsync();
 
+    public void Button_BackToSnapshots()
+    {
+        if (svnManager == null) svnManager = SVNManager.Instance;
+
+        svnManager?.PanelHandler?.Button_OpenSnapshot();
+
+        var snapshotPanel = FileSnapshotPanel.GetOrFind();
+        if (snapshotPanel != null)
+        {
+            snapshotPanel.gameObject.SetActive(true);
+            snapshotPanel.EnsureInitialized();
+        }
+    }
+
     private async void RevertPathFromInputAsync()
     {
         if (svnUI == null) svnUI = SVNUI.Instance;
@@ -229,5 +243,38 @@ public class RevisionPanel : MonoBehaviour
         {
             SVNLogBridge.LogLine($"<color=#FFAA00>[RevisionPanel] Failed to extract folder: {ex.Message}</color>");
         }
+    }
+
+    public void ShowForPath(string relativePath, string revision = null, bool focusRevisionInput = true)
+    {
+        if (svnUI == null) svnUI = SVNUI.Instance;
+        if (svnManager == null) svnManager = SVNManager.Instance;
+
+        if (!gameObject.activeSelf)
+            gameObject.SetActive(true);
+
+        svnManager?.PanelHandler?.Button_OpenRevision();
+
+        var module = GetModule();
+        if (module != null)
+        {
+            module.SetRevisionTargetPath(relativePath, revision, focusRevisionInput);
+            return;
+        }
+
+        if (svnUI?.RevisionFilePathInput != null && !string.IsNullOrWhiteSpace(relativePath))
+        {
+            svnUI.RevisionFilePathInput.text = relativePath;
+            svnUI.RevisionFilePathInput.ForceLabelUpdate();
+        }
+
+        if (revision != null && svnUI?.UpdateRevisionInput != null)
+        {
+            svnUI.UpdateRevisionInput.text = revision;
+            svnUI.UpdateRevisionInput.ForceLabelUpdate();
+        }
+
+        if (focusRevisionInput && svnUI?.UpdateRevisionInput != null)
+            svnUI.UpdateRevisionInput.ActivateInputField();
     }
 }

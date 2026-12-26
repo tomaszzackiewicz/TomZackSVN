@@ -372,5 +372,57 @@ namespace SVN.Core
             // z SVNRevert — przy okazji można ujednolicić.
             try { _processingLock.Dispose(); } catch { }
         }
+
+        public void OpenLogForPath(string relativePath)
+        {
+            if (string.IsNullOrWhiteSpace(relativePath))
+            {
+                SVNLogBridge.LogLine("<color=#FFAA00>[Log]</color> No file path provided.");
+                return;
+            }
+
+            int count = ParseLogCount();
+
+            void OpenAndFetch()
+            {
+                try
+                {
+                    var panelHandler = svnManager?.PanelHandler;
+                    if (panelHandler != null)
+                    {
+                        var method = panelHandler.GetType().GetMethod(
+                            "Button_OpenLog",
+                            System.Reflection.BindingFlags.Instance |
+                            System.Reflection.BindingFlags.Public |
+                            System.Reflection.BindingFlags.NonPublic);
+                        method?.Invoke(panelHandler, null);
+                    }
+
+                    if (svnUI?.LogScrollRect != null)
+                    {
+                        Transform current = svnUI.LogScrollRect.transform;
+                        Canvas rootCanvas = svnUI.LogScrollRect.GetComponentInParent<Canvas>();
+                        Transform stopAt = rootCanvas != null ? rootCanvas.transform : null;
+
+                        while (current != null && current != stopAt)
+                        {
+                            if (!current.gameObject.activeSelf)
+                                current.gameObject.SetActive(true);
+                            current = current.parent;
+                        }
+
+                        current?.SetAsLastSibling();
+                    }
+                }
+                catch { }
+            }
+
+            if (UnityMainThreadDispatcher.IsMainThread)
+                OpenAndFetch();
+            else
+                UnityMainThreadDispatcher.Enqueue(OpenAndFetch);
+
+            _ = ShowLogForPathAsync(relativePath, count);
+        }
     }
 }

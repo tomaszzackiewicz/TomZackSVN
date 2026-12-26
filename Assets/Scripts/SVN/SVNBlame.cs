@@ -10,39 +10,50 @@ using System.Threading.Tasks;
 using System.Xml.Linq;
 using TMPro;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace SVN.Core
 {
     public class SVNBlame : SVNBase, IDisposable
     {
-        // ===================================================================
-        //  ARCHITEKTURA HYBRID:
-        //
-        //  Twój klient SVN (1.8.x) NIE emituje <line> w XML — daje tylko
-        //  <commit> (rev + author). Content trzeba wziąć skądinąd.
-        //
-        //  Rozwiązanie:
-        //   1. `svn blame --xml` → pełni autorzy + rewizje per linia.
-        //   2. Jeśli XML ma content (nowszy SVN) → używamy go.
-        //   3. Jeśli NIE:
-        //      a. plik na dysku — TYLKO gdy plik jest CLEAN (brak lokalnych
-        //         zmian). Jeśli ma M/A/?, dysk kłamie (BASE rev vs current
-        //         content) i mapping line-number → index się przesuwa.
-        //      b. tekstowy `svn blame` — fallback zawsze poprawny.
-        //
-        //  Poprawki:
-        //   - Local-mods detection: M/A/? → text blame (nie dysk).
-        //   - Mismatch warning: XML vs content line count różni się.
-        //   - BOM handling: UTF-8 + strip \uFEFF z pierwszej linii.
-        //   - CLEAR PANEL: nowy blame czyści poprzedni wynik przed startem.
-        // ===================================================================
-
-        private const int MaxPreviewLines = 2000;
-
         private CancellationTokenSource _cts;
         private int _disposed;
+        private string _lastReportPath = "";
+        private string _lastTargetPath = "";
+        private string _persistentDataPath = "";
 
-        public SVNBlame(SVNUI ui, SVNManager manager) : base(ui, manager) { }
+        public string LastReportPath => _lastReportPath;
+        public string LastTargetPath => _lastTargetPath;
+
+        public SVNBlame(SVNUI ui, SVNManager manager) : base(ui, manager)
+        {
+            _persistentDataPath = GetSafePersistentDataPath();
+        }
+
+        private string ResolveBlameReportDirectory()
+        {
+            string baseDir = _persistentDataPath;
+
+            if (string.IsNullOrWhiteSpace(baseDir))
+                baseDir = GetSafePersistentDataPath();
+
+            if (string.IsNullOrWhiteSpace(baseDir))
+                baseDir = SVNPrefs.TemporaryCachePath;
+
+            return Path.Combine(baseDir, "SVN_Blame");
+        }
+
+        private static string GetSafePersistentDataPath()
+        {
+            try
+            {
+                return Application.persistentDataPath ?? string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
 
         protected override TMP_Text GetConsole() => svnUI?.BlameConsoleText;
 
@@ -80,13 +91,8 @@ namespace SVN.Core
         private void LogBoth(string msg)
         {
             SVNLogBridge.LogLine(msg);
-            if (svnUI?.BlameConsoleText != null)
-                SVNLogBridge.UpdateUIField(svnUI.BlameConsoleText, msg, "BLAME", true);
         }
 
-        // === FIX (clear): czyści panel Blame przed nowym blame. Nie dotyka
-        // LogText (główny log). Wywoływane raz na starcie operacji, żeby user
-        // nie widział starego raportu pomieszanego z "Fetching Annotations...".
         private void ClearBlamePanel()
         {
             PostToMainThread(() =>
@@ -94,10 +100,16 @@ namespace SVN.Core
                 try
                 {
                     if (svnUI?.BlameConsoleText != null)
+                    {
                         svnUI.BlameConsoleText.text = string.Empty;
+                        svnUI.BlameConsoleText.ForceMeshUpdate(true, true);
+                    }
 
                     if (svnUI?.BlameDisplayArea != null)
+                    {
                         svnUI.BlameDisplayArea.text = string.Empty;
+                        svnUI.BlameDisplayArea.ForceMeshUpdate(true, true);
+                    }
                 }
                 catch { }
             });
@@ -136,6 +148,24 @@ namespace SVN.Core
 
         public Task ShowBlameAtRevision(string relativePath, string revision, CancellationToken token = default)
             => RunBlameAsync(relativePath, new BlameOptions { Revision = revision }, token);
+
+        public void OpenLastReport()
+        {
+            if (string.IsNullOrWhiteSpace(_lastReportPath) || !File.Exists(_lastReportPath))
+            {
+                PostLog("<color=#FFAA00>[Blame]</color> No saved report available yet.");
+                return;
+            }
+
+            string editor = ResolveTextEditorPath(svnUI?.SettingsMergeToolPathInput?.text);
+            var psi = !string.IsNullOrEmpty(editor) && File.Exists(editor)
+                ? new ProcessStartInfo(editor, $"\"{_lastReportPath}\"") { UseShellExecute = true }
+                : new ProcessStartInfo(_lastReportPath) { UseShellExecute = true };
+
+            PostToMainThread(() => SVNShared.TryStartProcess(
+                psi,
+                ex => LogBoth($"<color=#FFAA00>[Blame] Failed to open report:</color> {EscapeRichText(ex.Message)}")));
+        }
 
         private sealed class BlameOptions
         {
@@ -195,10 +225,6 @@ namespace SVN.Core
                     relativePath = safeRelative;
                 }
 
-                // === FIX (clear): wyczyść panel przed startem. Robimy to PO
-                // walidacji (żeby błędne wywołania nie kasowały poprzedniego
-                // raportu), ale PRZED "Fetching Annotations..." (żeby user
-                // widział czysty start).
                 ClearBlamePanel();
 
                 await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
@@ -472,13 +498,10 @@ namespace SVN.Core
             catch { return "?"; }
         }
 
-        // ===================================================================
-        //  Budowa raportu
-        // ===================================================================
         private async Task BuildReportAsync(
-            List<(int LineNum, string Rev, string Author, string Content)> entries,
-            string safePath, bool isServer, string svnTarget, string fullLocalPath,
-            BlameOptions options, CancellationToken token)
+    List<(int LineNum, string Rev, string Author, string Content)> entries,
+    string safePath, bool isServer, string svnTarget, string fullLocalPath,
+    BlameOptions options, CancellationToken token)
         {
             if (entries == null || entries.Count == 0)
             {
@@ -500,8 +523,8 @@ namespace SVN.Core
                 if (lineNumStr.Length > maxLineNumLen) maxLineNumLen = lineNumStr.Length;
             }
 
-            var richReport = new StringBuilder(32 * 1024);
-            var plainReport = new StringBuilder(32 * 1024);
+            var richReport = new StringBuilder(Math.Max(32 * 1024, entries.Count * 128));
+            var plainReport = new StringBuilder(Math.Max(32 * 1024, entries.Count * 96));
 
             string revLabel = string.IsNullOrWhiteSpace(options.Revision) ? "" : $" (r{EscapeRichText(options.Revision)})";
 
@@ -526,19 +549,17 @@ namespace SVN.Core
                 string lineNumPadded = e.LineNum.ToString().PadLeft(maxLineNumLen);
                 string revPadded = (e.Rev ?? "").PadRight(maxRevLen);
                 string authorPadded = (e.Author ?? "").PadRight(maxAuthorLen);
+                string content = e.Content ?? "";
 
-                if (i < MaxPreviewLines)
-                {
-                    richReport.AppendLine(
-                        $"<color={SVNColors.Dim}>{lineNumPadded}</color> | " +
-                        $"<color=#FFD700>{EscapeRichText(revPadded)}</color> | " +
-                        $"<color=#00E5FF>{EscapeRichText(authorPadded)}</color> | {EscapeRichText(e.Content ?? "")}");
-                }
+                richReport.AppendLine(
+                    $"<color={SVNColors.Dim}>{lineNumPadded}</color> | " +
+                    $"<color=#FFD700>{EscapeRichText(revPadded)}</color> | " +
+                    $"<color=#00E5FF>{EscapeRichText(authorPadded)}</color> | {EscapeRichText(content)}");
 
-                plainReport.AppendLine($"{lineNumPadded} | {revPadded} | {authorPadded} | {e.Content ?? ""}");
+                plainReport.AppendLine($"{lineNumPadded} | {revPadded} | {authorPadded} | {content}");
             }
 
-            string cacheFolder = Path.Combine(SVNPrefs.TemporaryCachePath, "SVN_Cache");
+            string cacheFolder = ResolveBlameReportDirectory();
             Directory.CreateDirectory(cacheFolder);
 
             string reportPath = "";
@@ -548,6 +569,8 @@ namespace SVN.Core
                     $"Blame_{Path.GetFileNameWithoutExtension(safePath)}_{Guid.NewGuid().ToString("N").Substring(0, 8)}.txt"));
                 await File.WriteAllTextAsync(reportPath, plainReport.ToString(), new UTF8Encoding(false), token).ConfigureAwait(false);
                 SVNShared.CleanupOldFiles(cacheFolder, "Blame_*.txt", TimeSpan.FromHours(24));
+                _lastReportPath = reportPath;
+                _lastTargetPath = safePath;
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
@@ -556,22 +579,20 @@ namespace SVN.Core
                 reportPath = "";
             }
 
-            if (entries.Count > MaxPreviewLines)
-                richReport.AppendLine($"\n<color=#FFAA00>... Preview truncated ({entries.Count - MaxPreviewLines} more lines) – full report in file below.</color>");
-
             richReport.AppendLine($"\n<color={SVNColors.Dim}>Full report ({entries.Count} lines):</color> " +
                 (reportPath.Length > 0 ? EscapeRichText(reportPath) : "<color=red>not saved</color>"));
 
             string finalReport = richReport.ToString();
             bool forceMain = options.ForceMainConsole;
 
-            // === FIX (clear): raport ZASTĘPUJE panel (nie append). Panel był
-            // już wyczyszczony na starcie RunBlameAsync — teraz SetBlameReport
-            // wpisuje finalny raport jako jedyną treść.
-            PostToMainThread(() => SetBlameReport(finalReport, forceMain));
+            PostToMainThread(() =>
+            {
+                SetBlameReport(finalReport, forceMain);
 
-            PostLog($"<color=green>Blame OK:</color> {entries.Count} lines" +
-                (reportPath.Length > 0 ? $", full report: {EscapeRichText(reportPath)}" : ""));
+                SVNLogBridge.LogLine(
+                    $"<color=green>Blame OK:</color> {entries.Count} lines" +
+                    (reportPath.Length > 0 ? $", full report: {reportPath.Replace('\\', '/')}" : ""));
+            });
 
             string blameToolPath = ResolveBlameToolPath();
             if (blameToolPath.Length > 0 && File.Exists(blameToolPath))
@@ -658,38 +679,23 @@ namespace SVN.Core
             return "";
         }
 
-        // ===================================================================
-        //  PARSER: tekstowy `svn blame` → List<string> content per linia
-        // ===================================================================
         private static List<string> ParseTextBlameContents(string textRaw)
         {
             var result = new List<string>();
             if (string.IsNullOrEmpty(textRaw)) return result;
 
-            var regexPrimary = new Regex(@"^\s*\d+\s+\S+ (.*)$", RegexOptions.Compiled);
-            var regexFallback = new Regex(@"^\s*\d+\s+\S+\s+(.*)$", RegexOptions.Compiled);
+            var regex = new Regex(@"^\s*\d+\s+\S+\s*(.*)$", RegexOptions.Compiled);
 
-            foreach (var line in textRaw.Split(new[] { '\r', '\n' }, StringSplitOptions.None))
+            foreach (string rawLine in textRaw.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None))
             {
+                string line = rawLine.TrimEnd('\r');
                 if (string.IsNullOrEmpty(line)) continue;
 
-                if (!char.IsDigit(line.TrimStart().FirstOrDefault())) continue;
+                string trimmedStart = line.TrimStart();
+                if (trimmedStart.Length == 0 || !char.IsDigit(trimmedStart[0])) continue;
 
-                var m = regexPrimary.Match(line);
-                if (m.Success)
-                {
-                    result.Add(m.Groups[1].Value);
-                    continue;
-                }
-
-                m = regexFallback.Match(line);
-                if (m.Success)
-                {
-                    result.Add(m.Groups[1].Value);
-                    continue;
-                }
-
-                result.Add("");
+                var m = regex.Match(line);
+                result.Add(m.Success ? m.Groups[1].Value : "");
             }
 
             return result;
@@ -814,17 +820,24 @@ namespace SVN.Core
 
         private void SetBlameReport(string report, bool forceMainConsole)
         {
-            if (forceMainConsole)
+            TMP_Text target = forceMainConsole
+                ? (svnUI?.LogText ?? svnUI?.BlameConsoleText ?? svnUI?.BlameDisplayArea)
+                : (svnUI?.BlameConsoleText ?? svnUI?.BlameDisplayArea ?? svnUI?.LogText);
+
+            if (target != null)
             {
-                if (svnUI?.LogText != null) svnUI.LogText.text = report;
-                else SVNLogBridge.LogLine(report);
+                target.text = report;
+                target.ForceMeshUpdate(true, true);
+
+                if (target.GetComponentInParent<ScrollRect>() is { } scrollRect)
+                {
+                    LayoutRebuilder.ForceRebuildLayoutImmediate(scrollRect.content);
+                    scrollRect.verticalNormalizedPosition = 1f;
+                }
                 return;
             }
 
-            if (svnUI?.BlameConsoleText != null) svnUI.BlameConsoleText.text = report;
-            else if (svnUI?.BlameDisplayArea != null) svnUI.BlameDisplayArea.text = report;
-            else if (svnUI?.LogText != null) svnUI.LogText.text = report;
-            else SVNLogBridge.LogLine(report);
+            SVNLogBridge.LogLine(report);
         }
 
         private string ResolveBlameToolPath()
