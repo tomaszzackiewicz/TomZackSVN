@@ -110,8 +110,8 @@ namespace SVN.Core
 
                     if (!string.IsNullOrWhiteSpace(currentKey))
                     {
-                        string escapedKey = currentKey.Replace("'", "'\\''");
-                        sshArgs = $"-i '{escapedKey}' {sshArgs}";
+                        string normalizedKey = currentKey.Replace('\\', '/').Replace("\"", "\\\"");
+                        sshArgs = $"-i \\\"{normalizedKey}\\\" {sshArgs}";
                     }
 
                     _cachedSshConfigOption =
@@ -168,9 +168,9 @@ namespace SVN.Core
 
             try
             {
-                _cachedRepoRoot = svnManager.GetRepoRoot()
-                    ?.Trim()
-                    .TrimEnd('/');
+                string root = svnManager.GetRepoRoot()?.Trim().TrimEnd('/');
+                if (!string.IsNullOrWhiteSpace(root))
+                    _cachedRepoRoot = root;
             }
             catch (Exception ex)
             {
@@ -243,7 +243,14 @@ namespace SVN.Core
                     .ConfigureAwait(false);
 
                 if (!string.IsNullOrWhiteSpace(result))
-                    _cachedWcRoot = result.Trim();
+                {
+                    string trimmed = result.Trim();
+                    if (!trimmed.StartsWith("svn: E", StringComparison.OrdinalIgnoreCase) &&
+                        !trimmed.StartsWith("svn: W", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _cachedWcRoot = trimmed;
+                    }
+                }
             }
             catch (OperationCanceledException)
             {
@@ -398,13 +405,20 @@ namespace SVN.Core
                     if (line.StartsWith("svn:", StringComparison.OrdinalIgnoreCase))
                         return true;
 
-                    int checkLen = Math.Min(7, line.Length);
-                    for (int i = 0; i < checkLen; i++)
-                    {
-                        char c = line[i];
-                        if (c != ' ' && c != 'X' && c != 'I')
-                            return true;
-                    }
+                    if (line.Length < 2)
+                        continue;
+
+                    char c0 = line[0];
+                    char c1 = line[1];
+
+                    if (c0 == 'X' || c0 == 'I' || c0 == '?')
+                        continue;
+
+                    if (c0 != ' ' || c1 != ' ')
+                        return true;
+
+                    if (line.Length > 6 && line[6] == 'C')
+                        return true;
                 }
 
                 return false;
@@ -451,9 +465,7 @@ namespace SVN.Core
                         "[SafeCleanup] Local changes existed before merge; " +
                         "automatic revert skipped.");
 
-                    using (var timeoutCts =
-                           new CancellationTokenSource(
-                               TimeSpan.FromSeconds(15)))
+                    using (var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
                     {
                         await SvnRunner.RunAsync(
                                 "cleanup",
@@ -472,9 +484,7 @@ namespace SVN.Core
                         "[SafeCleanup] Cancelled before merge command " +
                         "started; nothing to revert.");
 
-                    using (var cleanupCts =
-                           new CancellationTokenSource(
-                               TimeSpan.FromSeconds(15)))
+                    using (var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
                     {
                         await SvnRunner.RunAsync(
                                 "cleanup",
@@ -489,26 +499,41 @@ namespace SVN.Core
 
                 LogWarning("[SafeCleanup] Reverting unfinished merge changes...");
 
-                using (var cleanupCts =
-                       new CancellationTokenSource(
-                           TimeSpan.FromSeconds(30)))
+                try
                 {
-                    await SvnRunner.RunAsync(
-                            "revert --depth=infinity .",
-                            svnManager.WorkingDir,
-                            true,
-                            cleanupCts.Token)
-                        .ConfigureAwait(false);
-
-                    await SvnRunner.RunAsync(
-                            "cleanup",
-                            svnManager.WorkingDir,
-                            true,
-                            cleanupCts.Token)
-                        .ConfigureAwait(false);
+                    using (var revertCts = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+                    {
+                        await SvnRunner.RunAsync(
+                                "revert --depth=infinity .",
+                                svnManager.WorkingDir,
+                                true,
+                                revertCts.Token)
+                            .ConfigureAwait(false);
+                    }
+                }
+                catch (Exception revertEx)
+                {
+                    LogWarning($"[SafeCleanup] Revert failed: {revertEx.Message}");
                 }
 
-                LogInfo("[SafeCleanup] Working copy restored.");
+                try
+                {
+                    using (var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+                    {
+                        await SvnRunner.RunAsync(
+                                "cleanup",
+                                svnManager.WorkingDir,
+                                true,
+                                cleanupCts.Token)
+                            .ConfigureAwait(false);
+                    }
+                }
+                catch (Exception cleanupEx)
+                {
+                    LogWarning($"[SafeCleanup] Cleanup failed: {cleanupEx.Message}");
+                }
+
+                LogInfo("[SafeCleanup] Working copy cleanup finished.");
             }
             catch (Exception ex)
             {
@@ -652,6 +677,5 @@ namespace SVN.Core
             public char State;
             public string Path;
         }
-
     }
 }

@@ -1,6 +1,6 @@
+using System.Collections;
 using UnityEngine;
 using UnityEngine.UI;
-using System.Collections;
 
 namespace SVN.Core
 {
@@ -11,62 +11,133 @@ namespace SVN.Core
         [SerializeField] private bool autoScroll = true;
 
         private float _targetPosition = -1f;
-        private RectTransform _content;
-        private float _lastHeight;
+        private float _lastHeight = -1f;
+        private Coroutine _ensureRoutine;
+        private bool _isDestroyed;
+
+        private void Awake()
+        {
+            _isDestroyed = false;
+        }
 
         private void Start()
         {
-            // === FIX K1: null-check scrollRect na starcie — drugi blok Update
-            // dereferuje go bez guarda (NRE co klatkę przy nieprzypisanym polu
-            // i raz ustawionym _targetPosition).
             if (scrollRect == null)
             {
                 enabled = false;
                 return;
             }
 
-            _content = scrollRect.content;
+            RectTransform content = scrollRect.content;
+            _lastHeight = content != null ? content.rect.height : -1f;
+        }
+
+        private void OnEnable()
+        {
+            _isDestroyed = false;
+            _targetPosition = -1f;
+
+            if (scrollRect != null)
+            {
+                RectTransform content = scrollRect.content;
+                _lastHeight = content != null ? content.rect.height : -1f;
+            }
+        }
+
+        private void OnDisable()
+        {
+            StopEnsureRoutine();
+            _targetPosition = -1f;
+        }
+
+        private void OnDestroy()
+        {
+            _isDestroyed = true;
+            StopEnsureRoutine();
+            scrollRect = null;
         }
 
         private void Update()
         {
-            if (autoScroll && _content != null && _content.rect.height != _lastHeight)
+            if (_isDestroyed || scrollRect == null || SVNLogBridge.IsShuttingDown)
+                return;
+
+            RectTransform content = scrollRect.content;
+            if (autoScroll && content != null)
             {
-                _lastHeight = _content.rect.height;
-                ScrollToBottom();
+                float currentHeight = content.rect.height;
+                if (!Mathf.Approximately(currentHeight, _lastHeight) &&
+                    !float.IsNaN(currentHeight) &&
+                    !float.IsInfinity(currentHeight))
+                {
+                    _lastHeight = currentHeight;
+                    ScrollToBottom();
+                }
             }
 
             if (_targetPosition >= 0f)
             {
-                scrollRect.verticalNormalizedPosition = Mathf.Lerp(
-                    scrollRect.verticalNormalizedPosition,
-                    _targetPosition,
-                    Time.deltaTime * scrollSpeed
-                );
+                float currentPos = scrollRect.verticalNormalizedPosition;
+                float t = 1f - Mathf.Exp(-Mathf.Max(0.01f, scrollSpeed) * Time.unscaledDeltaTime);
+                float nextPos = Mathf.Lerp(currentPos, _targetPosition, t);
 
-                if (Mathf.Abs(scrollRect.verticalNormalizedPosition - _targetPosition) < 0.001f)
+                if (Mathf.Abs(nextPos - _targetPosition) < 0.001f)
                 {
                     scrollRect.verticalNormalizedPosition = _targetPosition;
                     _targetPosition = -1f;
+                }
+                else
+                {
+                    scrollRect.verticalNormalizedPosition = nextPos;
                 }
             }
         }
 
         public void ScrollToBottom()
         {
-            // === FIX K1: guard scrollRect (wcześniej przy nieprzypisanym polu
-            // korutyna ustawiała _targetPosition na martwym scrollRect → NRE w Update).
-            if (scrollRect != null && gameObject.activeInHierarchy)
-                StartCoroutine(EnsureScroll());
+            if (_isDestroyed || scrollRect == null || !isActiveAndEnabled || !gameObject.activeInHierarchy)
+                return;
+
+            StopEnsureRoutine();
+            _ensureRoutine = StartCoroutine(EnsureScroll());
+        }
+
+        public void CancelAutoScroll()
+        {
+            StopEnsureRoutine();
+            _targetPosition = -1f;
+        }
+
+        private void StopEnsureRoutine()
+        {
+            if (_ensureRoutine == null) return;
+            try { StopCoroutine(_ensureRoutine); } catch { }
+            _ensureRoutine = null;
         }
 
         private IEnumerator EnsureScroll()
         {
             yield return new WaitForEndOfFrame();
+
+            if (_isDestroyed || scrollRect == null || SVNLogBridge.IsShuttingDown)
+            {
+                _ensureRoutine = null;
+                yield break;
+            }
+
             Canvas.ForceUpdateCanvases();
             _targetPosition = 0f;
+
             yield return null;
+
+            if (_isDestroyed || scrollRect == null || SVNLogBridge.IsShuttingDown)
+            {
+                _ensureRoutine = null;
+                yield break;
+            }
+
             _targetPosition = 0f;
+            _ensureRoutine = null;
         }
     }
 }

@@ -15,23 +15,16 @@ namespace SVN.Core
         private readonly object _repairSync = new();
 
         private int _disposedFlag;
+        private int _ownsProcessing;
 
         private CancellationTokenSource _repairCTS;
         private volatile bool _repairRunning;
         private volatile bool _metadataRemoved;
 
-        // === PROGRESS BAR: indeterminate → %, gdy prefetch rozmiarów wróci.
         private SvnUpdateProgressUI _progressUI;
-
-        // === DEBUG: licznik linii checkoutu zalogowanych do konsoli.
         private int _checkoutDebugLinesLogged = 0;
-
-        // === PRE-REPAIR SNAPSHOT: flaga czy w tej sesji repair snapshot się udał.
         private bool _preRepairSnapshotCreated;
 
-        // === STEP SUMMARY: akumulowane linie kroków 1/3, 2/3, 3/3.
-        // Powód: PostRepairStatus podmienia cały tekst — Step 1/3 znikał
-        // zanim user zdążył go przeczytać. Akumulujemy i pokazujemy razem.
         private readonly StringBuilder _stepSummary = new();
 
         private bool _isDisposed
@@ -40,21 +33,23 @@ namespace SVN.Core
             set => Volatile.Write(ref _disposedFlag, value ? 1 : 0);
         }
 
-        // === Wynik kroku snapshotu — używany do wyświetlenia uczciwego statusu.
         private enum SnapshotPreRepairOutcome
         {
-            Created,   // snapshot zapisany
-            Skipped,   // brak warunków (brak .svn, brak modułu, brak working dir)
-            Failed     // próbowano, ale coś poszło nie tak
+            Created,
+            Skipped,
+            Failed
         }
 
         public SVNRepoRepair(SVNUI svnUI, SVNManager manager) : base(svnUI, manager)
         {
-            UnityMainThreadDispatcher.EnsureExists();
+            if (!SVNLogBridge.IsShuttingDown)
+                UnityMainThreadDispatcher.EnsureExists();
         }
 
         public async void ForceRepairWorkingCopy()
         {
+            if (_isDisposed || SVNLogBridge.IsShuttingDown) return;
+
             string path = svnUI?.CheckoutDestFolderInput?.text?.Trim();
             string url = svnUI?.CheckoutRepoUrlInput?.text?.Trim().TrimEnd('/');
 
@@ -102,7 +97,6 @@ namespace SVN.Core
                 if (string.IsNullOrWhiteSpace(keyPath) && url.StartsWith("svn+ssh://", StringComparison.OrdinalIgnoreCase))
                 { ShowErrorSafe("SSH repository requires a valid private key."); return; }
 
-                // PREFETCH rozmiarów (równolegle z krokiem 1 i 2).
                 var prefetchTask = PrefetchRemoteSizesAsync(url, token);
 
                 // ============================================================
@@ -132,7 +126,7 @@ namespace SVN.Core
                 // ============================================================
                 //  STEP 2/3 — usuń stare .svn
                 // ============================================================
-                PostStep("<color=#8B0000>><b>Step 2/3:</b> Removing old .svn metadata...</color>");
+                PostStep("<color=#8B0000><b>Step 2/3:</b> Removing old .svn metadata...</color>");
 
                 SVNManager.Instance?.DisposeFileSystemWatcher();
                 token.ThrowIfCancellationRequested();
@@ -155,28 +149,34 @@ namespace SVN.Core
                 PostStep("<size=11><i>See console below for live progress.</i></size>");
 
                 var progressTarget = svnUI?.CheckoutedFilesText;
-                if (progressTarget != null)
+                if (progressTarget != null && !_isDisposed)
                 {
-                    _progressUI = new SvnUpdateProgressUI(progressTarget);
+                    var progressInstance = new SvnUpdateProgressUI(progressTarget);
+                    _progressUI = progressInstance;
 
-                    var progressRef = _progressUI;
                     _ = prefetchTask.ContinueWith(t =>
                     {
                         if (t.IsCanceled || t.IsFaulted) return;
-                        if (token.IsCancellationRequested) return;
-                        if (!ReferenceEquals(_progressUI, progressRef)) return;
+                        if (token.IsCancellationRequested || _isDisposed || SVNLogBridge.IsShuttingDown) return;
+                        if (!ReferenceEquals(_progressUI, progressInstance)) return;
 
                         var result = t.Result;
                         if (result.totalFiles > 0 && result.totalBytes > 0)
                         {
-                            progressRef.SetTotal(result.totalFiles, result.totalBytes, result.sizes);
-                            SVNLogBridge.LogLine(
-                                "<color=#4FC3F7>[SVN Repair]</color> Progress bar switched to byte-weighted % mode.");
+                            PostToMainThread(() =>
+                            {
+                                if (_isDisposed || SVNLogBridge.IsShuttingDown) return;
+                                if (!ReferenceEquals(_progressUI, progressInstance)) return;
+                                progressInstance.SetTotal(result.totalFiles, result.totalBytes, result.sizes);
+                                SVNLogBridge.LogLine(
+                                    "<color=#4FC3F7>[SVN Repair]</color> Progress bar switched to byte-weighted % mode.");
+                            });
                         }
                     }, TaskScheduler.Default);
                 }
 
-                var checkoutArgs = $"checkout \"{url}\" \".\" --force --non-interactive --trust-server-cert";
+                string safeUrl = SVNShared.EscapeSvnArg(url);
+                var checkoutArgs = $"checkout \"{safeUrl}\" \".\" --force --non-interactive --trust-server-cert";
                 checkoutStarted = true;
                 SVNLogBridge.LogToOutput("<color=yellow>[SVN]</color> Force Repair checkout started.");
 
@@ -243,9 +243,6 @@ namespace SVN.Core
             }
         }
 
-        // ===================================================================
-        //  STEP SUMMARY HELPERS — akumulacja kroków żeby Step 1/3 nie znikał.
-        // ===================================================================
         private void PostStep(string line)
         {
             string snapshot;
@@ -257,9 +254,6 @@ namespace SVN.Core
             PostRepairStatus(snapshot);
         }
 
-        // ===================================================================
-        //  STEP 1/3 — PRE-REPAIR SNAPSHOT
-        // ===================================================================
         private async Task<SnapshotPreRepairOutcome> TryCreatePreRepairSnapshotAsync(CancellationToken repairToken)
         {
             var snapshotModule = svnManager?.GetModule<SVNSnapshot>();
@@ -306,7 +300,7 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogErrorToOutput($"[SVN Repair] Pre-repair snapshot failed: {ex.Message}");
+                SVNLogBridge.LogErrorToOutput($"[SVN Repair] Pre-repair snapshot failed: {EscapeRichText(ex.Message)}");
                 LogRepairConsole($"<color=#FF8800>[SVN Repair]</color> Snapshot failed: {EscapeRichText(ex.Message)}\n");
                 return SnapshotPreRepairOutcome.Failed;
             }
@@ -349,18 +343,13 @@ namespace SVN.Core
             {
                 cts = _repairCTS;
                 _repairCTS = null;
+                _repairRunning = false;
             }
 
             if (cts != null)
-            {
-                try { cts.Cancel(); }
-                catch (ObjectDisposedException) { }
+                SVNShared.CancelAndDisposeLater(cts);
 
-                _ = Task.Delay(1000).ContinueWith(_ =>
-                {
-                    try { cts.Dispose(); } catch { }
-                });
-            }
+            GC.SuppressFinalize(this);
         }
 
         private bool TryBeginRepair(out CancellationTokenSource cts)
@@ -379,8 +368,24 @@ namespace SVN.Core
 
         private void EndRepair(CancellationTokenSource currentCts)
         {
-            lock (_repairSync) { if (ReferenceEquals(_repairCTS, currentCts)) { _repairCTS = null; _repairRunning = false; } }
-            _ = Task.Delay(1000).ContinueWith(_ => { try { currentCts.Dispose(); } catch { } });
+            bool shouldDispose = false;
+            lock (_repairSync)
+            {
+                if (ReferenceEquals(_repairCTS, currentCts))
+                {
+                    _repairCTS = null;
+                    _repairRunning = false;
+                    shouldDispose = true;
+                }
+            }
+
+            if (shouldDispose && currentCts != null)
+            {
+                _ = Task.Delay(1000).ContinueWith(_ =>
+                {
+                    try { currentCts.Dispose(); } catch { }
+                });
+            }
         }
 
         private async Task<(int totalFiles, long totalBytes, Dictionary<string, long> sizes)>
@@ -443,7 +448,7 @@ namespace SVN.Core
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                SVNLogBridge.LogWarning($"[SVN Repair] Size prefetch failed (indeterminate mode): {ex.Message}");
+                SVNLogBridge.LogWarning($"[SVN Repair] Size prefetch failed (indeterminate mode): {EscapeRichText(ex.Message)}");
                 return (0, 0, null);
             }
         }
@@ -457,7 +462,7 @@ namespace SVN.Core
                 return !Directory.Exists(svnDir);
             }
             catch (OperationCanceledException) { throw; }
-            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN] Failed to delete .svn: {ex.Message}"); return false; }
+            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN] Failed to delete .svn: {EscapeRichText(ex.Message)}"); return false; }
         }
 
         private static void DeleteDirectorySecured(string targetDir, CancellationToken token)
@@ -511,7 +516,7 @@ namespace SVN.Core
                 int previewLen = Math.Min(60, n.Length);
                 SVNLogBridge.LogLine(
                     $"<color={SVNColors.Dim}>[Repair Debug] checkout line #{dbg}: " +
-                    $"'{n.Substring(0, previewLen)}' (len={n.Length})</color>");
+                    $"'{EscapeRichText(n.Substring(0, previewLen))}' (len={n.Length})</color>");
             }
 
             if (_progressUI != null && n.Length >= 3)
@@ -551,7 +556,7 @@ namespace SVN.Core
                 return !string.IsNullOrWhiteSpace(output) && long.TryParse(output.Trim(), out _);
             }
             catch (OperationCanceledException) { throw; }
-            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] Health check failed: {ex.Message}"); return false; }
+            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] Health check failed: {EscapeRichText(ex.Message)}"); return false; }
         }
 
         private async Task<bool> TryVerifyWorkingCopyHealthyWithoutCancellationAsync()
@@ -582,7 +587,7 @@ namespace SVN.Core
                 string currentNorm = (svnManager.WorkingDir ?? "").Replace('\\', '/').TrimEnd('/');
                 if (!string.Equals(newWorkingDir, currentNorm, StringComparison.OrdinalIgnoreCase))
                 {
-                    SVNLogBridge.LogToOutput($"<color=yellow>[SVN Repair]</color> Working directory switched to repaired copy: {newWorkingDir}</color>");
+                    SVNLogBridge.LogToOutput($"<color=yellow>[SVN Repair]</color> Working directory switched to repaired copy: {EscapeRichText(newWorkingDir)}");
                     svnManager.WorkingDir = newWorkingDir;
                 }
                 if (!string.IsNullOrWhiteSpace(repairedUrl))
@@ -623,7 +628,7 @@ namespace SVN.Core
                 }
                 catch (Exception ex)
                 {
-                    SVNLogBridge.LogErrorToOutput($"[SVN Repair] Project registration failed: {ex.Message}");
+                    SVNLogBridge.LogErrorToOutput($"[SVN Repair] Project registration failed: {EscapeRichText(ex.Message)}");
                 }
 
                 string urlSnapshot = repairedUrl;
@@ -631,6 +636,7 @@ namespace SVN.Core
                 string keySnapshot = repairedKey;
                 UnityMainThreadDispatcher.Enqueue(() =>
                 {
+                    if (_isDisposed || SVNLogBridge.IsShuttingDown) return;
                     try
                     {
                         svnManager.SynchronizeConnectionSettings(
@@ -641,7 +647,7 @@ namespace SVN.Core
                     }
                     catch (Exception ex)
                     {
-                        SVNLogBridge.LogErrorToOutput($"[SVN Repair] UI sync failed: {ex.Message}");
+                        SVNLogBridge.LogErrorToOutput($"[SVN Repair] UI sync failed: {EscapeRichText(ex.Message)}");
                     }
                 });
             }
@@ -664,14 +670,14 @@ namespace SVN.Core
                 }
             }
             catch (OperationCanceledException) { throw; }
-            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] svn info failed: {ex.Message}"); }
+            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] svn info failed: {EscapeRichText(ex.Message)}"); }
 
             token.ThrowIfCancellationRequested();
             if (!healthy) throw new InvalidOperationException("Working copy verification failed after repair.");
 
             try { statusOutput = await SvnRunner.RunAsync("status --no-ignore", fullPath, false, token).ConfigureAwait(false); }
             catch (OperationCanceledException) { throw; }
-            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] status failed: {ex.Message}"); }
+            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] status failed: {EscapeRichText(ex.Message)}"); }
 
             int modifiedFiles = 0;
             if (!string.IsNullOrWhiteSpace(statusOutput))
@@ -702,7 +708,7 @@ namespace SVN.Core
                     }
                 }
                 catch (OperationCanceledException) { throw; }
-                catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] log failed: {ex.Message}"); }
+                catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] log failed: {EscapeRichText(ex.Message)}"); }
             }
             token.ThrowIfCancellationRequested();
 
@@ -710,7 +716,7 @@ namespace SVN.Core
             {
                 try { statusModule.ClearSVNTreeView(); statusModule.ClearCurrentData(); await statusModule.RefreshModifiedInternal().ConfigureAwait(false); }
                 catch (OperationCanceledException) { throw; }
-                catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] status module refresh failed: {ex.Message}"); }
+                catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] status module refresh failed: {EscapeRichText(ex.Message)}"); }
             }
             token.ThrowIfCancellationRequested();
 
@@ -730,7 +736,7 @@ namespace SVN.Core
                     PostToMainThread(() => { try { _ = svnBar.ShowProjectInfo(proj, fullPath, forceOutdatedCheck: true, isRefreshing: false); } catch (Exception ex) { SVNLogBridge.LogException(ex); } });
                 }
                 catch (OperationCanceledException) { throw; }
-                catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] bar update failed: {ex.Message}"); }
+                catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] bar update failed: {EscapeRichText(ex.Message)}"); }
             }
 
             var report = new StringBuilder()
@@ -769,6 +775,7 @@ namespace SVN.Core
 
                 PostToMainThread(() =>
                 {
+                    if (_isDisposed || SVNLogBridge.IsShuttingDown) return;
                     try
                     {
                         svnUI?.ShowNotificationWithTimer(
@@ -845,7 +852,7 @@ namespace SVN.Core
                 svc.IsPaused = isPaused;
                 if (cancelCurrent) svc.CancelCurrentCheck();
             }
-            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] Polling change failed: {ex.Message}"); }
+            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] Polling change failed: {EscapeRichText(ex.Message)}"); }
         }
 
         private void ResetAndResumePolling()
@@ -857,15 +864,41 @@ namespace SVN.Core
                 svc.ResetRevisionTracking();
                 svc.IsPaused = false;
             }
-            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] Polling resume failed: {ex.Message}"); }
+            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Repair] Polling resume failed: {EscapeRichText(ex.Message)}"); }
         }
 
-        private void PostRepairStatus(string msg) => PostToMainThread(() => { if (_isDisposed || svnUI?.CheckoutStatusInfoText == null) return; SVNLogBridge.UpdateUIField(svnUI.CheckoutStatusInfoText, msg, "SVN"); try { Canvas.ForceUpdateCanvases(); } catch { } });
+        private void PostRepairStatus(string msg) => PostToMainThread(() =>
+        {
+            if (_isDisposed || SVNLogBridge.IsShuttingDown || svnUI?.CheckoutStatusInfoText == null) return;
+            SVNLogBridge.UpdateUIField(svnUI.CheckoutStatusInfoText, msg, "SVN");
+            try { Canvas.ForceUpdateCanvases(); } catch { }
+        });
 
-        private void LogRepairConsole(string msg) => PostToMainThread(() => { try { SVNLogBridge.LogCheckoutConsole(msg); } catch (Exception ex) { SVNLogBridge.LogException(ex); } });
+        private void LogRepairConsole(string msg) => PostToMainThread(() =>
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
+            try { SVNLogBridge.LogCheckoutConsole(msg); }
+            catch (Exception ex) { SVNLogBridge.LogException(ex); }
+        });
 
-        private void ShowErrorSafe(string msg) => PostToMainThread(() => ShowError(msg));
-        private void SetProcessingState(bool v) => IsProcessing = v;
+        private void ShowErrorSafe(string msg) => PostToMainThread(() =>
+        {
+            if (!_isDisposed && !SVNLogBridge.IsShuttingDown)
+                ShowError(msg);
+        });
+
+        private void SetProcessingState(bool v)
+        {
+            if (v)
+            {
+                Interlocked.Exchange(ref _ownsProcessing, 1);
+                IsProcessing = true;
+            }
+            else if (Interlocked.Exchange(ref _ownsProcessing, 0) == 1)
+            {
+                IsProcessing = false;
+            }
+        }
 
         private void HandleRepairCancellation(bool checkoutStarted)
         {
@@ -888,7 +921,7 @@ namespace SVN.Core
             var message = ex?.Message ?? "Unknown error.";
             PostRepairStatus("<color=#FF4444><b>Force Repair Failed</b></color>\n\n" + EscapeRichText(message) + "\n\n" + (_metadataRemoved ? "<color=#FFAA00><b>WARNING:</b> The old .svn metadata has already been removed. Working copy may be incomplete.</color>" : ""));
             LogRepairConsole("<color=#FF4444>[Force Repair] Failed: " + EscapeRichText(message) + "</color>\n");
-            SVNLogBridge.LogErrorToOutput($"[SVN] Force repair failed: {message}");
+            SVNLogBridge.LogErrorToOutput($"[SVN] Force repair failed: {EscapeRichText(message)}");
 
             _progressUI?.Clear();
         }

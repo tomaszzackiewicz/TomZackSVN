@@ -1,3 +1,4 @@
+using System;
 using System.Collections;
 using UnityEngine;
 using UnityEngine.UI;
@@ -28,32 +29,87 @@ namespace SVN.Core
 
         private SVNUI svnUI;
         private SVNManager svnManager;
+        private Coroutine _prepareRevGraphCoroutine;
+        private bool _isDestroyed;
+
+        private SVNUI GetUi() => svnUI != null ? svnUI : (svnUI = SVNUI.Instance);
+        private SVNManager GetManager() => svnManager != null ? svnManager : (svnManager = SVNManager.Instance);
+
+        private void Awake()
+        {
+            _isDestroyed = false;
+            svnUI = SVNUI.Instance;
+            svnManager = SVNManager.Instance;
+        }
+
+        private void OnEnable()
+        {
+            _isDestroyed = false;
+        }
+
+        private void OnDisable()
+        {
+            StopPrepareRevGraphCoroutine();
+        }
+
+        private void OnDestroy()
+        {
+            _isDestroyed = true;
+            StopPrepareRevGraphCoroutine();
+        }
 
         private void Start()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
+
             svnUI = SVNUI.Instance;
             svnManager = SVNManager.Instance;
 
             ResetAllPanels();
-            StartCoroutine(PrepareRevGraphOnStart());
+
+            if (isActiveAndEnabled && revGraphPanel != null)
+            {
+                StopPrepareRevGraphCoroutine();
+                _prepareRevGraphCoroutine = StartCoroutine(PrepareRevGraphOnStart());
+            }
+        }
+
+        private void StopPrepareRevGraphCoroutine()
+        {
+            if (_prepareRevGraphCoroutine == null)
+                return;
+
+            try { StopCoroutine(_prepareRevGraphCoroutine); }
+            catch { }
+            finally { _prepareRevGraphCoroutine = null; }
         }
 
         private IEnumerator PrepareRevGraphOnStart()
         {
             yield return null;
-            yield return null;
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown || revGraphPanel == null)
+            {
+                _prepareRevGraphCoroutine = null;
+                yield break;
+            }
 
-            if (revGraphPanel == null) yield break;
+            yield return null;
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown || revGraphPanel == null)
+            {
+                _prepareRevGraphCoroutine = null;
+                yield break;
+            }
 
             bool wasActive = revGraphPanel.activeSelf;
-            revGraphPanel.SetActive(true);
+            SetPanelActive(revGraphPanel, true);
 
-            Canvas.ForceUpdateCanvases();
-            var rt = revGraphPanel.GetComponent<RectTransform>();
-            if (rt != null)
-                LayoutRebuilder.ForceRebuildLayoutImmediate(rt);
+            ForceRebuildLayout(revGraphPanel);
 
-            revGraphPanel.SetActive(wasActive);
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown && revGraphPanel != null)
+                SetPanelActive(revGraphPanel, wasActive);
+
+            _prepareRevGraphCoroutine = null;
         }
 
         private void ResetAllPanels()
@@ -79,20 +135,36 @@ namespace SVN.Core
             Button_CloseSnapshot();
         }
 
+        private static void SetPanelActive(GameObject panel, bool active)
+        {
+            if (panel != null && panel.activeSelf != active)
+                panel.SetActive(active);
+        }
+
+        private static void ForceRebuildLayout(GameObject panel)
+        {
+            if (panel == null)
+                return;
+
+            Canvas.ForceUpdateCanvases();
+            RectTransform rt = panel.GetComponent<RectTransform>();
+            if (rt != null)
+                LayoutRebuilder.ForceRebuildLayoutImmediate(rt);
+        }
+
         // ============================================================
         //  SNAPSHOT
         // ============================================================
         public void Button_OpenSnapshot()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (snapshotPanel != null)
-                snapshotPanel.SetActive(true);
+            SetPanelActive(snapshotPanel, true);
         }
 
         public void Button_CloseSnapshot()
         {
-            if (snapshotPanel != null)
-                snapshotPanel.SetActive(false);
+            SetPanelActive(snapshotPanel, false);
         }
 
         // ============================================================
@@ -100,22 +172,18 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenRevGraph()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
 
             if (revGraphPanel == null) return;
 
-            revGraphPanel.SetActive(true);
-
-            Canvas.ForceUpdateCanvases();
-            var rt = revGraphPanel.GetComponent<RectTransform>();
-            if (rt != null)
-                LayoutRebuilder.ForceRebuildLayoutImmediate(rt);
+            SetPanelActive(revGraphPanel, true);
+            ForceRebuildLayout(revGraphPanel);
         }
 
         public void Button_CloseRevGraph()
         {
-            if (revGraphPanel != null)
-                revGraphPanel.SetActive(false);
+            SetPanelActive(revGraphPanel, false);
         }
 
         // ============================================================
@@ -123,14 +191,14 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenHelp()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (helpPanel != null) helpPanel.SetActive(true);
+            SetPanelActive(helpPanel, true);
         }
 
         public void Button_CloseHelp()
         {
-            if (helpPanel != null)
-                helpPanel.SetActive(false);
+            SetPanelActive(helpPanel, false);
         }
 
         // ============================================================
@@ -138,18 +206,20 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenResolve()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
+
             if (resolvePanel != null)
             {
-                resolvePanel.SetActive(true);
-                SVNManager.Instance?.GetModule<SVNResolve>()?.AutoRefreshConflictList();
+                SetPanelActive(resolvePanel, true);
+                try { GetManager()?.GetModule<SVNResolve>()?.AutoRefreshConflictList(); }
+                catch (Exception ex) { LogExceptionSafe(ex); }
             }
         }
 
         public void Button_CloseResolve()
         {
-            if (resolvePanel != null)
-                resolvePanel.SetActive(false);
+            SetPanelActive(resolvePanel, false);
         }
 
         // ============================================================
@@ -157,14 +227,14 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenSettings()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (settingsPanel != null) settingsPanel.SetActive(true);
+            SetPanelActive(settingsPanel, true);
         }
 
         public void Button_CloseSettings()
         {
-            if (settingsPanel != null)
-                settingsPanel.SetActive(false);
+            SetPanelActive(settingsPanel, false);
         }
 
         // ============================================================
@@ -172,14 +242,14 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenBranch()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (branchPanel != null) branchPanel.SetActive(true);
+            SetPanelActive(branchPanel, true);
         }
 
         public void Button_CloseBranch()
         {
-            if (branchPanel != null)
-                branchPanel.SetActive(false);
+            SetPanelActive(branchPanel, false);
         }
 
         // ============================================================
@@ -187,14 +257,14 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenMerge()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (mergePanel != null) mergePanel.SetActive(true);
+            SetPanelActive(mergePanel, true);
         }
 
         public void Button_CloseMerge()
         {
-            if (mergePanel != null)
-                mergePanel.SetActive(false);
+            SetPanelActive(mergePanel, false);
         }
 
         // ============================================================
@@ -202,22 +272,25 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenCommit()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (commitPanel != null) commitPanel.SetActive(true);
-            svnManager?.GetModule<SVNStatus>()?.ShowOnlyModified();
+
+            if (commitPanel != null)
+            {
+                SetPanelActive(commitPanel, true);
+                try { GetManager()?.GetModule<SVNStatus>()?.ShowOnlyModified(); }
+                catch (Exception ex) { LogExceptionSafe(ex); }
+            }
         }
 
         public void Button_CloseCommit()
         {
-            if (commitPanel != null)
-                commitPanel.SetActive(false);
+            SetPanelActive(commitPanel, false);
 
-            // === FIX Ś1: zwykłe czyszczenie .text (jesteśmy na main — klik przycisku);
-            // UpdateUIField z "" robiło Task.Run(logowania pustego stringu + dispatchera).
-            if (svnUI != null && svnUI.CommitConsoleContent != null)
-            {
-                svnUI.CommitConsoleContent.text = "";
-            }
+            // Zwykłe czyszczenie .text na wątku głównym bez kolejkowania przez Task/dispatcher.
+            SVNUI ui = GetUi();
+            if (ui != null && ui.CommitConsoleContent != null)
+                ui.CommitConsoleContent.text = string.Empty;
         }
 
         // ============================================================
@@ -225,14 +298,14 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenCheckout()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (checkoutPanel != null) checkoutPanel.SetActive(true);
+            SetPanelActive(checkoutPanel, true);
         }
 
         public void Button_CloseCheckout()
         {
-            if (checkoutPanel != null)
-                checkoutPanel.SetActive(false);
+            SetPanelActive(checkoutPanel, false);
         }
 
         // ============================================================
@@ -240,51 +313,46 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenLoad()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (loadPanel != null) loadPanel.SetActive(true);
+            SetPanelActive(loadPanel, true);
         }
 
         public void Button_CloseLoad()
         {
-            if (loadPanel != null)
-                loadPanel.SetActive(false);
+            SetPanelActive(loadPanel, false);
         }
 
         // ============================================================
         //  PROJECT SELECTION
         // ============================================================
-        // === FIX K1: (1) svnManager NULL-safe (pole z Start() — klik może przyjść
-        // wcześniej lub obiekt bywa włączany dynamicznie); (2) JEDNO źródło prawdy —
-        // lokalne pole [SerializeField]; property managera tylko jako fallback,
-        // gdy pole niepodpięte; (3) RefreshList tylko na istniejącym komponencie.
         public void Button_OpenProjectSelection()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
 
-            var manager = svnManager ?? SVNManager.Instance;
+            SVNManager manager = GetManager();
             var panelComponent = manager != null ? manager.ProjectSelectionPanel : null;
 
-            // Priorytet: lokalne pole; fallback: panel z managera.
             GameObject panelObject = projectSelectionPanel;
             if (panelObject == null && panelComponent != null)
                 panelObject = panelComponent.gameObject;
 
-            if (panelObject != null)
-                panelObject.SetActive(true);
+            SetPanelActive(panelObject, true);
 
-            panelComponent?.RefreshList();
+            try { panelComponent?.RefreshList(); }
+            catch (Exception ex) { LogExceptionSafe(ex); }
         }
 
         public void Button_CloseProjectSelection()
         {
-            // === FIX K1: zamykamy to samo, co otwieramy (jedno źródło prawdy).
-            var manager = svnManager ?? SVNManager.Instance;
+            SVNManager manager = GetManager();
             var panelComponent = manager != null ? manager.ProjectSelectionPanel : null;
 
             if (projectSelectionPanel != null)
-                projectSelectionPanel.SetActive(false);
+                SetPanelActive(projectSelectionPanel, false);
             else if (panelComponent != null)
-                panelComponent.gameObject.SetActive(false);
+                SetPanelActive(panelComponent.gameObject, false);
         }
 
         // ============================================================
@@ -292,14 +360,14 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenIgnored()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (ignoredPanel != null) ignoredPanel.SetActive(true);
+            SetPanelActive(ignoredPanel, true);
         }
 
         public void Button_CloseIgnored()
         {
-            if (ignoredPanel != null)
-                ignoredPanel.SetActive(false);
+            SetPanelActive(ignoredPanel, false);
         }
 
         // ============================================================
@@ -307,18 +375,20 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenShelve()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
+
             if (shelvePanel != null)
             {
-                shelvePanel.SetActive(true);
-                (svnManager ?? SVNManager.Instance)?.GetModule<SVNShelve>()?.RefreshShelvesUI();
+                SetPanelActive(shelvePanel, true);
+                try { GetManager()?.GetModule<SVNShelve>()?.RefreshShelvesUI(); }
+                catch (Exception ex) { LogExceptionSafe(ex); }
             }
         }
 
         public void Button_CloseShelve()
         {
-            if (shelvePanel != null)
-                shelvePanel.SetActive(false);
+            SetPanelActive(shelvePanel, false);
         }
 
         // ============================================================
@@ -326,14 +396,14 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenSteal()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (stealPanel != null) stealPanel.SetActive(true);
+            SetPanelActive(stealPanel, true);
         }
 
         public void Button_CloseSteal()
         {
-            if (stealPanel != null)
-                stealPanel.SetActive(false);
+            SetPanelActive(stealPanel, false);
         }
 
         // ============================================================
@@ -341,14 +411,14 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenDiff()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (diffPanel != null) diffPanel.SetActive(true);
+            SetPanelActive(diffPanel, true);
         }
 
         public void Button_CloseDiff()
         {
-            if (diffPanel != null)
-                diffPanel.SetActive(false);
+            SetPanelActive(diffPanel, false);
         }
 
         // ============================================================
@@ -356,14 +426,14 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenBlame()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (blamePanel != null) blamePanel.SetActive(true);
+            SetPanelActive(blamePanel, true);
         }
 
         public void Button_CloseBlame()
         {
-            if (blamePanel != null)
-                blamePanel.SetActive(false);
+            SetPanelActive(blamePanel, false);
         }
 
         // ============================================================
@@ -371,14 +441,14 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenClean()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (cleanPanel != null) cleanPanel.SetActive(true);
+            SetPanelActive(cleanPanel, true);
         }
 
         public void Button_CloseClean()
         {
-            if (cleanPanel != null)
-                cleanPanel.SetActive(false);
+            SetPanelActive(cleanPanel, false);
         }
 
         // ============================================================
@@ -386,14 +456,14 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenLock()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (lockPanel != null) lockPanel.SetActive(true);
+            SetPanelActive(lockPanel, true);
         }
 
         public void Button_CloseLock()
         {
-            if (lockPanel != null)
-                lockPanel.SetActive(false);
+            SetPanelActive(lockPanel, false);
         }
 
         // ============================================================
@@ -401,14 +471,14 @@ namespace SVN.Core
         // ============================================================
         public void Button_OpenRevision()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             ResetAllPanels();
-            if (revisionPanel != null) revisionPanel.SetActive(true);
+            SetPanelActive(revisionPanel, true);
         }
 
         public void Button_CloseRevision()
         {
-            if (revisionPanel != null)
-                revisionPanel.SetActive(false);
+            SetPanelActive(revisionPanel, false);
         }
 
         // ============================================================
@@ -416,11 +486,23 @@ namespace SVN.Core
         // ============================================================
         public void Button_Exit()
         {
+            try { SvnProcessTracker.KillAll(); }
+            catch { }
+
 #if UNITY_EDITOR
             UnityEditor.EditorApplication.isPlaying = false;
 #else
             Application.Quit();
 #endif
+        }
+
+        private static void LogExceptionSafe(Exception ex)
+        {
+            if (SVNLogBridge.IsShuttingDown || ex == null)
+                return;
+
+            try { SVNLogBridge.LogException(ex); }
+            catch { }
         }
     }
 }

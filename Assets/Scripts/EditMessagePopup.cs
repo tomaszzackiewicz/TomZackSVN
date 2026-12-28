@@ -5,181 +5,210 @@ using System.Threading;
 using System.Threading.Tasks;
 using TMPro;
 using UnityEngine;
+using UnityEngine.Events;
 using SVN.Core;
 
-public class EditMessagePopup : MonoBehaviour
+namespace SVN.Core
 {
-    public static EditMessagePopup Instance { get; private set; }
-
-    public TMP_InputField inputField;
-    public TextMeshProUGUI titleText;
-
-    private long currentRevision;
-    private SVNManager currentManager;
-    private Action<string> onSuccess;
-
-    private int _saveInProgress;
-    private CancellationTokenSource _saveCts;
-
-    // === FIX (listener leak): trzymaj delegat w polu, żeby móc go usunąć.
-    private UnityEngine.Events.UnityAction<string> _onSubmitHandler;
-
-    private void Awake()
+    public class EditMessagePopup : MonoBehaviour
     {
-        Instance = this;
-        gameObject.SetActive(false);
-    }
+        public static EditMessagePopup Instance { get; private set; }
 
-    private void Start()
-    {
-        if (inputField == null) return;
+        [SerializeField] private TMP_InputField inputField;
+        [SerializeField] private TextMeshProUGUI titleText;
 
-        // === FIX (listener leak): jednorazowe podpięcie w Start, usunięcie w
-        // OnDestroy. Wcześniej lambda w AddListener zostawała na zawsze i przy
-        // re-instancjonowaniu popupu (change scene / reload) odpalała się 2x.
-        _onSubmitHandler = _ => SaveAndClose();
-        inputField.onSubmit.RemoveListener(_onSubmitHandler);
-        inputField.onSubmit.AddListener(_onSubmitHandler);
-    }
+        private long currentRevision;
+        private SVNManager currentManager;
+        private Action<string> onSuccess;
 
-    private void OnDestroy()
-    {
-        if (Instance == this)
-            Instance = null;
+        private int _saveInProgress;
+        private int _isDestroyed;
+        private CancellationTokenSource _saveCts;
+        private UnityAction<string> _onSubmitHandler;
 
-        if (inputField != null && _onSubmitHandler != null)
-            inputField.onSubmit.RemoveListener(_onSubmitHandler);
-
-        _saveCts?.Cancel();
-    }
-
-    public static void Show(long revision, string currentMessage, SVNManager manager, Action<string> onEdited)
-    {
-        if (Instance == null)
+        private void Awake()
         {
-            SVNLogBridge.LogError("EditMessagePopup not in scene!");
-            return;
-        }
-
-        Instance.currentRevision = revision;
-        Instance.currentManager = manager;
-        Instance.onSuccess = onEdited;
-        Instance.inputField.text = currentMessage;
-        Instance.titleText.text = $"Edit message for r{revision} and press Enter";
-        Instance.gameObject.SetActive(true);
-
-        Instance.inputField.Select();
-        Instance.inputField.ActivateInputField();
-    }
-
-    private async void SaveAndClose()
-    {
-        // === FIX K2: pojedynczość operacji.
-        if (Interlocked.Exchange(ref _saveInProgress, 1) == 1) return;
-
-        // === FIX (NRE): Show() może nie zostać wywołane (ktoś otworzył popup
-        // z innego miejsca) — bez tego GetRepoUrlAsync rzuca NRE w głębi.
-        if (currentManager == null)
-        {
-            SVNLogBridge.LogError("[EditMessagePopup] Manager not set — cannot save.");
-            Interlocked.Exchange(ref _saveInProgress, 0);
-            return;
-        }
-
-        var cts = new CancellationTokenSource();
-        _saveCts = cts;
-        var token = cts.Token;
-
-        bool succeeded = false;
-        string newMessage = null;
-        Action<string> callbackToFire = null;
-
-        try
-        {
-            newMessage = inputField.text.Trim();
-            if (string.IsNullOrEmpty(newMessage)) return;
-
-            // === FIX K1: sanityzacja — control chars (poza tabem) odrzucone;
-            // reszta idzie bezpiecznie przez -F (plik), nie przez argument.
-            foreach (char c in newMessage)
+            if (Instance != null && Instance != this)
             {
-                if (char.IsControl(c) && c != '\t')
-                {
-                    SVNLogBridge.LogError("Message contains illegal control characters.");
-                    return;
-                }
+                Destroy(gameObject);
+                return;
             }
 
-            string repoUrl = await SvnRunner.GetRepoUrlAsync(currentManager.WorkingDir, token);
-            token.ThrowIfCancellationRequested();
+            Instance = this;
+            Volatile.Write(ref _isDestroyed, 0);
+            gameObject.SetActive(false);
+        }
 
-            // === FIX K1: treść przez plik (-F) — cudzysłowy/newline w wiadomości
-            // są bezpieczne; wcześniej '{newMessage}' w komendzie rozrywało
-            // argument przy '"' i newline (command injection / parsowanie śmieci).
-            string msgFile = Path.Combine(Path.GetTempPath(), $"svn_propmsg_{Guid.NewGuid():N}.txt");
+        private void Start()
+        {
+            if (inputField == null) return;
+
+            _onSubmitHandler = _ => SaveAndClose();
+            inputField.onSubmit.RemoveListener(_onSubmitHandler);
+            inputField.onSubmit.AddListener(_onSubmitHandler);
+        }
+
+        private void OnDestroy()
+        {
+            Volatile.Write(ref _isDestroyed, 1);
+
+            if (Instance == this)
+                Instance = null;
+
+            if (inputField != null && _onSubmitHandler != null)
+                inputField.onSubmit.RemoveListener(_onSubmitHandler);
+
+            ScheduleCancelAndDispose(Interlocked.Exchange(ref _saveCts, null));
+        }
+
+        public static void Show(long revision, string currentMessage, SVNManager manager, Action<string> onEdited)
+        {
+            if (Instance == null || Volatile.Read(ref Instance._isDestroyed) == 1 || SVNLogBridge.IsShuttingDown)
+            {
+                LogErrorSafe("EditMessagePopup not in scene!");
+                return;
+            }
+
+            Instance.currentRevision = revision;
+            Instance.currentManager = manager;
+            Instance.onSuccess = onEdited;
+
+            if (Instance.inputField != null)
+                Instance.inputField.SetTextWithoutNotify(currentMessage ?? string.Empty);
+
+            if (Instance.titleText != null)
+                Instance.titleText.text = $"Edit message for r{revision} and press Enter";
+
+            Instance.gameObject.SetActive(true);
+
+            if (Instance.inputField != null)
+            {
+                Instance.inputField.Select();
+                Instance.inputField.ActivateInputField();
+            }
+        }
+
+        private async void SaveAndClose()
+        {
+            if (Volatile.Read(ref _isDestroyed) == 1 || SVNLogBridge.IsShuttingDown) return;
+            if (Interlocked.Exchange(ref _saveInProgress, 1) == 1) return;
+
+            var localCts = new CancellationTokenSource();
+            ScheduleCancelAndDispose(Interlocked.Exchange(ref _saveCts, localCts));
+            CancellationToken token = localCts.Token;
+
+            bool succeeded = false;
+            string newMessage = null;
+            Action<string> callbackToFire = null;
+
             try
             {
-                await File.WriteAllTextAsync(msgFile, newMessage, new UTF8Encoding(false), token);
+                if (currentManager == null || string.IsNullOrWhiteSpace(currentManager.WorkingDir))
+                {
+                    LogErrorSafe("[EditMessagePopup] Manager or working directory not set — cannot save.");
+                    return;
+                }
 
-                string args = $"propset --revprop -r {currentRevision} svn:log -F \"{msgFile}\" \"{repoUrl}\"";
-                await SvnRunner.RunAsync(args, currentManager.WorkingDir, true, token);
+                newMessage = inputField != null ? inputField.text.Trim() : string.Empty;
+                if (string.IsNullOrEmpty(newMessage)) return;
+
+                for (int i = 0; i < newMessage.Length; i++)
+                {
+                    char c = newMessage[i];
+                    if (char.IsControl(c) && c != '\t')
+                    {
+                        LogErrorSafe("Message contains illegal control characters.");
+                        return;
+                    }
+                }
+
+                string repoUrl = await SvnRunner.GetRepoUrlAsync(currentManager.WorkingDir, token).ConfigureAwait(true);
+                token.ThrowIfCancellationRequested();
+
+                if (string.IsNullOrWhiteSpace(repoUrl))
+                {
+                    LogErrorSafe("[EditMessagePopup] Could not resolve repository URL.");
+                    return;
+                }
+
+                string msgFile = Path.Combine(Path.GetTempPath(), $"svn_propmsg_{Guid.NewGuid():N}.txt");
+                try
+                {
+                    await File.WriteAllTextAsync(msgFile, newMessage, new UTF8Encoding(false), token).ConfigureAwait(true);
+                    token.ThrowIfCancellationRequested();
+
+                    string args = $"propset --revprop -r {currentRevision} svn:log -F \"{msgFile}\" \"{repoUrl}\"";
+                    await SvnRunner.RunAsync(args, currentManager.WorkingDir, true, token).ConfigureAwait(true);
+                }
+                finally
+                {
+                    try { if (File.Exists(msgFile)) File.Delete(msgFile); } catch { }
+                }
+
+                succeeded = true;
+                callbackToFire = onSuccess;
+            }
+            catch (OperationCanceledException)
+            {
+                // Zamknięto lub anulowano popup w trakcie — cicho.
+            }
+            catch (Exception ex)
+            {
+                string msg = ex.Message ?? string.Empty;
+                if (msg.Contains("E175008") || msg.Contains("pre-revprop-change", StringComparison.OrdinalIgnoreCase))
+                    LogErrorSafe("Server does not allow editing revision properties (pre-revprop-change hook). Ask your SVN admin.");
+                else
+                    LogErrorSafe("Failed to edit log: " + msg);
             }
             finally
             {
-                try { if (File.Exists(msgFile)) File.Delete(msgFile); } catch { }
+                Interlocked.CompareExchange(ref _saveCts, null, localCts);
+                ScheduleCancelAndDispose(localCts);
+                Volatile.Write(ref _saveInProgress, 0);
             }
 
-            // Brak wyjątku = sukces.
-            succeeded = true;
-            callbackToFire = onSuccess;
-        }
-        catch (OperationCanceledException)
-        {
-            // zamknięto popup/obiekt w trakcie — cicho.
-        }
-        catch (Exception ex)
-        {
-            // === FIX Ś2: czytelny komunikat dla najczęstszej przyczyny porażki.
-            string msg = ex.Message ?? "";
-            if (msg.Contains("E175008") || msg.Contains("pre-revprop-change", StringComparison.OrdinalIgnoreCase))
-                SVNLogBridge.LogError("Server does not allow editing revision properties (pre-revprop-change hook). Ask your SVN admin.");
-            else
-                SVNLogBridge.LogError("Failed to edit log: " + msg);
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _saveInProgress, 0);
-            _ = Task.Delay(1000).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
+            if (!succeeded || Volatile.Read(ref _isDestroyed) == 1 || SVNLogBridge.IsShuttingDown)
+                return;
+
+            try
+            {
+                callbackToFire?.Invoke(newMessage);
+            }
+            catch (Exception cbEx)
+            {
+                LogErrorSafe($"[EditMessagePopup] onSuccess threw: {cbEx.Message}");
+            }
+
+            CloseInternal();
         }
 
-        if (!succeeded) return;
-
-        // === FIX (callback w try): callback użytkownika POZA try/catch własnej
-        // operacji. Wyjątek z callbacku (a to kod wołającego) NIE może być
-        // mylony z błędem propset → osobny try/catch i osobny komunikat.
-        try
+        public void Cancel()
         {
-            callbackToFire?.Invoke(newMessage);
-        }
-        catch (Exception cbEx)
-        {
-            SVNLogBridge.LogError($"[EditMessagePopup] onSuccess threw: {cbEx.Message}");
+            ScheduleCancelAndDispose(Interlocked.Exchange(ref _saveCts, null));
+            onSuccess = null;
+            CloseInternal();
         }
 
-        CloseInternal();
-    }
+        private void CloseInternal()
+        {
+            if (this != null)
+                gameObject.SetActive(false);
+        }
 
-    public void Cancel()
-    {
-        // === FIX K2: cancel + czyszczenie callbacku (stara operacja nie odpali
-        // cudzego onSuccess po zamknięciu).
-        _saveCts?.Cancel();
-        onSuccess = null;
-        CloseInternal();
-    }
+        private static void ScheduleCancelAndDispose(CancellationTokenSource cts)
+        {
+            if (cts == null) return;
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+            _ = Task.Delay(1000).ContinueWith(_ =>
+            {
+                try { cts.Dispose(); } catch { }
+            }, TaskScheduler.Default);
+        }
 
-    private void CloseInternal()
-    {
-        gameObject.SetActive(false);
+        private static void LogErrorSafe(string message)
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
+            try { SVNLogBridge.LogError(message); } catch { }
+        }
     }
 }

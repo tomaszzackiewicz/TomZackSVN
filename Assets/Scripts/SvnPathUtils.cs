@@ -1,3 +1,5 @@
+using System;
+using System.Globalization;
 using System.IO;
 
 namespace SVN.Core
@@ -8,28 +10,34 @@ namespace SVN.Core
     /// </summary>
     public static class SvnPathUtils
     {
+        private const long BytesPerKb = 1024L;
+        private const long BytesPerMb = BytesPerKb * 1024L;
+        private const long BytesPerGb = BytesPerMb * 1024L;
+        private const long BytesPerTb = BytesPerGb * 1024L;
+
         /// <summary>
         /// Czy ścieżka leży wewnątrz katalogu administracyjnego SVN (.svn).
         /// Bezpieczniejsze niż Contains(".svn") — nie łapie plików typu "foo.svn".
-        ///
-        /// === FIX (relatywne ścieżki): doklejamy wiodący "/", żeby ".svn/foo"
-        /// (bez wiodącego separatora) też było poprawnie rozpoznane.
         /// </summary>
         public static bool IsInsideSvnAdminDir(string fullPath)
         {
-            if (string.IsNullOrEmpty(fullPath)) return false;
+            if (string.IsNullOrWhiteSpace(fullPath)) return false;
 
-            string n = fullPath.Replace('\\', '/');
-            if (n.Length == 0 || n[0] != '/')
-                n = "/" + n;
+            string normalized = fullPath.Trim().Replace('\\', '/');
+            if (normalized.Length == 0) return false;
+
+            if (normalized[0] != '/')
+                normalized = "/" + normalized;
 
             int idx = 0;
-            while ((idx = n.IndexOf("/.svn", idx, System.StringComparison.OrdinalIgnoreCase)) >= 0)
+            while ((idx = normalized.IndexOf("/.svn", idx, StringComparison.OrdinalIgnoreCase)) >= 0)
             {
                 int end = idx + 5;
-                if (end == n.Length || n[end] == '/') return true;
+                if (end == normalized.Length || normalized[end] == '/')
+                    return true;
                 idx = end;
             }
+
             return false;
         }
 
@@ -40,19 +48,27 @@ namespace SVN.Core
         /// </summary>
         public static string FindWorkingCopyRoot(string path)
         {
-            if (string.IsNullOrEmpty(path)) return null;
+            if (string.IsNullOrWhiteSpace(path)) return null;
+
             try
             {
-                var dir = new DirectoryInfo(Path.GetFullPath(path));
+                string fullPath = Path.GetFullPath(path.Trim());
+                var dir = new DirectoryInfo(fullPath);
+
                 while (dir != null)
                 {
                     if (Directory.Exists(Path.Combine(dir.FullName, ".svn")))
                         return dir.FullName;
+
                     dir = dir.Parent;
                 }
+
                 return null;
             }
-            catch { return null; }
+            catch
+            {
+                return null;
+            }
         }
 
         public static bool IsInsideWorkingCopy(string path) =>
@@ -60,9 +76,22 @@ namespace SVN.Core
 
         public static string FormatBytes(long bytes)
         {
-            double gigabytes = (double)bytes / (1024 * 1024 * 1024);
-            if (gigabytes >= 1.0) return $"{gigabytes:F2} GB";
-            return $"{(double)bytes / (1024 * 1024):F2} MB";
+            if (bytes <= 0L)
+                return "0 B";
+
+            if (bytes < BytesPerKb)
+                return string.Format(CultureInfo.InvariantCulture, "{0} B", bytes);
+
+            if (bytes < BytesPerMb)
+                return string.Format(CultureInfo.InvariantCulture, "{0:F2} KB", (double)bytes / BytesPerKb);
+
+            if (bytes < BytesPerGb)
+                return string.Format(CultureInfo.InvariantCulture, "{0:F2} MB", (double)bytes / BytesPerMb);
+
+            if (bytes < BytesPerTb)
+                return string.Format(CultureInfo.InvariantCulture, "{0:F2} GB", (double)bytes / BytesPerGb);
+
+            return string.Format(CultureInfo.InvariantCulture, "{0:F2} TB", (double)bytes / BytesPerTb);
         }
     }
 }

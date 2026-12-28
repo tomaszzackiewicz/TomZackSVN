@@ -28,25 +28,27 @@ namespace SVN.Core
     /// ReplaceAll → nie czyści cache przy awarii. Callery sprawdzają null.
     ///
     /// === FIX P2: ReadLockComment() przeniesione PRZED pierwszy await
-    /// (LockSingleFileAsync, StealLockAsync) — TMP_InputField.text czyta tylko
-    /// z main thread; po ConfigureAwait(false) kontynuacja mogła być na workerze.
+    /// (LockSingleFileAsync, StealLockAsync, ToggleLockSingleItem) — TMP_InputField.text
+    /// czyta tylko z main thread.
     ///
     /// === FIX P2: IsAlreadyLockedError — usunięte E200009 (illegal target,
-    /// nie "already locked"); dodane W160035 (canonical), E160035, E160037.
+    /// nie "already locked"); dodane W160035, E160035, E160037.
     /// </summary>
     public class SVNLock : SVNBase
     {
         private const int CommandTimeoutSeconds = 30;
 
+        private readonly int _mainThreadId;
         private int _processingFlag;
 
-        // === P1 FIX: shared refresh task (patrz header).
+        // === P1 FIX: shared refresh task.
         private Task<LockRefreshResult> _activeRefreshTask;
         private readonly object _refreshGate = new();
 
         public SVNLock(SVNUI svnUI, SVNManager svnManager)
             : base(svnUI, svnManager)
         {
+            _mainThreadId = Thread.CurrentThread.ManagedThreadId;
         }
 
         // =====================================================================
@@ -89,12 +91,30 @@ namespace SVN.Core
             => await CleanupLocks();
 
         // =====================================================================
-        // UI LOG
+        // UI LOG & MAIN THREAD DISPATCH
         // =====================================================================
+
+        private void PostToMainThread(Action action)
+        {
+            if (action == null || SVNLogBridge.IsShuttingDown)
+                return;
+
+            if (Thread.CurrentThread.ManagedThreadId == _mainThreadId)
+            {
+                action();
+                return;
+            }
+
+            UnityMainThreadDispatcher.Enqueue(() =>
+            {
+                if (!SVNLogBridge.IsShuttingDown)
+                    action();
+            });
+        }
 
         private void LogToLockPanel(string message, bool append = true)
         {
-            UnityMainThreadDispatcher.Enqueue(() =>
+            PostToMainThread(() =>
             {
                 if (svnUI?.LockDisplayArea != null)
                 {
@@ -112,9 +132,13 @@ namespace SVN.Core
 
         private static string SanitizeForLog(string text)
         {
-            if (string.IsNullOrEmpty(text)) return text;
-            return text.Replace("<", "‹").Replace(">", "›");
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            if (text.IndexOf('<') < 0 && text.IndexOf('>') < 0) return text;
+            return text.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
         }
+
+        private static string QuoteArg(string value) =>
+            $"\"{(value ?? "").Replace("\"", "\\\"")}\"";
 
         // =====================================================================
         // PROCESSING GUARD
@@ -139,18 +163,23 @@ namespace SVN.Core
         // LOCK MODIFIED
         // =====================================================================
 
-        public async Task LockModified()
+        public async Task LockModified(CancellationToken token = default)
         {
-            if (!TryEnterProcessing())
+            string root = SvnRunner.ForceCleanPath(svnManager?.WorkingDir);
+            if (string.IsNullOrWhiteSpace(root))
                 return;
 
-            string root = SvnRunner.ForceCleanPath(svnManager.WorkingDir);
+            if (!TryEnterProcessing())
+                return;
 
             LogToLockPanel("<b>[Lock]</b> Scanning for modified files (M)...", append: false);
 
             try
             {
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
                 var statusDict = await SvnRunner.GetFullStatusDictionaryAsync(root, false)
                     .ConfigureAwait(false);
@@ -169,9 +198,7 @@ namespace SVN.Core
                     return;
                 }
 
-                // === FIX P1: GetDetailedLocks może zwrócić null — traktuj jak "nie wiemy"
-                // i nie wykonuj unlock/lock na podstawie fałszywej pustki.
-                var currentServerLocks = await GetDetailedLocks(root).ConfigureAwait(false);
+                var currentServerLocks = await GetDetailedLocks(root, token).ConfigureAwait(false);
                 HashSet<string> alreadyLockedPaths;
                 if (currentServerLocks == null)
                 {
@@ -183,20 +210,20 @@ namespace SVN.Core
                     alreadyLockedPaths = new HashSet<string>(
                         currentServerLocks
                             .Where(l => l != null && !string.IsNullOrWhiteSpace(l.FullPath))
-                            .Select(l => NormalizePath(l.FullPath)),
+                            .Select(l => NormalizePath(l.FullPath, root)),
                         StringComparer.OrdinalIgnoreCase);
                 }
 
                 var filesToLock = modifiedFiles
-                    .Where(f => !alreadyLockedPaths.Contains(NormalizePath(f)))
+                    .Where(f => !alreadyLockedPaths.Contains(NormalizePath(f, root)))
                     .ToList();
 
                 if (filesToLock.Count == 0)
                 {
                     LogToLockPanel("<color=yellow>All modified files are already locked.</color>");
                     SVNStatus.ClearLockCache();
-                    await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                    svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly();
+                    await RefreshLockCacheAsync(true, token).ConfigureAwait(false);
+                    PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
                     return;
                 }
 
@@ -205,11 +232,12 @@ namespace SVN.Core
                 string targetsFile = Path.Combine(Path.GetTempPath(), $"svn_lock_{Guid.NewGuid():N}.txt");
                 try
                 {
-                    await File.WriteAllLinesAsync(targetsFile, filesToLock, new UTF8Encoding(false))
+                    await File.WriteAllLinesAsync(targetsFile, filesToLock, new UTF8Encoding(false), token)
                         .ConfigureAwait(false);
 
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(CommandTimeoutSeconds));
-                    await SvnRunner.RunAsync($"lock --targets \"{targetsFile}\"", root, token: cts.Token)
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    cts.CancelAfter(TimeSpan.FromSeconds(CommandTimeoutSeconds));
+                    await SvnRunner.RunAsync($"lock --targets {QuoteArg(targetsFile)}", root, token: cts.Token)
                         .ConfigureAwait(false);
                 }
                 finally
@@ -219,15 +247,18 @@ namespace SVN.Core
 
                 LogToLockPanel("<color=green>Locking completed successfully.</color>");
 
-                svnManager.DiskChangesDetected = true;
-                SVNStatus.ClearLockCache();
-                await RefreshLockCacheAsync(true).ConfigureAwait(false);
+                if (svnManager != null)
+                {
+                    svnManager.DiskChangesDetected = true;
+                    SVNStatus.ClearLockCache();
+                    await RefreshLockCacheAsync(true, token).ConfigureAwait(false);
 
-                var statusModule = svnManager.GetModule<SVNStatus>();
-                if (statusModule != null)
-                    await statusModule.RefreshAfterAction().ConfigureAwait(false);
+                    var statusModule = svnManager.GetModule<SVNStatus>();
+                    if (statusModule != null)
+                        await statusModule.RefreshAfterAction().ConfigureAwait(false);
 
-                await svnManager.RefreshStatus().ConfigureAwait(false);
+                    await svnManager.RefreshStatus().ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -239,8 +270,8 @@ namespace SVN.Core
                 {
                     LogToLockPanel("<color=yellow>Some files are already locked.</color>");
                     SVNStatus.ClearLockCache();
-                    await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                    svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly();
+                    await RefreshLockCacheAsync(true, token).ConfigureAwait(false);
+                    PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
                 }
                 else
                 {
@@ -257,27 +288,32 @@ namespace SVN.Core
         // UNLOCK ALL MY LOCKS
         // =====================================================================
 
-        public async Task UnlockAll()
+        public async Task UnlockAll(CancellationToken token = default)
         {
-            if (!TryEnterProcessing())
+            string root = SvnRunner.ForceCleanPath(svnManager?.WorkingDir);
+            if (string.IsNullOrWhiteSpace(root))
                 return;
 
-            string root = SvnRunner.ForceCleanPath(svnManager.WorkingDir);
+            if (!TryEnterProcessing())
+                return;
 
             LogToLockPanel("<b>[Unlock]</b> Releasing your locks...", append: false);
 
             try
             {
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
 
-                var allLocks = await GetDetailedLocks(root).ConfigureAwait(false);
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+
+                var allLocks = await GetDetailedLocks(root, token).ConfigureAwait(false);
                 if (allLocks == null)
                 {
                     LogToLockPanel("<color=#FF5555>[Unlock] svn status -u failed — cannot identify your locks. Aborted.</color>");
                     return;
                 }
 
-                string currentUser = (svnManager.CurrentUserName ?? "").Trim();
+                string currentUser = (svnManager?.CurrentUserName ?? "").Trim();
 
                 var myLocksPaths = allLocks
                     .Where(l => l != null &&
@@ -295,9 +331,6 @@ namespace SVN.Core
                     return;
                 }
 
-                // === FIX P0: NIE używamy --force. Batch najpierw; przy częściowym
-                // fail (ktos przejął locka w race) → fallback per-file, żeby
-                // nie zrywać cudzych.
                 int successCount = 0;
                 int foreignCount = 0;
                 int failedCount = 0;
@@ -305,31 +338,35 @@ namespace SVN.Core
                 string targetsFile = Path.Combine(Path.GetTempPath(), $"svn_unlock_{Guid.NewGuid():N}.txt");
                 try
                 {
-                    await File.WriteAllLinesAsync(targetsFile, myLocksPaths, new UTF8Encoding(false))
+                    await File.WriteAllLinesAsync(targetsFile, myLocksPaths, new UTF8Encoding(false), token)
                         .ConfigureAwait(false);
 
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(CommandTimeoutSeconds));
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    cts.CancelAfter(TimeSpan.FromSeconds(CommandTimeoutSeconds));
                     try
                     {
-                        await SvnRunner.RunAsync($"unlock --targets \"{targetsFile}\"", root, token: cts.Token)
+                        await SvnRunner.RunAsync($"unlock --targets {QuoteArg(targetsFile)}", root, token: cts.Token)
                             .ConfigureAwait(false);
                         successCount = myLocksPaths.Count;
                     }
+                    catch (OperationCanceledException) { throw; }
                     catch (Exception batchEx)
                     {
-                        // Batch failed — fallback per-file, with the same "no --force" policy.
-                        LogToLockPanel($"<color=#FFAA00>[Unlock] Batch failed, retrying per-file.</color>");
+                        LogToLockPanel("<color=#FFAA00>[Unlock] Batch failed, retrying per-file.</color>");
                         LogToLockPanel($"<color={SVNColors.Dim}>SVN: {SanitizeForLog(batchEx.Message)}</color>");
 
                         foreach (var path in myLocksPaths)
                         {
+                            token.ThrowIfCancellationRequested();
                             try
                             {
-                                using var fileCts = new CancellationTokenSource(TimeSpan.FromSeconds(CommandTimeoutSeconds));
-                                await SvnRunner.RunAsync($"unlock \"{path}\"", root, token: fileCts.Token)
+                                using var fileCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                                fileCts.CancelAfter(TimeSpan.FromSeconds(CommandTimeoutSeconds));
+                                await SvnRunner.RunAsync($"unlock {QuoteArg(path)}", root, token: fileCts.Token)
                                     .ConfigureAwait(false);
                                 successCount++;
                             }
+                            catch (OperationCanceledException) { throw; }
                             catch (Exception ex) when (IsForeignLockError(ex))
                             {
                                 string owner = ExtractLockOwnerFromError(ex.Message);
@@ -340,7 +377,6 @@ namespace SVN.Core
                             }
                             catch (Exception ex) when (IsNotLockedError(ex))
                             {
-                                // Already gone — count as success (nothing to do).
                                 successCount++;
                             }
                             catch (Exception ex)
@@ -361,14 +397,17 @@ namespace SVN.Core
                     (foreignCount > 0 ? $" <color=#8B0000>({foreignCount} taken by others, skipped)</color>" : "") +
                     (failedCount > 0 ? $" <color=#FF5555>({failedCount} failed)</color>" : ""));
 
-                svnManager.DiskChangesDetected = true;
-                SVNStatus.ClearLockCache();
+                if (svnManager != null)
+                {
+                    svnManager.DiskChangesDetected = true;
+                    SVNStatus.ClearLockCache();
 
-                var statusModule = svnManager.GetModule<SVNStatus>();
-                if (statusModule != null)
-                    await statusModule.RefreshAfterAction().ConfigureAwait(false);
+                    var statusModule = svnManager.GetModule<SVNStatus>();
+                    if (statusModule != null)
+                        await statusModule.RefreshAfterAction().ConfigureAwait(false);
+                }
 
-                await ShowAllLocksCoreAsync().ConfigureAwait(false);
+                await ShowAllLocksCoreAsync(token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -388,14 +427,14 @@ namespace SVN.Core
         // SHOW ALL LOCKS
         // =====================================================================
 
-        public async Task ShowAllLocks()
+        public async Task ShowAllLocks(CancellationToken token = default)
         {
             if (!TryEnterProcessing())
                 return;
 
             try
             {
-                await ShowAllLocksCoreAsync().ConfigureAwait(false);
+                await ShowAllLocksCoreAsync(token).ConfigureAwait(false);
             }
             finally
             {
@@ -403,28 +442,33 @@ namespace SVN.Core
             }
         }
 
-        private async Task ShowAllLocksCoreAsync()
+        private async Task ShowAllLocksCoreAsync(CancellationToken token = default)
         {
+            string root = svnManager?.WorkingDir;
+            if (string.IsNullOrWhiteSpace(root))
+                return;
+
             LogToLockPanel("<b><color=#8B0000>[Locks]</color> Fetching Repository Status...</b>", append: false);
 
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            if (svnManager != null)
+                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
-            var locks = await GetDetailedLocks(svnManager.WorkingDir).ConfigureAwait(false);
+            var locks = await GetDetailedLocks(root, token).ConfigureAwait(false);
             if (locks == null)
             {
                 LogToLockPanel("<color=#FF5555>[Locks] svn status -u failed — cannot fetch server locks.</color>");
                 return;
             }
 
-            string summary = "<b>Active Repository Locks:</b>\n----------------------------------\n";
+            var sb = new StringBuilder("<b>Active Repository Locks:</b>\n----------------------------------\n");
 
             if (locks.Count == 0)
             {
-                summary += "<color=yellow>No active locks found on server.</color>\n";
+                sb.Append("<color=yellow>No active locks found on server.</color>\n");
             }
             else
             {
-                string currentUser = (svnManager.CurrentUserName ?? "").Trim();
+                string currentUser = (svnManager?.CurrentUserName ?? "").Trim();
 
                 foreach (var lockItem in locks)
                 {
@@ -434,26 +478,26 @@ namespace SVN.Core
                     string color = isMe ? "#00FF00" : "#FF4444";
                     string prefix = isMe ? "[MINE]" : "[LOCKED]";
 
-                    summary += $"<color={color}><b>{prefix}</b></color> {SanitizeForLog(lockItem.Path)}\n";
-                    summary += $"   User: <color=yellow>{SanitizeForLog(lockItem.Owner)}</color>\n";
+                    sb.Append($"<color={color}><b>{prefix}</b></color> {SanitizeForLog(lockItem.Path)}\n");
+                    sb.Append($"   User: <color=yellow>{SanitizeForLog(lockItem.Owner)}</color>\n");
                     if (!string.IsNullOrEmpty(lockItem.Comment))
-                        summary += $"   Comment: <i>\"{SanitizeForLog(lockItem.Comment)}\"</i>\n";
-                    summary += "----------------------------------\n";
+                        sb.Append($"   Comment: <i>\"{SanitizeForLog(lockItem.Comment)}\"</i>\n");
+                    sb.Append("----------------------------------\n");
                 }
             }
 
-            LogToLockPanel(summary, append: false);
+            LogToLockPanel(sb.ToString(), append: false);
         }
 
         // =====================================================================
         // GET DETAILED LOCKS
-        // === FIX P1: null przy błędzie (XML parse / network). NIE pusta lista.
-        // === Pusty wynik tylko gdy serwer faktycznie nie ma locków.
         // =====================================================================
 
         public async Task<List<SVNLockDetails>> GetDetailedLocks(string rootPath, CancellationToken token = default)
         {
             string cleanRoot = SvnRunner.ForceCleanPath(rootPath);
+            if (string.IsNullOrWhiteSpace(cleanRoot))
+                return null;
 
             string xmlOutput;
             try
@@ -465,11 +509,11 @@ namespace SVN.Core
             catch (Exception ex)
             {
                 SVNLogBridge.LogError("SVN lock fetch failed: " + ex.Message);
-                return null;   // === FIX: failure, not "no locks"
+                return null;
             }
 
             if (string.IsNullOrWhiteSpace(xmlOutput))
-                return new List<SVNLockDetails>();   // genuinely empty = no locks
+                return new List<SVNLockDetails>();
 
             var locks = new List<SVNLockDetails>();
             try
@@ -514,7 +558,7 @@ namespace SVN.Core
             catch (Exception ex)
             {
                 SVNLogBridge.LogError("SVN XML Parse Error: " + ex.Message);
-                return null;   // === FIX: parse failed = unknown
+                return null;
             }
 
             return locks;
@@ -522,7 +566,6 @@ namespace SVN.Core
 
         // =====================================================================
         // TOGGLE SINGLE ITEM
-        // === FIX P0: unlock BEZ --force. Jeśli element był stale, serwer odrzuci.
         // =====================================================================
 
         public async Task ToggleLockSingleItem(SvnTreeElement element)
@@ -530,42 +573,42 @@ namespace SVN.Core
             if (element == null)
                 return;
 
+            string root = SvnRunner.ForceCleanPath(svnManager?.WorkingDir);
+            if (string.IsNullOrWhiteSpace(root))
+                return;
+
+            string rawComment = ReadLockComment();
+            string safeComment = SanitizeLockComment(rawComment);
+
             if (!TryEnterProcessing())
                 return;
 
             bool isLocked = element.LockedByMe;
             string elementName = element.Name;
-
-            string root = SvnRunner.ForceCleanPath(svnManager.WorkingDir);
             string relative = NormalizeProtectionPath(element.FullPath, root);
             string fullPath = MakeAbsolutePath(relative, root);
-
-            // === FIX P2: ReadLockComment() PRZED pierwszym await (main thread).
-            string rawComment = ReadLockComment();
-            string safeComment = SanitizeLockComment(rawComment);
 
             LogToLockPanel($"<color=#00E5FF>[Lock]</color> Toggle: {SanitizeForLog(elementName)} (currently {(isLocked ? "locked" : "unlocked")})");
 
             try
             {
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(CommandTimeoutSeconds));
 
                 if (isLocked)
                 {
-                    // === FIX P0: bez --force. Race detection left to server.
                     try
                     {
-                        await SvnRunner.RunAsync($"unlock \"{fullPath}\"", root, token: cts.Token)
+                        await SvnRunner.RunAsync($"unlock {QuoteArg(fullPath)}", root, token: cts.Token)
                             .ConfigureAwait(false);
                     }
                     catch (Exception ex) when (IsNotLockedError(ex))
                     {
-                        // Already unlocked — treat as success.
                         SVNStatus.ClearLockCache();
                         await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                        PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                        PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
                         LogToLockPanel($"<color=#FFA500>Already unlocked:</color> {SanitizeForLog(elementName)}");
                         return;
                     }
@@ -574,7 +617,7 @@ namespace SVN.Core
                         string owner = ExtractLockOwnerFromError(ex.Message);
                         SVNStatus.ClearLockCache();
                         await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                        PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                        PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
                         LogToLockPanel(
                             $"<color=#8B0000>[Lock]</color> {SanitizeForLog(elementName)} is now locked by " +
                             $"<b>{SanitizeForLog(owner ?? "another user")}</b>. Use Steal.");
@@ -592,8 +635,8 @@ namespace SVN.Core
                 else
                 {
                     string lockCmd = string.IsNullOrEmpty(safeComment)
-                        ? $"lock \"{fullPath}\""
-                        : $"lock -m \"{safeComment}\" \"{fullPath}\"";
+                        ? $"lock {QuoteArg(fullPath)}"
+                        : $"lock -m {QuoteArg(safeComment)} {QuoteArg(fullPath)}";
 
                     await SvnRunner.RunAsync(lockCmd, root, token: cts.Token).ConfigureAwait(false);
 
@@ -608,17 +651,17 @@ namespace SVN.Core
 
                 PostToMainThread(() => ClearLockCommentInput());
                 await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
             }
             catch (OperationCanceledException)
             {
                 LogToLockPanel("<color=red>[SVN Lock] Operation timed out or cancelled.</color>");
-                PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
             }
             catch (Exception ex)
             {
                 LogToLockPanel($"<color=red>[SVN Lock Error]: {SanitizeForLog(ex.Message)}</color>");
-                PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
             }
             finally
             {
@@ -662,12 +705,14 @@ namespace SVN.Core
         // CLEANUP
         // =====================================================================
 
-        public async Task CleanupLocks()
+        public async Task CleanupLocks(CancellationToken token = default)
         {
-            if (!TryEnterProcessing())
+            string root = SvnRunner.ForceCleanPath(svnManager?.WorkingDir);
+            if (string.IsNullOrWhiteSpace(root))
                 return;
 
-            string root = SvnRunner.ForceCleanPath(svnManager.WorkingDir);
+            if (!TryEnterProcessing())
+                return;
 
             LogToLockPanel(
                 "<b>[Cleanup]</b> Cleaning working copy — finishing interrupted " +
@@ -675,29 +720,34 @@ namespace SVN.Core
 
             try
             {
-                await svmManagerCancelBackground().ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
 
-                using var cts = new CancellationTokenSource(
-                    TimeSpan.FromSeconds(CommandTimeoutSeconds));
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                cts.CancelAfter(TimeSpan.FromSeconds(CommandTimeoutSeconds));
 
                 await SvnRunner.RunAsync("cleanup", root, token: cts.Token)
                     .ConfigureAwait(false);
 
-                LogToLockPanel("<color=green>[Cleanup]</color> Working copy clean.</color>");
+                LogToLockPanel("<color=green>[Cleanup]</color> Working copy clean.");
 
                 SVNStatus.ClearLockCache();
 
-                var statusModule = svnManager.GetModule<SVNStatus>();
-                if (statusModule != null)
-                    await statusModule.RefreshAfterAction().ConfigureAwait(false);
+                if (svnManager != null)
+                {
+                    var statusModule = svnManager.GetModule<SVNStatus>();
+                    if (statusModule != null)
+                        await statusModule.RefreshAfterAction().ConfigureAwait(false);
 
-                await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                svnManager.RaiseRepositoryStateChanged();
+                    await RefreshLockCacheAsync(true, token).ConfigureAwait(false);
+                    svnManager.RaiseRepositoryStateChanged();
+                }
             }
             catch (OperationCanceledException)
             {
-                LogToLockPanel(
-                    "<color=#8B0000>[Cleanup] Operation cancelled or timed out.</color>");
+                LogToLockPanel("<color=#8B0000>[Cleanup] Operation cancelled or timed out.</color>");
             }
             catch (Exception ex)
             {
@@ -709,12 +759,8 @@ namespace SVN.Core
             }
         }
 
-        private Task svmManagerCancelBackground() => svnManager.CancelBackgroundTasksAsync();
-
         // =====================================================================
         // REFRESH LOCK CACHE
-        // === FIX P1: shared task + result. Concurrent callers await the same Task.
-        // === FIX P1: null z GetDetailedLocks → NIE ReplaceAll (cache zachowany).
         // =====================================================================
 
         public async Task<LockRefreshResult> RefreshLockCacheAsync(
@@ -724,23 +770,29 @@ namespace SVN.Core
         {
             token.ThrowIfCancellationRequested();
 
+            var cache = svnManager?.LockCache;
+            if (cache == null)
+                return LockRefreshResult.Fail("lock cache unavailable");
+
+            if (preloadedLocks != null)
+            {
+                return await Task.Run(() => ApplyPreloadedLocks(preloadedLocks)).ConfigureAwait(false);
+            }
+
             Task<LockRefreshResult> workTask;
 
             lock (_refreshGate)
             {
-                // Cache hit unless force.
-                if (!force && svnManager.LockCache.IsValid())
-                    return LockRefreshResult.Cached(svnManager.LockCache.Locks?.Count ?? 0);
+                if (!force && cache.IsValid())
+                    return LockRefreshResult.Cached(cache.Locks?.Count ?? 0);
 
-                // In-flight? Await it.
                 if (_activeRefreshTask != null && !_activeRefreshTask.IsCompleted)
                 {
                     workTask = _activeRefreshTask;
                 }
                 else
                 {
-                    // Start on thread pool so caller's lock is held only briefly.
-                    workTask = Task.Run(() => DoRefreshAsync(preloadedLocks));
+                    workTask = Task.Run(() => DoRefreshAsync());
                     _activeRefreshTask = workTask;
                 }
             }
@@ -748,23 +800,38 @@ namespace SVN.Core
             return await workTask.ConfigureAwait(false);
         }
 
-        private async Task<LockRefreshResult> DoRefreshAsync(List<SVNLockDetails> preloadedLocks)
+        private LockRefreshResult ApplyPreloadedLocks(List<SVNLockDetails> locks)
         {
-            // Internal token = CancellationToken.None. Caller's token only affects
-            // the initial ThrowIfCancellationRequested (caller can abandon early).
-            // Rationale: shared task shouldn't be poisoned by first caller's cancel.
+            string root = SvnRunner.ForceCleanPath(svnManager?.WorkingDir);
+            if (string.IsNullOrWhiteSpace(root))
+                return LockRefreshResult.Fail("no working directory");
+
+            var newLocks = new Dictionary<string, SVNLockDetails>(StringComparer.OrdinalIgnoreCase);
+            foreach (var l in locks)
+            {
+                if (l == null) continue;
+                string normalized = NormalizePath(l.FullPath, root);
+                if (string.IsNullOrWhiteSpace(normalized)) continue;
+                newLocks[normalized] = l;
+            }
+
+            svnManager?.LockCache?.ReplaceAll(newLocks);
+            PostToMainThread(() => ApplyLocksToTree());
+            return LockRefreshResult.Ok(newLocks.Count);
+        }
+
+        private async Task<LockRefreshResult> DoRefreshAsync()
+        {
             var token = CancellationToken.None;
 
             try
             {
-                string root = SvnRunner.ForceCleanPath(svnManager.WorkingDir);
+                string root = SvnRunner.ForceCleanPath(svnManager?.WorkingDir);
+                if (string.IsNullOrWhiteSpace(root))
+                    return LockRefreshResult.Fail("no working directory");
 
-                List<SVNLockDetails> locks = preloadedLocks;
-                if (locks == null)
-                    locks = await GetDetailedLocks(root, token).ConfigureAwait(false);
+                var locks = await GetDetailedLocks(root, token).ConfigureAwait(false);
 
-                // === FIX P1: null = server unavailable / XML parse error.
-                // Do NOT ReplaceAll with empty — preserve existing cache.
                 if (locks == null)
                 {
                     SVNLogBridge.LogToOutput(
@@ -772,26 +839,7 @@ namespace SVN.Core
                     return LockRefreshResult.Fail("lock data unavailable");
                 }
 
-                var newLocks = new Dictionary<string, SVNLockDetails>(
-                    StringComparer.OrdinalIgnoreCase);
-
-                foreach (var l in locks)
-                {
-                    token.ThrowIfCancellationRequested();
-                    if (l == null) continue;
-
-                    string normalized = NormalizePath(l.FullPath);
-                    if (string.IsNullOrWhiteSpace(normalized))
-                        continue;
-
-                    newLocks[normalized] = l;
-                }
-
-                svnManager.LockCache.ReplaceAll(newLocks);
-
-                PostToMainThread(() => ApplyLocksToTree());
-
-                return LockRefreshResult.Ok(newLocks.Count);
+                return ApplyPreloadedLocks(locks);
             }
             catch (OperationCanceledException)
             {
@@ -811,7 +859,7 @@ namespace SVN.Core
 
         private void ApplyLocksToTree(bool refreshUI = true)
         {
-            var status = svnManager.GetModule<SVNStatus>();
+            var status = svnManager?.GetModule<SVNStatus>();
             if (status == null)
                 return;
 
@@ -819,7 +867,12 @@ namespace SVN.Core
             if (data == null)
                 return;
 
-            string currentUser = (svnManager.CurrentUserName ?? "").Trim();
+            var locksDict = svnManager?.LockCache?.Locks;
+            if (locksDict == null)
+                return;
+
+            string root = SvnRunner.ForceCleanPath(svnManager?.WorkingDir);
+            string currentUser = (svnManager?.CurrentUserName ?? "").Trim();
 
             foreach (var e in data)
             {
@@ -829,11 +882,11 @@ namespace SVN.Core
                 e.LockedByMe = false;
                 e.LockedByOther = false;
 
-                string normalized = NormalizePath(e.FullPath);
+                string normalized = NormalizePath(e.FullPath, root);
                 if (string.IsNullOrWhiteSpace(normalized))
                     continue;
 
-                if (svnManager.LockCache.Locks.TryGetValue(normalized, out var lockInfo))
+                if (locksDict.TryGetValue(normalized, out var lockInfo))
                 {
                     bool isMine = !string.IsNullOrWhiteSpace(currentUser) &&
                                   (lockInfo.Owner ?? "").Trim().Equals(currentUser, StringComparison.OrdinalIgnoreCase);
@@ -848,8 +901,6 @@ namespace SVN.Core
 
         // =====================================================================
         // LOCK COMMENT
-        // === FIX P2: ReadLockComment() MUSI być na main thread. Caller (LockSingleFileAsync,
-        // StealLockAsync, ToggleLockSingleItem) czyta ją PRZED pierwszym await.
         // =====================================================================
 
         private string ReadLockComment() => svnUI?.LockCommentInput?.text ?? "";
@@ -880,11 +931,13 @@ namespace SVN.Core
         // LOCK ALL PROTECTED
         // =====================================================================
 
-        public async Task LockAllProtectedAsync(string scopeFolder = null)
+        public async Task LockAllProtectedAsync(string scopeFolder = null, CancellationToken token = default)
         {
             LogToLockPanel($"[SVNLock] LockAllProtectedAsync, scope='{SanitizeForLog(scopeFolder)}'");
 
-            string root = SvnRunner.ForceCleanPath(svnManager.WorkingDir);
+            string root = SvnRunner.ForceCleanPath(svnManager?.WorkingDir);
+            if (string.IsNullOrWhiteSpace(root))
+                return;
 
             if (string.IsNullOrWhiteSpace(scopeFolder))
             {
@@ -896,7 +949,6 @@ namespace SVN.Core
             }
 
             string scopeRel = NormalizeScopeFolder(scopeFolder, root, out string scopeError);
-
             if (scopeError != null)
             {
                 LogToLockPanel($"<color=#FF5555>[Lock] {SanitizeForLog(scopeError)}</color>");
@@ -910,7 +962,6 @@ namespace SVN.Core
             if (!string.IsNullOrEmpty(scopeRel))
             {
                 string scopeAbs = MakeAbsolutePath(scopeRel, root);
-
                 if (!Directory.Exists(scopeAbs) && !File.Exists(scopeAbs))
                 {
                     LogToLockPanel(
@@ -925,15 +976,17 @@ namespace SVN.Core
 
             try
             {
+                token.ThrowIfCancellationRequested();
+
                 LogToLockPanel(
                     $"<b><color=#1E90FF>[Lock]</color></b> " +
                     $"Locking protected files without a lock {scopeLabel}...",
                     append: false);
 
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
-                var protection = svnManager.GetModule<SVNFileProtection>();
-
+                var protection = svnManager?.GetModule<SVNFileProtection>();
                 if (protection == null)
                 {
                     LogToLockPanel("<color=#FFAA00>[Lock] SVNFileProtection module unavailable.</color>");
@@ -941,17 +994,15 @@ namespace SVN.Core
                 }
 
                 List<SVNFileProtection.ProtectionInfo> snapshot;
-
                 try
                 {
                     snapshot = await RunWithTimeoutAsync(
-                        () => protection.GetProtectionSnapshotAsync(),
+                        () => protection.GetProtectionSnapshotAsync(token),
                         TimeSpan.FromSeconds(CommandTimeoutSeconds)).ConfigureAwait(false);
                 }
                 catch (TimeoutException)
                 {
-                    LogToLockPanel(
-                        "<color=#FF5555>[Lock] Protection snapshot timed out after 30s.</color>");
+                    LogToLockPanel("<color=#FF5555>[Lock] Protection snapshot timed out after 30s.</color>");
                     return;
                 }
 
@@ -974,7 +1025,6 @@ namespace SVN.Core
                     { skippedState++; continue; }
 
                     string normalizedPath = NormalizeProtectionPath(info.Path, root);
-
                     if (string.IsNullOrWhiteSpace(normalizedPath))
                     { skippedPath++; continue; }
 
@@ -985,7 +1035,6 @@ namespace SVN.Core
                     { skippedLocked++; continue; }
 
                     string absolutePath = MakeAbsolutePath(normalizedPath, root);
-
                     if (!File.Exists(absolutePath))
                     {
                         skippedMissing++;
@@ -1017,19 +1066,17 @@ namespace SVN.Core
 
                 if (candidates.Count == 0)
                 {
-                    LogToLockPanel(
-                        $"<color=yellow>[Lock] No protected files without a lock {scopeLabel}.</color>");
+                    LogToLockPanel($"<color=yellow>[Lock] No protected files without a lock {scopeLabel}.</color>");
 
                     SVNStatus.ClearLockCache();
-                    await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                    svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly();
+                    await RefreshLockCacheAsync(true, token).ConfigureAwait(false);
+                    PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
                     return;
                 }
 
                 var toLock = candidates.Select(x => x.AbsolutePath).ToList();
 
-                LogToLockPanel(
-                    $"<color=#00E5FF>[Lock]</color> Locking {toLock.Count} protected file(s) {scopeLabel}...");
+                LogToLockPanel($"<color=#00E5FF>[Lock]</color> Locking {toLock.Count} protected file(s) {scopeLabel}...");
 
                 int commandSuccess = 0;
 
@@ -1039,36 +1086,32 @@ namespace SVN.Core
 
                 try
                 {
-                    await File.WriteAllLinesAsync(
-                        targetsFile, toLock, new UTF8Encoding(false)).ConfigureAwait(false);
+                    await File.WriteAllLinesAsync(targetsFile, toLock, new UTF8Encoding(false), token).ConfigureAwait(false);
 
                     try
                     {
-                        using var cts = new CancellationTokenSource(
-                            TimeSpan.FromSeconds(CommandTimeoutSeconds));
-
-                        await SvnRunner.RunAsync(
-                            $"lock --targets \"{targetsFile}\"",
-                            root, token: cts.Token).ConfigureAwait(false);
+                        using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        cts.CancelAfter(TimeSpan.FromSeconds(CommandTimeoutSeconds));
+                        await SvnRunner.RunAsync($"lock --targets {QuoteArg(targetsFile)}", root, token: cts.Token)
+                            .ConfigureAwait(false);
 
                         commandSuccess = toLock.Count;
                         LogToLockPanel("<color=#00FF00>[Lock] Batch svn lock completed.</color>");
                     }
+                    catch (OperationCanceledException) { throw; }
                     catch (Exception batchEx)
                     {
-                        LogToLockPanel(
-                            "<color=#FFAA00>[Lock] Batch lock failed — retrying per file.</color>");
+                        LogToLockPanel("<color=#FFAA00>[Lock] Batch lock failed — retrying per file.</color>");
                         LogToLockPanel($"<color={SVNColors.Dim}>SVN: {SanitizeForLog(batchEx.Message)}</color>");
 
                         foreach (string file in toLock)
                         {
+                            token.ThrowIfCancellationRequested();
                             try
                             {
-                                using var fileCts = new CancellationTokenSource(
-                                    TimeSpan.FromSeconds(CommandTimeoutSeconds));
-
-                                await SvnRunner.RunAsync(
-                                    $"lock \"{file}\"", root, token: fileCts.Token)
+                                using var fileCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                                fileCts.CancelAfter(TimeSpan.FromSeconds(CommandTimeoutSeconds));
+                                await SvnRunner.RunAsync($"lock {QuoteArg(file)}", root, token: fileCts.Token)
                                     .ConfigureAwait(false);
 
                                 commandSuccess++;
@@ -1076,13 +1119,11 @@ namespace SVN.Core
                             }
                             catch (OperationCanceledException)
                             {
-                                LogToLockPanel(
-                                    $"<color=#FF5555>[Lock] TIMEOUT:</color> {SanitizeForLog(Path.GetFileName(file))}");
+                                LogToLockPanel($"<color=#FF5555>[Lock] TIMEOUT:</color> {SanitizeForLog(Path.GetFileName(file))}");
                             }
                             catch (Exception ex)
                             {
-                                LogToLockPanel(
-                                    $"<color=#FFAA00>[Lock] FAILED:</color> {SanitizeForLog(Path.GetFileName(file))} — {SanitizeForLog(ex.Message)}");
+                                LogToLockPanel($"<color=#FFAA00>[Lock] FAILED:</color> {SanitizeForLog(Path.GetFileName(file))} — {SanitizeForLog(ex.Message)}");
                             }
                         }
                     }
@@ -1095,34 +1136,17 @@ namespace SVN.Core
                 LogToLockPanel("<color=#00E5FF>[Lock]</color> Verifying locks on SVN server...");
 
                 List<SVNLockDetails> verifiedLocks = null;
-
                 try
                 {
-                    verifiedLocks = await GetDetailedLocks(root).ConfigureAwait(false);
+                    verifiedLocks = await GetDetailedLocks(root, token).ConfigureAwait(false);
                 }
+                catch (OperationCanceledException) { throw; }
                 catch (Exception verifyEx)
                 {
-                    LogToLockPanel(
-                        $"<color=#FFAA00>[Lock] Verification failed: {SanitizeForLog(verifyEx.Message)}</color>");
+                    LogToLockPanel($"<color=#FFAA00>[Lock] Verification failed: {SanitizeForLog(verifyEx.Message)}</color>");
                 }
 
-                bool verificationFailed = verifiedLocks == null;
-
-                HashSet<string> verifiedSet = null;
-                int actuallyLocked = 0;
-
-                if (!verificationFailed)
-                {
-                    verifiedSet = new HashSet<string>(
-                        verifiedLocks
-                            .Where(x => x != null && !string.IsNullOrWhiteSpace(x.FullPath))
-                            .Select(x => NormalizePath(x.FullPath, root)),
-                        StringComparer.OrdinalIgnoreCase);
-
-                    actuallyLocked = candidates.Count(x => verifiedSet.Contains(x.RelativePath));
-                }
-
-                if (verificationFailed)
+                if (verifiedLocks == null)
                 {
                     LogToLockPanel(
                         $"<color=yellow>[Lock] Locks sent: {commandSuccess}/{candidates.Count} " +
@@ -1131,6 +1155,14 @@ namespace SVN.Core
                 }
                 else
                 {
+                    var verifiedSet = new HashSet<string>(
+                        verifiedLocks
+                            .Where(x => x != null && !string.IsNullOrWhiteSpace(x.FullPath))
+                            .Select(x => NormalizePath(x.FullPath, root)),
+                        StringComparer.OrdinalIgnoreCase);
+
+                    int actuallyLocked = candidates.Count(x => verifiedSet.Contains(x.RelativePath));
+
                     LogToLockPanel(
                         $"<color=green>[Lock] Locked {actuallyLocked}/{candidates.Count} " +
                         $"protected file(s) {scopeLabel}.</color>");
@@ -1143,15 +1175,18 @@ namespace SVN.Core
                     }
                 }
 
-                if (commandSuccess > 0)
-                    svnManager.DiskChangesDetected = true;
+                if (svnManager != null)
+                {
+                    if (commandSuccess > 0)
+                        svnManager.DiskChangesDetected = true;
 
-                SVNStatus.ClearLockCache();
-                await RefreshLockCacheAsync(true, preloadedLocks: verifiedLocks)
-                    .ConfigureAwait(false);
+                    SVNStatus.ClearLockCache();
+                    await RefreshLockCacheAsync(true, token, preloadedLocks: verifiedLocks)
+                        .ConfigureAwait(false);
 
-                svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly();
-                svnManager.RaiseRepositoryStateChanged();
+                    PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                    svnManager.RaiseRepositoryStateChanged();
+                }
             }
             catch (OperationCanceledException)
             {
@@ -1297,42 +1332,46 @@ namespace SVN.Core
 
         // =====================================================================
         // SINGLE FILE LOCK
-        // === FIX P2: ReadLockComment() PRZED pierwszym await (main thread).
         // =====================================================================
 
-        public async Task<bool> LockSingleFileAsync(string fullPath)
+        public async Task<bool> LockSingleFileAsync(string fullPath, CancellationToken token = default)
         {
             if (string.IsNullOrWhiteSpace(fullPath))
                 return false;
 
-            // === FIX P2: read UI state on main thread, BEFORE any await.
             string rawComment = ReadLockComment();
             string safeComment = SanitizeLockComment(rawComment);
+
+            string root = SvnRunner.ForceCleanPath(svnManager?.WorkingDir);
+            if (string.IsNullOrWhiteSpace(root))
+                return false;
 
             if (!TryEnterProcessing())
                 return false;
 
-            string root = SvnRunner.ForceCleanPath(svnManager.WorkingDir);
-
             try
             {
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
                 string absolutePath = MakeAbsolutePath(fullPath, root);
 
                 string cmd = string.IsNullOrEmpty(safeComment)
-                    ? $"lock \"{absolutePath}\""
-                    : $"lock -m \"{safeComment}\" \"{absolutePath}\"";
+                    ? $"lock {QuoteArg(absolutePath)}"
+                    : $"lock -m {QuoteArg(safeComment)} {QuoteArg(absolutePath)}";
 
                 LogToLockPanel($"<color=#00E5FF>[Lock]</color> {SanitizeForLog(Path.GetFileName(absolutePath))}");
 
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(CommandTimeoutSeconds));
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                cts.CancelAfter(TimeSpan.FromSeconds(CommandTimeoutSeconds));
                 await SvnRunner.RunAsync(cmd, root, token: cts.Token).ConfigureAwait(false);
 
                 SVNStatus.ClearLockCache();
                 PostToMainThread(() => ClearLockCommentInput());
-                await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                await RefreshLockCacheAsync(true, token).ConfigureAwait(false);
+                PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
 
                 LogToLockPanel($"<color=green>Locked:</color> {SanitizeForLog(Path.GetFileName(absolutePath))}");
                 return true;
@@ -1355,43 +1394,46 @@ namespace SVN.Core
 
         // =====================================================================
         // SINGLE FILE UNLOCK
-        // === FIX P0: BEZ --force. Server rejects if lock is not ours.
         // =====================================================================
 
-        public async Task<bool> UnlockSingleFileAsync(string fullPath)
+        public async Task<bool> UnlockSingleFileAsync(string fullPath, CancellationToken token = default)
         {
             if (string.IsNullOrWhiteSpace(fullPath))
+                return false;
+
+            string root = SvnRunner.ForceCleanPath(svnManager?.WorkingDir);
+            if (string.IsNullOrWhiteSpace(root))
                 return false;
 
             if (!TryEnterProcessing())
                 return false;
 
-            string root = SvnRunner.ForceCleanPath(svnManager.WorkingDir);
-
             try
             {
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
                 string absolutePath = MakeAbsolutePath(fullPath, root);
 
                 LogToLockPanel($"<color=#00E5FF>[Unlock]</color> {SanitizeForLog(Path.GetFileName(absolutePath))}");
 
-                // === FIX P0: NO --force. Server enforces ownership.
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(CommandTimeoutSeconds));
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                cts.CancelAfter(TimeSpan.FromSeconds(CommandTimeoutSeconds));
                 try
                 {
-                    await SvnRunner.RunAsync($"unlock \"{absolutePath}\"", root, token: cts.Token)
+                    await SvnRunner.RunAsync($"unlock {QuoteArg(absolutePath)}", root, token: cts.Token)
                         .ConfigureAwait(false);
                 }
                 catch (Exception ex) when (IsNotLockedError(ex))
                 {
-                    // Already unlocked — treat as success, refresh.
                     LogToLockPanel(
                         $"<color=#FFA500>[Unlock]</color> {SanitizeForLog(Path.GetFileName(absolutePath))} " +
                         "was not locked (cache was stale).");
                     SVNStatus.ClearLockCache();
-                    await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                    PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                    await RefreshLockCacheAsync(true, token).ConfigureAwait(false);
+                    PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
                     return true;
                 }
                 catch (Exception ex) when (IsForeignLockError(ex))
@@ -1401,14 +1443,14 @@ namespace SVN.Core
                         $"<color=#8B0000>[Unlock] Refused:</color> {SanitizeForLog(Path.GetFileName(absolutePath))} " +
                         $"is now locked by <b>{SanitizeForLog(owner ?? "another user")}</b>. Use Steal.");
                     SVNStatus.ClearLockCache();
-                    await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                    PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                    await RefreshLockCacheAsync(true, token).ConfigureAwait(false);
+                    PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
                     return false;
                 }
 
                 SVNStatus.ClearLockCache();
-                await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                await RefreshLockCacheAsync(true, token).ConfigureAwait(false);
+                PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
 
                 LogToLockPanel($"<color=green>Unlocked:</color> {SanitizeForLog(Path.GetFileName(absolutePath))}");
                 return true;
@@ -1430,44 +1472,45 @@ namespace SVN.Core
         }
 
         // =====================================================================
-        // STEAL LOCK — świadoma operacja "przejmij", --force TU jest OK.
-        // === FIX P2: ReadLockComment() PRZED pierwszym await.
-        // === FIX P1: osobne timeouty dla unlock i lock (nie dzielić 30s).
+        // STEAL LOCK
         // =====================================================================
 
-        public async Task<bool> StealLockAsync(string fullPath)
+        public async Task<bool> StealLockAsync(string fullPath, CancellationToken token = default)
         {
             if (string.IsNullOrWhiteSpace(fullPath))
                 return false;
 
-            // === FIX P2: read UI state on main thread, BEFORE any await.
             string rawComment = ReadLockComment();
             string safeComment = SanitizeLockComment(rawComment);
+
+            string root = SvnRunner.ForceCleanPath(svnManager?.WorkingDir);
+            if (string.IsNullOrWhiteSpace(root))
+                return false;
 
             if (!TryEnterProcessing())
                 return false;
 
-            string root = SvnRunner.ForceCleanPath(svnManager.WorkingDir);
-
             try
             {
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
                 string absolutePath = MakeAbsolutePath(fullPath, root);
 
                 LogToLockPanel($"<color=#8B0000>[Steal]</color> {SanitizeForLog(Path.GetFileName(absolutePath))} — taking over the lock...");
 
-                // === FIX P1: unlock ma WŁASNY timeout (30s).
-                using (var unlockCts = new CancellationTokenSource(TimeSpan.FromSeconds(CommandTimeoutSeconds)))
+                using (var unlockCts = CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
+                    unlockCts.CancelAfter(TimeSpan.FromSeconds(CommandTimeoutSeconds));
                     try
                     {
-                        await SvnRunner.RunAsync($"unlock --force \"{absolutePath}\"", root, token: unlockCts.Token)
+                        await SvnRunner.RunAsync($"unlock --force {QuoteArg(absolutePath)}", root, token: unlockCts.Token)
                             .ConfigureAwait(false);
                     }
                     catch (Exception ex) when (IsNotLockedError(ex))
                     {
-                        // Already unlocked — proceed to lock.
                     }
                     catch (Exception ex)
                     {
@@ -1478,24 +1521,22 @@ namespace SVN.Core
                     }
                 }
 
-                // === FIX P1: lock ma OSOBNY timeout (30s). Poprzednio 1 CTS na
-                // oba kroki — unlock mógł zjeść cały budżet, lock dostawał resztę.
                 string lockCmd = string.IsNullOrEmpty(safeComment)
-                    ? $"lock \"{absolutePath}\""
-                    : $"lock -m \"{safeComment}\" \"{absolutePath}\"";
+                    ? $"lock {QuoteArg(absolutePath)}"
+                    : $"lock -m {QuoteArg(safeComment)} {QuoteArg(absolutePath)}";
 
-                using (var lockCts = new CancellationTokenSource(TimeSpan.FromSeconds(CommandTimeoutSeconds)))
+                using (var lockCts = CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
+                    lockCts.CancelAfter(TimeSpan.FromSeconds(CommandTimeoutSeconds));
                     try
                     {
                         await SvnRunner.RunAsync(lockCmd, root, token: lockCts.Token).ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {
-                        // Unlock succeeded, lock failed → plik stracił OCHRONĘ.
                         SVNStatus.ClearLockCache();
-                        try { await RefreshLockCacheAsync(true).ConfigureAwait(false); } catch { }
-                        PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                        try { await RefreshLockCacheAsync(true, token).ConfigureAwait(false); } catch { }
+                        PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
 
                         LogToLockPanel(
                             $"<color=#FF5555>[Steal] UNLOCK succeeded but LOCK failed:</color> {SanitizeForLog(Path.GetFileName(absolutePath))} — {SanitizeForLog(ex.Message)}\n" +
@@ -1506,8 +1547,8 @@ namespace SVN.Core
 
                 SVNStatus.ClearLockCache();
                 PostToMainThread(() => ClearLockCommentInput());
-                await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                await RefreshLockCacheAsync(true, token).ConfigureAwait(false);
+                PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
 
                 LogToLockPanel($"<color=green>Lock stolen and taken:</color> {SanitizeForLog(Path.GetFileName(absolutePath))}");
                 return true;
@@ -1532,19 +1573,12 @@ namespace SVN.Core
 
         // =====================================================================
         // ERROR CLASSIFIERS
-        // === FIX P2: E200009 usunięte — to "illegal target" (nie "already locked").
-        // === Dodane nowe helpers: IsNotLockedError, IsForeignLockError,
-        //     ExtractLockOwnerFromError — dla P0 unlock path.
         // =====================================================================
 
         private static bool IsAlreadyLockedError(Exception ex)
         {
             if (ex == null) return false;
             string m = ex.Message ?? "";
-            // W160035 = "already locked by user X"
-            // E160035 = general lock error (may wrap "already locked")
-            // E160037 = "path is already locked by user X"
-            // (E200009 = illegal target — NOT "already locked".)
             return m.IndexOf("W160035", StringComparison.OrdinalIgnoreCase) >= 0
                 || m.IndexOf("E160035", StringComparison.OrdinalIgnoreCase) >= 0
                 || m.IndexOf("E160037", StringComparison.OrdinalIgnoreCase) >= 0
@@ -1555,7 +1589,6 @@ namespace SVN.Core
         {
             if (ex == null) return false;
             string m = ex.Message ?? "";
-            // SVN: "path 'foo' is not locked" / W160039 / E160039 / W160042
             return m.IndexOf("is not locked", StringComparison.OrdinalIgnoreCase) >= 0
                 || m.IndexOf("W160039", StringComparison.OrdinalIgnoreCase) >= 0
                 || m.IndexOf("E160039", StringComparison.OrdinalIgnoreCase) >= 0
@@ -1566,7 +1599,6 @@ namespace SVN.Core
         {
             if (ex == null) return false;
             string m = ex.Message ?? "";
-            // SVN: "path 'foo' is locked by user 'X' ..." / E160037
             return m.IndexOf("locked by", StringComparison.OrdinalIgnoreCase) >= 0
                 || m.IndexOf("E160037", StringComparison.OrdinalIgnoreCase) >= 0
                 || m.IndexOf("not owned by you", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -1575,7 +1607,6 @@ namespace SVN.Core
         private static string ExtractLockOwnerFromError(string errorMsg)
         {
             if (string.IsNullOrEmpty(errorMsg)) return null;
-            // Common SVN format: "path 'foo' is locked by user 'jdoe' in filesystem '...'"
             int idx = errorMsg.IndexOf("locked by user '", StringComparison.OrdinalIgnoreCase);
             if (idx < 0) return null;
             int start = idx + "locked by user '".Length;
@@ -1600,7 +1631,6 @@ namespace SVN.Core
             }
             catch
             {
-                // Intentionally ignored
             }
         }
 

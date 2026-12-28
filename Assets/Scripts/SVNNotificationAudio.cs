@@ -10,29 +10,55 @@ namespace SVN.Core
 
         [Range(0f, 1f)][SerializeField] private float volume = 1.0f;
 
+        private bool _isDestroyed;
+
         private void Awake()
         {
+            _isDestroyed = false;
+
             if (Instance != null && Instance != this)
             {
-                Destroy(this);   // ← było Destroy(gameObject) — komponent na współdzielonym obiekcie
+                Destroy(this);
                 return;
             }
+
             Instance = this;
+
+            if (audioSource == null)
+                audioSource = GetComponent<AudioSource>();
+
+            if (audioSource != null)
+                audioSource.playOnAwake = false;
         }
 
         private void OnDestroy()
         {
+            _isDestroyed = true;
+
             if (Instance == this)
                 Instance = null;
         }
 
         public void PlayCommitSound()
         {
-            if (audioSource != null)
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
+
+            if (audioSource == null)
+                audioSource = GetComponent<AudioSource>();
+
+            if (audioSource == null || !audioSource.enabled || audioSource.clip == null)
+                return;
+
+            audioSource.volume = Mathf.Clamp01(volume);
+
+            try
             {
-                // === FIX K1: pole volume było martwe — suwak w Inspectorze nic nie robił.
-                audioSource.volume = volume;
                 audioSource.Play();
+            }
+            catch
+            {
+                // Ignoruj błędy odtwarzania podczas zamykania lub wyłączania obiektu.
             }
         }
     }

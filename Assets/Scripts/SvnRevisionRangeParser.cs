@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Globalization;
 
 namespace SVN.Core
 {
@@ -20,67 +20,77 @@ namespace SVN.Core
 
     public static class SvnRevisionRangeParser
     {
-        // === FIX K2: sanity-limit — literówka '1:999999999' iterowała miliard razy.
-        // 100k rewizji to i tak absurd dla cherry-pick/revert; nadmiar odrzucany z warningiem.
+        // Limit liczby rewizji w pojedynczym zakresie (literówka '1:999999999' nie
+        // powinna mielić miliardów wpisów). Nadmiar jest odrzucany z ostrzeżeniem.
         private const long MaxRangeSpan = 100_000;
+
+        private static readonly char[] Separators = { ',', ' ', ';', '\t', '\r', '\n' };
 
         public static List<SvnRevisionItem> Parse(string input)
         {
             if (string.IsNullOrWhiteSpace(input))
                 return new List<SvnRevisionItem>();
 
-            var tokens = input
-                .Split(new[] { ',', ' ', ';', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-                .Select(t => t.Trim().TrimStart('r', 'R'))
-                .Where(t => !string.IsNullOrWhiteSpace(t));
+            string[] rawTokens = input.Split(Separators, StringSplitOptions.RemoveEmptyEntries);
+            if (rawTokens.Length == 0)
+                return new List<SvnRevisionItem>();
 
-            // === FIX K1: dedupe do SortedSet — a NIE rozbijanie do wyniku.
-            // Ciągłe bieguny zostaną scalone w ZAKRESY na końcu.
             var revisions = new SortedSet<long>();
 
-            foreach (var token in tokens)
+            for (int i = 0; i < rawTokens.Length; i++)
             {
-                if (token.Contains(':'))
+                string token = TrimRevisionPrefix(rawTokens[i]);
+                if (token.Length == 0)
+                    continue;
+
+                int colonIndex = token.IndexOf(':');
+                if (colonIndex >= 0)
                 {
-                    var parts = token.Split(':');
-                    if (parts.Length == 2 &&
-                        long.TryParse(parts[0], out long start) &&
-                        long.TryParse(parts[1], out long end))
+                    if (token.IndexOf(':', colonIndex + 1) >= 0)
+                        continue;
+
+                    string left = TrimRevisionPrefix(token.Substring(0, colonIndex));
+                    string right = TrimRevisionPrefix(token.Substring(colonIndex + 1));
+
+                    if (!TryParseRevision(left, out long start) || !TryParseRevision(right, out long end))
+                        continue;
+
+                    if (start > end)
+                        (start, end) = (end, start);
+
+                    if (end < 1)
+                        continue;
+
+                    if (start < 1)
+                        start = 1;
+
+                    long span = end - start;
+                    if (span < 0 || span >= MaxRangeSpan)
                     {
-                        if (start > end)
-                            (start, end) = (end, start);
-
-                        // === FIX K3: rewizje >= 1.
-                        if (start < 1) start = 1;
-
-                        // === FIX (off-by-one): span end-start == limit przechodził
-                        // i iterował limit+1 razy. Sprawdzamy LICZBĘ elementów.
-                        if (end - start + 1 > MaxRangeSpan)
-                        {
-                            SVNLogBridge.LogWarning(
-                                $"[RevisionParser] Range r{start}:r{end} exceeds limit ({MaxRangeSpan}) — token ignored.");
-                            continue;
-                        }
-
-                        for (long rev = start; rev <= end; rev++)
-                            revisions.Add(rev);
+                        LogWarningSafe(
+                            $"[RevisionParser] Range r{start}:r{end} exceeds limit ({MaxRangeSpan}) — token ignored.");
+                        continue;
                     }
-                }
-                else if (long.TryParse(token, out long rev))
-                {
-                    if (rev >= 1)
+
+                    for (long rev = start; rev <= end; rev++)
                         revisions.Add(rev);
+                }
+                else if (TryParseRevision(token, out long rev) && rev >= 1)
+                {
+                    revisions.Add(rev);
                 }
             }
 
-            // === FIX K1 (rdzeń): scal ciągłe bieguny w pojedyncze ZAKRESY.
-            // "140:150" → 1×(140,150); "150,148:150" → 1×(148,150);
-            // "150,151,152" → 1×(150,152); "10,20" → 2×single.
+            if (revisions.Count == 0)
+                return new List<SvnRevisionItem>();
+
+            // Scal ciągłe bieguny w pojedyncze zakresy:
+            // "140:150" -> (140, 150); "150,148:150" -> (148, 150); "10,20" -> (10,10), (20,20).
             var result = new List<SvnRevisionItem>();
             long? runStart = null;
             long prev = 0;
 
-            foreach (var rev in revisions)
+            foreach (long rev in revisions)
             {
                 if (runStart == null)
                 {
@@ -91,6 +101,7 @@ namespace SVN.Core
                     result.Add(new SvnRevisionItem(runStart.Value, prev));
                     runStart = rev;
                 }
+
                 prev = rev;
             }
 
@@ -98,6 +109,37 @@ namespace SVN.Core
                 result.Add(new SvnRevisionItem(runStart.Value, prev));
 
             return result;
+        }
+
+        private static string TrimRevisionPrefix(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return string.Empty;
+
+            string trimmed = value.Trim();
+            int start = 0;
+            while (start < trimmed.Length && (trimmed[start] == 'r' || trimmed[start] == 'R'))
+                start++;
+
+            return start == 0 ? trimmed : trimmed.Substring(start).Trim();
+        }
+
+        private static bool TryParseRevision(string value, out long revision)
+        {
+            return long.TryParse(
+                value,
+                NumberStyles.None,
+                CultureInfo.InvariantCulture,
+                out revision);
+        }
+
+        private static void LogWarningSafe(string message)
+        {
+            if (SVNLogBridge.IsShuttingDown)
+                return;
+
+            try { SVNLogBridge.LogWarning(message); }
+            catch { }
         }
     }
 }

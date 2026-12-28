@@ -8,20 +8,17 @@ namespace SVN.Core
     /// <summary>
     /// Thread-safe dostęp do main-only API Unity (PlayerPrefs, ścieżki Application).
     ///
-    /// ZASADY PROJEKTOWE (nauczone kosztem regression-bugów):
+    /// ZASADY PROJEKTOWE:
     ///  1. Ścieżki Application.* — cache w zwykłych statycznych polach, jawne metody
-    ///     resolve per ścieżka. Żadnych generycznych helperów z 'ref' + lambda
-    ///     (lambda nie widzi ref-aktualizacji → rekursja → StackOverflow).
-    ///  2. PlayerPrefs — odczyt z puli: Enqueue + KRÓTKI grace (100 ms).
-    ///     Dłuższe blokowanie (2 s) przy zajętej kolejce tworzyło cykl:
-    ///     main czekał na managerLock → holder locka czekał na dispatchera →
-    ///     backlog rósł → freeze → crash przy przełączaniu projektu.
+    ///     resolve per ścieżka. Żadnych generycznych helperów z 'ref' + lambda.
+    ///  2. PlayerPrefs — odczyt z puli: Enqueue + krótki grace (100 ms).
     ///     Fallback-wartości prefsów są kosmetyczne — default lepszy niż freeze.
     ///  3. Zapis: fire-and-forget z puli, natychmiastowy na main.
     /// </summary>
     public static class SVNPrefs
     {
         private static readonly TimeSpan PrefsGrace = TimeSpan.FromMilliseconds(100);
+        private static readonly TimeSpan PathResolveTimeout = TimeSpan.FromSeconds(2);
 
         // ===================================================================
         //  PlayerPrefs
@@ -29,61 +26,132 @@ namespace SVN.Core
 
         public static string GetString(string key, string defaultValue = "")
         {
+            string fallback = defaultValue ?? string.Empty;
+            if (string.IsNullOrEmpty(key) || SVNLogBridge.IsShuttingDown)
+                return fallback;
+
             if (UnityMainThreadDispatcher.IsMainThread)
-                return PlayerPrefs.GetString(key, defaultValue);
+            {
+                try { return PlayerPrefs.GetString(key, fallback); }
+                catch { return fallback; }
+            }
 
             var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            UnityMainThreadDispatcher.Enqueue(() => tcs.TrySetResult(PlayerPrefs.GetString(key, defaultValue)));
+            try
+            {
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    try { tcs.TrySetResult(PlayerPrefs.GetString(key, fallback)); }
+                    catch (Exception ex) { tcs.TrySetException(ex); }
+                });
+            }
+            catch
+            {
+                return fallback;
+            }
 
-            return tcs.Task.Wait(PrefsGrace) && tcs.Task.Status == TaskStatus.RanToCompletion
-                ? tcs.Task.Result
-                : defaultValue;
+            if (tcs.Task.Wait(PrefsGrace) && tcs.Task.Status == TaskStatus.RanToCompletion)
+                return tcs.Task.Result ?? fallback;
+
+            return fallback;
         }
 
         public static int GetInt(string key, int defaultValue = 0)
         {
+            if (string.IsNullOrEmpty(key) || SVNLogBridge.IsShuttingDown)
+                return defaultValue;
+
             if (UnityMainThreadDispatcher.IsMainThread)
-                return PlayerPrefs.GetInt(key, defaultValue);
+            {
+                try { return PlayerPrefs.GetInt(key, defaultValue); }
+                catch { return defaultValue; }
+            }
 
             var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-            UnityMainThreadDispatcher.Enqueue(() => tcs.TrySetResult(PlayerPrefs.GetInt(key, defaultValue)));
+            try
+            {
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    try { tcs.TrySetResult(PlayerPrefs.GetInt(key, defaultValue)); }
+                    catch (Exception ex) { tcs.TrySetException(ex); }
+                });
+            }
+            catch
+            {
+                return defaultValue;
+            }
 
-            return tcs.Task.Wait(PrefsGrace) && tcs.Task.Status == TaskStatus.RanToCompletion
-                ? tcs.Task.Result
-                : defaultValue;
+            if (tcs.Task.Wait(PrefsGrace) && tcs.Task.Status == TaskStatus.RanToCompletion)
+                return tcs.Task.Result;
+
+            return defaultValue;
         }
 
         /// <summary>Zapis — na main thread natychmiastowy, z puli kolejkowany (fire-and-forget).</summary>
         public static void SetString(string key, string value)
         {
+            if (string.IsNullOrEmpty(key) || SVNLogBridge.IsShuttingDown)
+                return;
+
+            string safeValue = value ?? string.Empty;
+
             if (UnityMainThreadDispatcher.IsMainThread)
             {
-                PlayerPrefs.SetString(key, value);
-                PlayerPrefs.Save();
+                try
+                {
+                    PlayerPrefs.SetString(key, safeValue);
+                    PlayerPrefs.Save();
+                }
+                catch { }
                 return;
             }
 
-            UnityMainThreadDispatcher.Enqueue(() =>
+            try
             {
-                try { PlayerPrefs.SetString(key, value); PlayerPrefs.Save(); }
-                catch { }
-            });
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    if (SVNLogBridge.IsShuttingDown) return;
+                    try
+                    {
+                        PlayerPrefs.SetString(key, safeValue);
+                        PlayerPrefs.Save();
+                    }
+                    catch { }
+                });
+            }
+            catch { }
         }
 
         public static void DeleteKey(string key)
         {
+            if (string.IsNullOrEmpty(key) || SVNLogBridge.IsShuttingDown)
+                return;
+
             if (UnityMainThreadDispatcher.IsMainThread)
             {
-                PlayerPrefs.DeleteKey(key);
-                PlayerPrefs.Save();
+                try
+                {
+                    PlayerPrefs.DeleteKey(key);
+                    PlayerPrefs.Save();
+                }
+                catch { }
                 return;
             }
 
-            UnityMainThreadDispatcher.Enqueue(() =>
+            try
             {
-                try { PlayerPrefs.DeleteKey(key); PlayerPrefs.Save(); }
-                catch { }
-            });
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    if (SVNLogBridge.IsShuttingDown) return;
+                    try
+                    {
+                        PlayerPrefs.DeleteKey(key);
+                        PlayerPrefs.Save();
+                    }
+                    catch { }
+                });
+            }
+            catch { }
         }
 
         // ===================================================================
@@ -94,24 +162,25 @@ namespace SVN.Core
 
         private static string _persistentDataPath;
         private static string _temporaryCachePath;
-        private static readonly object PathsLock = new();
+        private static readonly object PathsLock = new object();
 
         public static string PersistentDataPath
         {
             get
             {
-                var cached = Volatile.Read(ref _persistentDataPath);
+                string cached = Volatile.Read(ref _persistentDataPath);
                 if (cached != null) return cached;
 
                 lock (PathsLock)
                 {
                     if (_persistentDataPath != null) return _persistentDataPath;
 
-                    _persistentDataPath = UnityMainThreadDispatcher.IsMainThread
+                    string resolved = UnityMainThreadDispatcher.IsMainThread
                         ? Application.persistentDataPath
                         : ResolveViaDispatcher(nameof(Application.persistentDataPath));
 
-                    return _persistentDataPath;
+                    Volatile.Write(ref _persistentDataPath, resolved);
+                    return resolved;
                 }
             }
         }
@@ -120,18 +189,19 @@ namespace SVN.Core
         {
             get
             {
-                var cached = Volatile.Read(ref _temporaryCachePath);
+                string cached = Volatile.Read(ref _temporaryCachePath);
                 if (cached != null) return cached;
 
                 lock (PathsLock)
                 {
                     if (_temporaryCachePath != null) return _temporaryCachePath;
 
-                    _temporaryCachePath = UnityMainThreadDispatcher.IsMainThread
+                    string resolved = UnityMainThreadDispatcher.IsMainThread
                         ? Application.temporaryCachePath
                         : ResolveViaDispatcher(nameof(Application.temporaryCachePath));
 
-                    return _temporaryCachePath;
+                    Volatile.Write(ref _temporaryCachePath, resolved);
+                    return resolved;
                 }
             }
         }
@@ -139,12 +209,14 @@ namespace SVN.Core
         /// <summary>
         /// Odczyt main-only property przez dispatcher (blokująco z limitem —
         /// ścieżki resolve'ują się RAZ w życiu procesu i wyłącznie z fallbacku
-        /// bootstrapowego, nigdy w cyklu z managerLock; grace 100 ms nie
-        /// wystarczyłby na pierwszą klatkę). Switch po NAZWIE — jawnie, bez
-        /// delegat-generyki; każda gałąź woła surowe API i NIC więcej.
+        /// bootstrapowego, nigdy w cyklu z managerLock). Switch po NAZWIE —
+        /// jawnie, bez delegat-generyki; każda gałąź woła surowe API i NIC więcej.
         /// </summary>
         private static string ResolveViaDispatcher(string propertyName)
         {
+            if (SVNLogBridge.IsShuttingDown)
+                throw new OperationCanceledException($"SVNPrefs: shutting down while resolving '{propertyName}'.");
+
             var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             UnityMainThreadDispatcher.Enqueue(() =>
@@ -165,7 +237,7 @@ namespace SVN.Core
                 }
             });
 
-            if (!tcs.Task.Wait(TimeSpan.FromSeconds(2)))
+            if (!tcs.Task.Wait(PathResolveTimeout))
                 throw new InvalidOperationException($"SVNPrefs: timeout resolving '{propertyName}' via dispatcher.");
 
             if (tcs.Task.Status == TaskStatus.RanToCompletion && tcs.Task.Result != null)

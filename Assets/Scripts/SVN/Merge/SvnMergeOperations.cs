@@ -15,7 +15,7 @@ namespace SVN.Core
         private const int MaxUndoListRevisions = 1000;
 
         // =====================================================================
-        // KONTEKST ŚCIEŻEK — jedno źródło prawdy: SvnPathSettings (Settings UI)
+        // PATH CONTEXT — single source of truth: SvnPathSettings (Settings UI)
         // =====================================================================
 
         private sealed class MergeContext
@@ -30,13 +30,16 @@ namespace SVN.Core
 
         private static string ResolveOpDir(SVNMerge merge)
         {
+            if (merge?.SVNManager == null)
+                return null;
+
             try
             {
                 return SvnPathSettings.Load().GetOperationDir(merge.SVNManager.WorkingDir);
             }
             catch (Exception ex)
             {
-                merge.LogWarning($"[Paths] Nie udało się użyć anchora ({ex.Message}); używam WorkingDir.");
+                merge.LogWarning($"[Paths] Failed to use anchor ({ex.Message}); falling back to WorkingDir.");
                 return merge.SVNManager.WorkingDir;
             }
         }
@@ -61,8 +64,8 @@ namespace SVN.Core
             catch (Exception ex)
             {
                 throw new SvnPathException(
-                    $"Nie udało się odczytać 'svn info' w '{opDir}': {ex.Message}\n" +
-                    "Sprawdź Settings > Path Settings > WC anchor.");
+                    $"Failed to read 'svn info' in '{opDir}': {ex.Message}\n" +
+                    "Check Settings > Path Settings > WC anchor.");
             }
 
             string repoRoot =
@@ -77,10 +80,10 @@ namespace SVN.Core
             }
 
             if (string.IsNullOrWhiteSpace(repoRoot))
-                throw new SvnPathException("Repo root nieznany. Ustaw go w Settings > Path Settings (lub kliknij Detect).");
+                throw new SvnPathException("Repository root is unknown. Set it in Settings > Path Settings (or click Detect).");
 
             if (string.IsNullOrWhiteSpace(wc.Url))
-                throw new SvnPathException("Nie udało się ustalić URL working copy (anchor wskazuje na katalog poza WC?).");
+                throw new SvnPathException("Failed to determine working copy URL (does the anchor point outside the WC?).");
 
             paths.RepoRootUrl = repoRoot;
 
@@ -90,12 +93,11 @@ namespace SVN.Core
                 OpDir = opDir,
                 RepoRoot = repoRoot,
                 TrunkUrl = SvnLayoutResolver.BuildUrl(repoRoot, paths.TrunkRepoPath),
-                CurrentUrl = wc.Url,
+                CurrentUrl = wc.Url.Trim().TrimEnd('/'),
                 Wc = wc
             };
         }
 
-        /// Goła nazwa → kandydaci (branches/tags). Wymagamy jednoznaczności.
         private static async Task<string> ResolveSourceRepoPathAsync(
             SVNMerge merge,
             MergeContext ctx,
@@ -103,7 +105,7 @@ namespace SVN.Core
             CancellationToken token)
         {
             if (string.IsNullOrWhiteSpace(sourceInput))
-                throw new SvnPathException("Nie wybrano źródła merge (dropdown / Source input jest pusty).");
+                throw new SvnPathException("No merge source selected (dropdown / Source input is empty).");
 
             List<string> candidates = SvnLayoutResolver.GetBareNameCandidates(sourceInput, ctx.Paths);
 
@@ -114,6 +116,8 @@ namespace SVN.Core
 
             foreach (string candidate in candidates)
             {
+                token.ThrowIfCancellationRequested();
+
                 string url = SvnLayoutResolver.BuildUrl(ctx.RepoRoot, candidate);
 
                 if (await RemotePathExistsAsync(url, ctx.OpDir, token).ConfigureAwait(false))
@@ -125,13 +129,13 @@ namespace SVN.Core
 
             if (existing.Count > 1)
                 throw new SvnPathException(
-                    $"Nazwa '{sourceInput}' jest niejednoznaczna. Wpisz pełną ścieżkę repo-relative:\n" +
+                    $"Name '{sourceInput}' is ambiguous. Enter a full repo-relative path:\n" +
                     string.Join("\n", existing.Select(p => "  " + p)));
 
             throw new SvnPathException(
-                $"Nie znaleziono '{sourceInput}'. Sprawdzone ścieżki:\n" +
+                $"Could not find '{sourceInput}'. Checked paths:\n" +
                 string.Join("\n", candidates.Select(p => "  " + p)) +
-                "\nWpisz pełną ścieżkę repo-relative (np. 'branches/New') albo popraw Layout w Settings.");
+                "\nEnter a full repo-relative path (e.g., 'branches/New') or fix Layout in Settings.");
         }
 
         private static async Task<bool> RemotePathExistsAsync(
@@ -150,7 +154,7 @@ namespace SVN.Core
 
             try
             {
-                XmlDocument document = new XmlDocument();
+                XmlDocument document = new XmlDocument { XmlResolver = null };
                 document.LoadXml(output);
                 return document.SelectSingleNode("info/entry") != null;
             }
@@ -161,7 +165,7 @@ namespace SVN.Core
         }
 
         // =====================================================================
-        // BRAMKA ANCESTRY — bez bypassu. blockOnFailure=false tylko dla dry-run.
+        // ANCESTRY GATE — no bypass. blockOnFailure=false only for dry-run.
         // =====================================================================
 
         private static async Task<bool> EnsureAncestryAsync(
@@ -191,7 +195,7 @@ namespace SVN.Core
                 merge.LogErrorLocal($"[{tag}][Ancestry] {error}");
 
             merge.LogWarning(
-                $"[{tag}] Sprawdź Settings > Path Settings:\n" +
+                $"[{tag}] Check Settings > Path Settings:\n" +
                 $"  Repo root : {ctx.RepoRoot}\n" +
                 $"  WC anchor : '{ctx.Paths.WcAnchorLocalPath}'\n" +
                 $"  Layout    : trunk='{ctx.Paths.TrunkPath}', branches='{ctx.Paths.BranchesPath}', tags='{ctx.Paths.TagsPath}'\n" +
@@ -200,22 +204,26 @@ namespace SVN.Core
             if (blockOnFailure)
             {
                 merge.LogErrorLocal(
-                    $"[{tag}] Przerwano. Nie ma przełącznika 'ignore ancestry' — popraw ścieżki, nie obchodź checka.");
+                    $"[{tag}] Aborted. There is no 'ignore ancestry' bypass — fix the paths instead of skipping the check.");
                 return false;
             }
 
-            merge.LogWarning($"[{tag}] Dry-run kontynuowany diagnostycznie — SVN może zgłosić E195012.");
+            merge.LogWarning($"[{tag}] Dry-run continuing diagnostically — SVN may report E195012.");
             return true;
         }
 
         private static void LogAncestryFailure(SVNMerge merge, string tag, Exception ex)
         {
-            merge.LogErrorLocal($"[{tag}] E195012 / ancestry: {ex.Message}");
+            if (merge == null)
+                return;
+
+            string message = ex?.Message ?? "Unknown ancestry error.";
+            merge.LogErrorLocal($"[{tag}] E195012 / ancestry: {message}");
             merge.LogWarning(
-                $"[{tag}] To błąd konfiguracji ścieżki, nie coś do obejścia:\n" +
-                "  1) WC anchor musi wskazywać root brancha (nie root repo / nie kontener 'branches')\n" +
-                "  2) źródło musi dzielić linię historii z WC (svn copy, nie svn add)\n" +
-                "  3) popraw Settings > Path Settings i uruchom ponownie.");
+                $"[{tag}] This is a path configuration error, not something to bypass:\n" +
+                "  1) WC anchor must point to the branch root (not repo root or 'branches' container)\n" +
+                "  2) Source must share history with the WC (svn copy, not svn add)\n" +
+                "  3) Fix Settings > Path Settings and run again.");
         }
 
         // =====================================================================
@@ -254,7 +262,6 @@ namespace SVN.Core
                 merge._mergeCommandStarted = false;
                 merge._hadLocalChangesBeforeMerge = false;
 
-                // UWAGA: HasPendingMergeChanges/EnsureWcRootAsync działają na WorkingDir modułu.
                 await merge.EnsureWcRootAsync(token).ConfigureAwait(false);
 
                 merge._hadLocalChangesBeforeMerge =
@@ -338,6 +345,7 @@ namespace SVN.Core
                             token).ConfigureAwait(false))
                     {
                         merge.LogErrorLocal("[Merge] Aborted — could not determine merge range.");
+                        merge._snapshotManager.ClearRollbackSnapshot();
                         return;
                     }
                 }
@@ -350,10 +358,17 @@ namespace SVN.Core
                         token)
                     .ConfigureAwait(false);
 
+                bool hadSvnError = IsSvnErrorOutput(output);
                 await ProcessMergeResultAsync(merge, output, isDryRun, token).ConfigureAwait(false);
 
                 if (!isDryRun)
                 {
+                    if (hadSvnError && !await merge.HasPendingMergeChanges(token).ConfigureAwait(false))
+                    {
+                        merge._snapshotManager.ClearRollbackSnapshot();
+                    }
+
+                    token.ThrowIfCancellationRequested();
                     await merge.SVNManager.RefreshStatus().ConfigureAwait(false);
                     await merge.RefreshResolveUI().ConfigureAwait(false);
                 }
@@ -369,7 +384,7 @@ namespace SVN.Core
             catch (SvnPathException ex)
             {
                 merge.LogErrorLocal($"[Merge][Paths] {ex.Message}");
-                merge.LogWarning("Ustaw ścieżki w Settings > Path Settings (Detect / WC anchor / Source).");
+                merge.LogWarning("Configure paths in Settings > Path Settings (Detect / WC anchor / Source).");
 
                 if (snapshotSessionStarted && !merge._mergeCommandStarted)
                     merge._snapshotManager.ClearRollbackSnapshot();
@@ -540,7 +555,7 @@ namespace SVN.Core
             string revisionList = merge._snapshotManager.LastMergeRevisionList;
 
             merge.LogInfo($"[{operationName}] Source : {source}");
-            merge.LogInfo($"[{operationName}] Range  : r{revisionBefore} → r{revisionAfter}");
+            merge.LogInfo($"[{operationName}] Range  : r{revisionBefore} -> r{revisionAfter}");
             merge.LogInfo($"[{operationName}] Anchor : {ctx.OpDir}");
 
             if (!string.IsNullOrWhiteSpace(revisionList))
@@ -558,7 +573,7 @@ namespace SVN.Core
                     merge.LogWarning($"Snapshot branch : {snapshotWorkingCopyUrl}");
                     merge.LogWarning($"Current branch  : {ctx.CurrentUrl ?? "(unknown)"}");
                     merge.LogWarning(
-                        "Jeśli używasz anchora, upewnij się że jest ten sam co w momencie merge.");
+                        "If you are using an anchor, make sure it matches the one used during the merge.");
                     return;
                 }
             }
@@ -582,6 +597,11 @@ namespace SVN.Core
                 {
                     baseArgs = BuildReverseRevisionCommand(revisions, source);
                     useList = true;
+                }
+                else
+                {
+                    merge.LogWarning(
+                        $"[{operationName}] Stored revision list '{revisionList}' is invalid; falling back to range r{revisionAfter}:r{revisionBefore}.");
                 }
             }
 
@@ -637,7 +657,6 @@ namespace SVN.Core
             }
             catch (Exception ex) when (IsAncestryError(ex))
             {
-                // BEZ --ignore-ancestry: reverse merge też musi dzielić historię.
                 LogAncestryFailure(merge, operationName, ex);
                 throw;
             }
@@ -648,10 +667,12 @@ namespace SVN.Core
                 return;
             }
 
+            token.ThrowIfCancellationRequested();
+
             if (autoCommit)
             {
                 string message =
-                    $"Undo merge from {source} (r{revisionBefore}→r{revisionAfter})";
+                    $"Undo merge from {source} (r{revisionBefore}->r{revisionAfter})";
 
                 string commitOutput = await SvnRunner.RunAsync(
                     $"commit -m {SvnMergeUrlResolver.EscapeSvnArg(message)} --no-unlock",
@@ -717,7 +738,7 @@ namespace SVN.Core
 
                 CancellationToken token = cts.Token;
 
-                // Operacja ratunkowa — nie zależy od zdalnego 'svn info'.
+                // Rescue operation — does not depend on remote 'svn info'.
                 string opDir = ResolveOpDir(merge);
 
                 await RunWithHeartbeatAsync(
@@ -784,8 +805,8 @@ namespace SVN.Core
                 MergeContext ctx = await ResolveContextAsync(merge, token).ConfigureAwait(false);
                 string trunkUrl = ctx.TrunkUrl;
 
-                merge.LogInfo($"Trunk (z ustawień): {trunkUrl}");
-                merge.LogInfo($"Current           : {ctx.CurrentUrl}");
+                merge.LogInfo($"Trunk (from settings): {trunkUrl}");
+                merge.LogInfo($"Current              : {ctx.CurrentUrl}");
 
                 if (SVNMerge.Normalize(ctx.CurrentUrl) == SVNMerge.Normalize(trunkUrl))
                 {
@@ -809,8 +830,8 @@ namespace SVN.Core
                 {
                     merge.LogErrorLocal("[Comparison] mergeinfo failed; comparison unavailable.");
                     merge.LogWarning(
-                        "Najczęstsza przyczyna: brak wspólnej linii historii (E195012) — " +
-                        "sprawdź WC anchor oraz ścieżkę trunka w Settings > Path Settings.");
+                        "Most common cause: no common history line (E195012) — " +
+                        "check WC anchor and trunk path in Settings > Path Settings.");
                     return;
                 }
 
@@ -854,7 +875,7 @@ namespace SVN.Core
         }
 
         // =====================================================================
-        // FORCE SYNC FROM TRUNK  (nazwa zostaje dla UI; BEZ ignore-ancestry)
+        // FORCE SYNC FROM TRUNK (name kept for UI; NO ignore-ancestry)
         // =====================================================================
 
         public static async Task ForceMergeFromTrunkAsync(
@@ -871,8 +892,8 @@ namespace SVN.Core
                 merge._lastForceMergeClickTime = Time.unscaledTime;
                 merge.LogWarningBlock(
                     "FORCE SYNC",
-                    "Ta operacja dociąga WSZYSTKIE zaległe rewizje ze skonfigurowanego trunka (lub wskazanego źródła).\n" +
-                    "Ancestry NIE jest ignorowane — mergeinfo pozostaje spójne.\n" +
+                    "This operation pulls ALL pending revisions from the configured trunk (or specified source).\n" +
+                    "Ancestry is NOT ignored — mergeinfo remains consistent.\n" +
                     "Press the button again within 5 seconds to confirm.");
                 return;
             }
@@ -953,6 +974,7 @@ namespace SVN.Core
                         merge, sourceUrl, ctx.CurrentUrl, ctx.OpDir, token).ConfigureAwait(false))
                 {
                     merge.LogErrorLocal("[Force Sync] Aborted — could not determine merge range.");
+                    merge._snapshotManager.ClearRollbackSnapshot();
                     return;
                 }
 
@@ -967,6 +989,7 @@ namespace SVN.Core
                     if (revisions.Count == 0)
                     {
                         merge.LogErrorLocal("[Force Sync] Stored revision list is invalid.");
+                        merge._snapshotManager.ClearRollbackSnapshot();
                         return;
                     }
 
@@ -985,12 +1008,20 @@ namespace SVN.Core
                 string output = await RunWithHeartbeatAsync(
                     merge, args, ctx.OpDir, true, token, "Force Sync").ConfigureAwait(false);
 
+                bool hadSvnError = IsSvnErrorOutput(output);
                 await ProcessMergeResultAsync(merge, output, false, token).ConfigureAwait(false);
 
+                if (hadSvnError && !await merge.HasPendingMergeChanges(token).ConfigureAwait(false))
+                {
+                    merge._snapshotManager.ClearRollbackSnapshot();
+                }
+
+                token.ThrowIfCancellationRequested();
                 await merge.SVNManager.RefreshStatus().ConfigureAwait(false);
                 await merge.RefreshResolveUI().ConfigureAwait(false);
 
-                merge.LogWarning("Please commit this merge immediately to record the history.");
+                if (!hadSvnError)
+                    merge.LogWarning("Please commit this merge immediately to record the history.");
             }
             catch (OperationCanceledException)
             {
@@ -1026,7 +1057,7 @@ namespace SVN.Core
         }
 
         // =====================================================================
-        // REPAIR MERGE HISTORY (record-only, BEZ ignore-ancestry)
+        // REPAIR MERGE HISTORY (record-only, NO ignore-ancestry)
         // =====================================================================
 
         public static async Task RepairMergeHistoryAsync(SVNMerge merge)
@@ -1078,9 +1109,9 @@ namespace SVN.Core
                 {
                     merge.LogErrorLocal(
                         "[RepairMergeHistory] This operation must be performed on configured trunk.");
-                    merge.LogWarning($"Trunk (ustawienia): {ctx.TrunkUrl}");
-                    merge.LogWarning($"Current           : {ctx.CurrentUrl}");
-                    merge.LogWarning("Przełącz się na trunk (lub popraw ścieżkę trunka w Settings).");
+                    merge.LogWarning($"Trunk (from settings): {ctx.TrunkUrl}");
+                    merge.LogWarning($"Current              : {ctx.CurrentUrl}");
+                    merge.LogWarning("Switch to trunk (or fix the trunk path in Settings).");
                     return;
                 }
 
@@ -1127,7 +1158,6 @@ namespace SVN.Core
                         "Review them before committing the mergeinfo change.");
                 }
 
-                // Bez --ignore-ancestry: jeśli SVN odmówi, to sygnał że ścieżka jest zła.
                 string args =
                     $"merge --record-only " +
                     $"{SvnMergeUrlResolver.EscapeSvnArg(sourceUrl)} " +
@@ -1140,6 +1170,10 @@ namespace SVN.Core
                 try
                 {
                     output = await SvnRunner.RunAsync(args, ctx.OpDir, true, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
                 }
                 catch (Exception ex) when (IsAncestryError(ex))
                 {
@@ -1156,7 +1190,9 @@ namespace SVN.Core
                 merge.LogSuccess("[RepairMergeHistory] Mergeinfo successfully recorded.");
                 merge.LogWarning("Please review and commit this change.");
 
+                token.ThrowIfCancellationRequested();
                 await merge.SVNManager.RefreshStatus().ConfigureAwait(false);
+                await merge.RefreshResolveUI().ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -1275,7 +1311,7 @@ namespace SVN.Core
                         merge, ctx, sourceRepoPath, "Cherry-pick", !isDryRun, token).ConfigureAwait(false))
                     return;
 
-                string revisionDescription = string.Join(", ", revisions.Select(r => r.ToString()));
+                string revisionDescription = string.Join(", ", revisions);
 
                 merge.LogInfoBlock(
                     "CHERRY-PICK SESSION START",
@@ -1295,9 +1331,10 @@ namespace SVN.Core
 
                     if (revisions.Count <= MaxUndoListRevisions)
                     {
+                        long firstPeg = Math.Max(0, revisions[0] - 1);
                         merge._snapshotManager.SetSnapshot(
                             sourceUrl,
-                            (revisions[0] - 1).ToString(),
+                            firstPeg.ToString(),
                             revisions[revisions.Count - 1].ToString(),
                             string.Join(",", revisions),
                             ctx.CurrentUrl);
@@ -1317,7 +1354,6 @@ namespace SVN.Core
                     }
                 }
 
-                // -c zamiast -r: svn log przyjmuje listę rewizji po -c.
                 string logArgs =
                     $"log -c {string.Join(",", revisions)} -v --xml " +
                     $"{SvnMergeUrlResolver.EscapeSvnArg(sourceUrl)} --non-interactive";
@@ -1368,10 +1404,17 @@ namespace SVN.Core
                     throw;
                 }
 
+                bool hadSvnError = IsSvnErrorOutput(output);
                 await ProcessMergeResultAsync(merge, output, isDryRun, token).ConfigureAwait(false);
 
                 if (!isDryRun)
                 {
+                    if (hadSvnError && !await merge.HasPendingMergeChanges(token).ConfigureAwait(false))
+                    {
+                        merge._snapshotManager.ClearRollbackSnapshot();
+                    }
+
+                    token.ThrowIfCancellationRequested();
                     await merge.SVNManager.RefreshStatus().ConfigureAwait(false);
                     await merge.RefreshResolveUI().ConfigureAwait(false);
                 }
@@ -1409,10 +1452,6 @@ namespace SVN.Core
             }
         }
 
-        // =====================================================================
-        // CORE HELPERS
-        // =====================================================================
-
         private static async Task<bool> CheckMergeEligibilityAsync(
             SVNMerge merge,
             MergeContext ctx,
@@ -1421,10 +1460,18 @@ namespace SVN.Core
             bool currentIsTrunk,
             CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
+
             string trunkUrl = ctx.TrunkUrl;
 
             if (!sourceIsTrunk && currentIsTrunk)
             {
+                if (string.IsNullOrWhiteSpace(trunkUrl))
+                {
+                    merge.LogErrorLocal("[Merge] Trunk URL is not configured; reintegrate check aborted.");
+                    return false;
+                }
+
                 merge.LogInfo("[Merge] Reintegrate detected. Checking synchronization...");
 
                 string eligible = await RunWithHeartbeatAsync(
@@ -1507,7 +1554,7 @@ namespace SVN.Core
                 return true;
             }
 
-            long firstPeg = revisions[0] - 1;
+            long firstPeg = Math.Max(0, revisions[0] - 1);
             long lastEligible = revisions[revisions.Count - 1];
 
             merge._snapshotManager.SetSnapshot(
@@ -1521,7 +1568,7 @@ namespace SVN.Core
 
             merge.LogInfoBlock(
                 "MERGE SNAPSHOT CREATED",
-                $"Eligible: r{revisions[0]} → r{lastEligible}\n" +
+                $"Eligible: r{revisions[0]} -> r{lastEligible}\n" +
                 "(Undo will reverse exactly these revisions)");
 
             return true;
@@ -1664,16 +1711,14 @@ namespace SVN.Core
             return null;
         }
 
-        // =====================================================================
-        // REVISION PARSING / REFLECTION
-        // =====================================================================
-
         private static List<long> ExpandRevisionItems<T>(IEnumerable<T> items)
         {
-            List<long> revisions = new List<long>();
-
+            var result = new List<long>();
             if (items == null)
-                return revisions;
+                return result;
+
+            var unique = new HashSet<long>();
+            var memberCache = new Dictionary<Type, (Func<object, long?> getStart, Func<object, long?> getEnd, Func<object, bool?> getIsRange)>();
 
             foreach (T item in items)
             {
@@ -1682,39 +1727,25 @@ namespace SVN.Core
 
                 if (item is long longValue)
                 {
-                    if (longValue <= 0)
+                    if (longValue <= 0 || !AddRevision(longValue))
                         return new List<long>();
-
-                    revisions.Add(longValue);
-
-                    if (revisions.Count > MaxUndoListRevisions)
-                        return new List<long>();
-
                     continue;
                 }
 
                 if (item is int intValue)
                 {
-                    if (intValue <= 0)
+                    if (intValue <= 0 || !AddRevision(intValue))
                         return new List<long>();
-
-                    revisions.Add(intValue);
-
-                    if (revisions.Count > MaxUndoListRevisions)
-                        return new List<long>();
-
                     continue;
                 }
 
                 if (item is string textValue)
                 {
                     string trimmed = textValue.Trim();
-
                     if (trimmed.Length == 0)
                         return new List<long>();
 
                     int separator = trimmed.IndexOf('-');
-
                     if (separator < 0)
                         separator = trimmed.IndexOf(':');
 
@@ -1726,174 +1757,214 @@ namespace SVN.Core
                             return new List<long>();
                         }
 
-                        if (rangeStart <= 0 || rangeEnd < rangeStart)
-                            return new List<long>();
-
-                        if (rangeEnd - rangeStart > MaxUndoListRevisions)
+                        if (rangeStart <= 0 || rangeEnd < rangeStart || rangeEnd - rangeStart > MaxUndoListRevisions)
                             return new List<long>();
 
                         for (long revision = rangeStart; revision <= rangeEnd; revision++)
                         {
-                            revisions.Add(revision);
-
-                            if (revisions.Count > MaxUndoListRevisions)
+                            if (!AddRevision(revision))
                                 return new List<long>();
                         }
                     }
                     else
                     {
-                        if (!long.TryParse(trimmed, out long single) || single <= 0)
-                            return new List<long>();
-
-                        revisions.Add(single);
-
-                        if (revisions.Count > MaxUndoListRevisions)
+                        if (!long.TryParse(trimmed, out long single) || single <= 0 || !AddRevision(single))
                             return new List<long>();
                     }
 
                     continue;
                 }
 
-                if (!TryGetLongMember(item, new[] { "Start", "StartRevision", "From", "Item1", "Revision" }, out long start))
+                Type itemType = item.GetType();
+                if (!memberCache.TryGetValue(itemType, out var accessors))
+                {
+                    accessors = BuildRevisionAccessors(itemType);
+                    memberCache[itemType] = accessors;
+                }
+
+                long? startOpt = accessors.getStart?.Invoke(item);
+                if (!startOpt.HasValue || startOpt.Value <= 0)
                     return new List<long>();
 
-                if (start <= 0)
-                    return new List<long>();
-
-                bool hasEnd = TryGetLongMember(item, new[] { "End", "EndRevision", "To", "Item2" }, out long end);
-                bool isRange = false;
-
-                if (TryGetBoolMember(item, new[] { "IsRange" }, out bool rangeFlag))
-                    isRange = rangeFlag;
-
-                if (hasEnd && end != start)
-                    isRange = true;
+                long start = startOpt.Value;
+                long? endOpt = accessors.getEnd?.Invoke(item);
+                bool isRange = accessors.getIsRange?.Invoke(item) == true || (endOpt.HasValue && endOpt.Value != start);
 
                 if (isRange)
                 {
-                    if (!hasEnd)
+                    if (!endOpt.HasValue)
                         return new List<long>();
 
-                    if (end < start)
-                        return new List<long>();
-
-                    if (end - start > MaxUndoListRevisions)
+                    long end = endOpt.Value;
+                    if (end < start || end - start > MaxUndoListRevisions)
                         return new List<long>();
 
                     for (long revision = start; revision <= end; revision++)
                     {
-                        revisions.Add(revision);
-
-                        if (revisions.Count > MaxUndoListRevisions)
+                        if (!AddRevision(revision))
                             return new List<long>();
                     }
                 }
                 else
                 {
-                    revisions.Add(start);
-
-                    if (revisions.Count > MaxUndoListRevisions)
+                    if (!AddRevision(start))
                         return new List<long>();
                 }
             }
 
-            return revisions.Distinct().OrderBy(revision => revision).ToList();
+            result.Sort();
+            return result;
+
+            bool AddRevision(long rev)
+            {
+                if (!unique.Add(rev))
+                    return true;
+
+                if (result.Count >= MaxUndoListRevisions)
+                    return false;
+
+                result.Add(rev);
+                return true;
+            }
         }
 
-        private static bool TryGetLongMember(object obj, string[] names, out long value)
+        private static (Func<object, long?> getStart, Func<object, long?> getEnd, Func<object, bool?> getIsRange)
+            BuildRevisionAccessors(Type type)
         {
-            value = 0;
+            Func<object, long?> getStart = CreateLongAccessor(
+                type,
+                new[] { "Start", "StartRevision", "From", "Item1", "Revision" });
 
-            if (obj == null)
-                return false;
+            Func<object, long?> getEnd = CreateLongAccessor(
+                type,
+                new[] { "End", "EndRevision", "To", "Item2" });
 
-            Type type = obj.GetType();
+            Func<object, bool?> getIsRange = CreateBoolAccessor(
+                type,
+                new[] { "IsRange" });
+
+            return (getStart, getEnd, getIsRange);
+        }
+
+        private static Func<object, long?> CreateLongAccessor(Type type, string[] names)
+        {
+            if (type == null || names == null)
+                return null;
 
             foreach (string name in names)
             {
                 PropertyInfo property = type.GetProperty(name);
-
                 if (property != null && property.CanRead)
                 {
-                    object raw = property.GetValue(obj, null);
-
-                    if (raw != null)
+                    return obj =>
                     {
-                        try
-                        {
-                            value = Convert.ToInt64(raw);
-                            return true;
-                        }
-                        catch
-                        {
-                            return false;
-                        }
-                    }
+                        object raw = property.GetValue(obj, null);
+                        if (raw == null)
+                            return null;
+
+                        try { return Convert.ToInt64(raw); }
+                        catch { return null; }
+                    };
                 }
 
                 FieldInfo field = type.GetField(name);
-
                 if (field != null)
                 {
-                    object raw = field.GetValue(obj);
-
-                    if (raw != null)
+                    return obj =>
                     {
-                        try
-                        {
-                            value = Convert.ToInt64(raw);
-                            return true;
-                        }
-                        catch
-                        {
-                            return false;
-                        }
-                    }
+                        object raw = field.GetValue(obj);
+                        if (raw == null)
+                            return null;
+
+                        try { return Convert.ToInt64(raw); }
+                        catch { return null; }
+                    };
                 }
             }
 
-            return false;
+            return null;
         }
 
-        private static bool TryGetBoolMember(object obj, string[] names, out bool value)
+        private static Func<object, bool?> CreateBoolAccessor(Type type, string[] names)
         {
-            value = false;
-
-            if (obj == null)
-                return false;
-
-            Type type = obj.GetType();
+            if (type == null || names == null)
+                return null;
 
             foreach (string name in names)
             {
                 PropertyInfo property = type.GetProperty(name);
-
                 if (property != null && property.CanRead)
                 {
-                    object raw = property.GetValue(obj, null);
-
-                    if (raw is bool boolValue)
-                    {
-                        value = boolValue;
-                        return true;
-                    }
+                    return obj => property.GetValue(obj, null) is bool b ? b : (bool?)null;
                 }
 
                 FieldInfo field = type.GetField(name);
-
                 if (field != null)
                 {
-                    object raw = field.GetValue(obj);
-
-                    if (raw is bool boolFieldValue)
-                    {
-                        value = boolFieldValue;
-                        return true;
-                    }
+                    return obj => field.GetValue(obj) is bool b ? b : (bool?)null;
                 }
             }
 
-            return false;
+            return null;
+        }
+
+        private static async Task DetectCustomLayoutAsync(SvnPathSettings settings, string workingDir)
+        {
+            try
+            {
+                string listOutput = await SvnRunner.RunAsync(
+                    $"list {SvnMergeUrlResolver.EscapeSvnArg(settings.RepoRootUrl)} --non-interactive",
+                    workingDir,
+                    false,
+                    CancellationToken.None).ConfigureAwait(false);
+
+                if (string.IsNullOrWhiteSpace(listOutput))
+                    return;
+
+                var entries = listOutput
+                    .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                    .Select(x => x.Trim().TrimEnd('/'))
+                    .Where(x => !string.IsNullOrWhiteSpace(x))
+                    .ToList();
+
+                bool hasTrunk = entries.Any(e => e.Equals("trunk", StringComparison.OrdinalIgnoreCase) ||
+                                                 e.Equals("main", StringComparison.OrdinalIgnoreCase) ||
+                                                 e.Equals("master", StringComparison.OrdinalIgnoreCase));
+                bool hasBranches = entries.Contains("branches", StringComparer.OrdinalIgnoreCase);
+                bool hasTags = entries.Contains("tags", StringComparer.OrdinalIgnoreCase);
+
+                if (!hasTrunk && !hasBranches && !hasTags && entries.Count > 1)
+                {
+                    string currentUrl = await SvnRunner.GetRepoUrlAsync(workingDir, CancellationToken.None)
+                        .ConfigureAwait(false);
+
+                    string rootNorm = (settings.RepoRootUrl ?? string.Empty).Trim().TrimEnd('/');
+                    string curNorm = (currentUrl ?? string.Empty).Trim().TrimEnd('/');
+
+                    if (!string.IsNullOrWhiteSpace(rootNorm) &&
+                        !string.IsNullOrWhiteSpace(curNorm) &&
+                        curNorm.StartsWith(rootNorm, StringComparison.OrdinalIgnoreCase) &&
+                        curNorm.Length > rootNorm.Length)
+                    {
+                        string relativePath = curNorm.Substring(rootNorm.Length).Trim('/');
+                        string[] parts = relativePath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+
+                        if (parts.Length >= 2)
+                        {
+                            settings.LayoutRoot = parts[0];
+                            SVNLogBridge.LogLine(
+                                $"<color=green>[Paths]</color> Detected custom layout: project='{parts[0]}'");
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+            }
         }
 
         private static SVNMerge.MergeFileResult ParseCherryPickLogXml(
@@ -1911,7 +1982,7 @@ namespace SVN.Core
 
             try
             {
-                XmlDocument document = new XmlDocument();
+                XmlDocument document = new XmlDocument { XmlResolver = null };
                 document.LoadXml(xmlOutput);
 
                 XmlNodeList logEntries = document.SelectNodes("descendant::logentry");
@@ -1936,7 +2007,11 @@ namespace SVN.Core
 
                     foreach (XmlNode pathNode in pathNodes)
                     {
-                        string action = pathNode.Attributes?["action"]?.Value ?? "M";
+                        string action = pathNode.Attributes?["action"]?.Value;
+                        char state = string.IsNullOrWhiteSpace(action)
+                            ? 'M'
+                            : char.ToUpperInvariant(action.Trim()[0]);
+
                         string filePath = pathNode.InnerText?.Trim() ?? string.Empty;
 
                         if (filePath.Length == 0)
@@ -1954,7 +2029,7 @@ namespace SVN.Core
                             }
                         }
 
-                        string key = $"{action}:{filePath}";
+                        string key = $"{state}:{filePath}";
 
                         if (!seenPaths.Add(key))
                             continue;
@@ -1963,7 +2038,7 @@ namespace SVN.Core
                             new SVNMerge.MergeFileInfo
                             {
                                 Path = filePath,
-                                State = char.ToUpperInvariant(action[0])
+                                State = state
                             });
                     }
                 }
@@ -1993,18 +2068,23 @@ namespace SVN.Core
 
             if (string.IsNullOrWhiteSpace(currentUuid))
             {
-                currentUuid = (await SvnRunner.RunAsync(
+                string rawCurrent = await SvnRunner.RunAsync(
                         "info --show-item repos-uuid",
                         ctx.OpDir,
                         false,
-                        token).ConfigureAwait(false))?.Trim();
+                        token).ConfigureAwait(false);
+
+                if (!IsSvnErrorOutput(rawCurrent))
+                    currentUuid = rawCurrent?.Trim();
             }
 
-            string sourceUuid = (await SvnRunner.RunAsync(
+            string rawSource = await SvnRunner.RunAsync(
                     $"info {SvnMergeUrlResolver.EscapeSvnArg(sourceUrl)} --show-item repos-uuid",
                     ctx.OpDir,
                     false,
-                    token).ConfigureAwait(false))?.Trim();
+                    token).ConfigureAwait(false);
+
+            string sourceUuid = IsSvnErrorOutput(rawSource) ? null : rawSource?.Trim();
 
             return !string.IsNullOrWhiteSpace(currentUuid) &&
                    !string.IsNullOrWhiteSpace(sourceUuid) &&
@@ -2080,16 +2160,32 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(raw))
                 return new List<long>();
 
-            return raw
-                .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-                .Select(line => line.Trim())
-                .Where(line => line.StartsWith("r", StringComparison.OrdinalIgnoreCase))
-                .Select(line => line.Substring(1))
-                .Select(line => long.TryParse(line, out long revision) ? revision : -1)
-                .Where(revision => revision > 0)
-                .Distinct()
-                .OrderBy(revision => revision)
-                .ToList();
+            var revisions = new List<long>();
+            var seen = new HashSet<long>();
+
+            foreach (string rawLine in raw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string line = rawLine.Trim();
+                if (line.Length < 2 || (line[0] != 'r' && line[0] != 'R'))
+                    continue;
+
+                int i = 1;
+                while (i < line.Length && char.IsDigit(line[i]))
+                    i++;
+
+                if (i == 1)
+                    continue;
+
+                if (long.TryParse(line.Substring(1, i - 1), out long revision) &&
+                    revision > 0 &&
+                    seen.Add(revision))
+                {
+                    revisions.Add(revision);
+                }
+            }
+
+            revisions.Sort();
+            return revisions;
         }
 
         private static List<long> ParseStoredRevisionList(string raw)
@@ -2203,6 +2299,8 @@ namespace SVN.Core
                 if (string.IsNullOrWhiteSpace(diffOutput))
                     return null;
 
+                string normalizedRoot = (repoRoot ?? string.Empty).Trim().TrimEnd('/');
+
                 foreach (string line in diffOutput.Split(
                              new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
                 {
@@ -2224,8 +2322,11 @@ namespace SVN.Core
                     if (colonIndex > 0)
                         candidate = candidate.Substring(0, colonIndex);
 
-                    if (candidate.StartsWith("/", StringComparison.Ordinal))
-                        candidate = $"{repoRoot.TrimEnd('/')}{candidate}";
+                    if (candidate.StartsWith("/", StringComparison.Ordinal) &&
+                        !string.IsNullOrWhiteSpace(normalizedRoot))
+                    {
+                        candidate = $"{normalizedRoot}{candidate}";
+                    }
 
                     if (Uri.TryCreate(candidate, UriKind.Absolute, out Uri uri) &&
                         IsSupportedSvnScheme(uri.Scheme))
@@ -2253,7 +2354,7 @@ namespace SVN.Core
 
             try
             {
-                XmlDocument document = new XmlDocument();
+                XmlDocument document = new XmlDocument { XmlResolver = null };
                 document.LoadXml(xmlOutput);
 
                 XmlNodeList entries = document.SelectNodes("descendant::logentry");

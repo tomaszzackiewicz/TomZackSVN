@@ -1,91 +1,181 @@
 using System;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using SFB;
 using SVN.Core;
 using UnityEngine;
 
+[DisallowMultipleComponent]
 public class RevisionPanel : MonoBehaviour
 {
     private SVNUI svnUI;
     private SVNManager svnManager;
+    private bool _isDestroyed;
+    private int _sessionVersion;
+
+    private void Awake()
+    {
+        _isDestroyed = false;
+        EnsureBound();
+    }
+
+    private void OnEnable()
+    {
+        _isDestroyed = false;
+        Interlocked.Increment(ref _sessionVersion);
+        EnsureBound();
+    }
+
+    private void OnDisable()
+    {
+        Interlocked.Increment(ref _sessionVersion);
+    }
+
+    private void OnDestroy()
+    {
+        _isDestroyed = true;
+        Interlocked.Increment(ref _sessionVersion);
+        svnUI = null;
+        svnManager = null;
+    }
+
+    private bool EnsureBound()
+    {
+        if (svnUI == null)
+            svnUI = SVNUI.Instance;
+
+        if (svnManager == null)
+            svnManager = SVNManager.Instance;
+
+        return svnManager != null;
+    }
+
+    private bool CanHandleAction()
+    {
+        return !_isDestroyed && isActiveAndEnabled && !SVNLogBridge.IsShuttingDown;
+    }
 
     private SVNRevision GetModule()
     {
-        if (svnManager == null) svnManager = SVNManager.Instance;
-        var module = svnManager?.GetModule<SVNRevision>();
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return null;
+
+        EnsureBound();
+        SVNRevision module = svnManager?.GetModule<SVNRevision>();
         if (module == null)
-            SVNLogBridge.LogError("[RevisionPanel] SVNRevision module is not available.");
+            LogErrorSafe("[RevisionPanel] SVNRevision module is not available.");
         return module;
     }
 
     public void Button_BrowsePath()
     {
-        var module = GetModule();
-        if (module != null)
-            module.BrowsePath();
+        if (!CanHandleAction()) return;
+        SVNRevision module = GetModule();
+        if (module == null) return;
+
+        try { module.BrowsePath(); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
     }
 
-    public void Button_UpdateToRevision() { var m = GetModule(); if (m != null) m.UpdateToRevisionButton(); }
-    public void Button_ExportRevision() { var m = GetModule(); if (m != null) m.ExportRevisionButton(); }
-    public void Button_RevertRevision() { var m = GetModule(); if (m != null) m.RevertCommitsButton(); }
-    public void Button_RestoreSingleFileFromRevision() => RestoreSingleFileFromRevisionAsync();
-    public void Button_ExtractSingleFileFromRevision() => ExtractSingleFileFromRevisionAsync();
-    public void Button_ExtractFolderFromRevision() => ExtractFolderFromRevisionAsync();
-    public void Button_RevertForPath() => RevertPathFromInputAsync();
-    public void Button_DiffRevisionRange() => DiffRevisionRangeFromInputAsync();
-    public void Button_DiffRevisionRangeExternal() => DiffRevisionRangeFromInputAsync(openExternal: true);
+    public void Button_UpdateToRevision() => InvokeModule(m => m.UpdateToRevisionButton(), nameof(SVNRevision.UpdateToRevisionButton));
+    public void Button_ExportRevision() => InvokeModule(m => m.ExportRevisionButton(), nameof(SVNRevision.ExportRevisionButton));
+    public void Button_RevertRevision() => InvokeModule(m => m.RevertCommitsButton(), nameof(SVNRevision.RevertCommitsButton));
 
-    public void Button_BackToSnapshots()
+    public void Button_RestoreSingleFileFromRevision() => RunAsync(RestoreSingleFileFromRevisionAsync, nameof(RestoreSingleFileFromRevisionAsync));
+    public void Button_ExtractSingleFileFromRevision() => RunAsync(ExtractSingleFileFromRevisionAsync, nameof(ExtractSingleFileFromRevisionAsync));
+    public void Button_ExtractFolderFromRevision() => RunAsync(ExtractFolderFromRevisionAsync, nameof(ExtractFolderFromRevisionAsync));
+    public void Button_RevertForPath() => RunAsync(RevertPathFromInputAsync, nameof(RevertPathFromInputAsync));
+    public void Button_DiffRevisionRange() => RunAsync(() => DiffRevisionRangeFromInputAsync(openExternal: false), nameof(DiffRevisionRangeFromInputAsync));
+    public void Button_DiffRevisionRangeExternal() => RunAsync(() => DiffRevisionRangeFromInputAsync(openExternal: true), "DiffRevisionRangeExternal");
+
+    private void InvokeModule(Action<SVNRevision> action, string operationName)
     {
-        if (svnManager == null) svnManager = SVNManager.Instance;
+        if (!CanHandleAction() || action == null)
+            return;
 
-        svnManager?.PanelHandler?.Button_OpenSnapshot();
+        SVNRevision module = GetModule();
+        if (module == null)
+            return;
 
-        var snapshotPanel = FileSnapshotPanel.GetOrFind();
-        if (snapshotPanel != null)
+        try { action(module); }
+        catch (Exception ex)
         {
-            snapshotPanel.gameObject.SetActive(true);
-            snapshotPanel.EnsureInitialized();
+            LogErrorSafe($"[RevisionPanel] {operationName} failed: {ex.Message}");
+            LogExceptionSafe(ex);
         }
     }
 
-    private async void RevertPathFromInputAsync()
+    public void Button_BackToSnapshots()
     {
-        if (svnUI == null) svnUI = SVNUI.Instance;
-        if (svnManager == null) svnManager = SVNManager.Instance;
+        if (!CanHandleAction())
+            return;
+
+        EnsureBound();
+
+        try { svnManager?.PanelHandler?.Button_OpenSnapshot(); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
+
+        try
+        {
+            FileSnapshotPanel snapshotPanel = FileSnapshotPanel.GetOrFind();
+            if (snapshotPanel != null)
+            {
+                if (!snapshotPanel.gameObject.activeSelf)
+                    snapshotPanel.gameObject.SetActive(true);
+
+                snapshotPanel.EnsureInitialized();
+            }
+        }
+        catch (Exception ex)
+        {
+            LogExceptionSafe(ex);
+        }
+    }
+
+    private async Task RevertPathFromInputAsync()
+    {
+        int version = _sessionVersion;
+        if (!CanHandleAction() || !EnsureBound())
+            return;
 
         if (svnUI == null)
         {
-            SVNLogBridge.LogError("[RevisionPanel] SVNUI.Instance is not ready yet.");
+            LogErrorSafe("[RevisionPanel] SVNUI.Instance is not ready yet.");
             return;
         }
         if (svnUI.RevisionFilePathInput == null)
         {
-            SVNLogBridge.LogError("[RevisionPanel] RevisionFilePathInput is not assigned in SVNUI.");
+            LogErrorSafe("[RevisionPanel] RevisionFilePathInput is not assigned in SVNUI.");
             return;
         }
 
         string path = svnUI.RevisionFilePathInput.text?.Trim();
         if (string.IsNullOrWhiteSpace(path))
         {
-            SVNLogBridge.LogLine("<color=#FFAA00>[Revert Path] Please enter a file or folder path.</color>");
+            LogLineSafe($"<color={SVNColors.Warning}>[Revert Path] Please enter a file or folder path.</color>");
             return;
         }
 
-        var module = GetModule();
-        if (module == null) return;
+        SVNRevision module = GetModule();
+        if (module == null)
+            return;
 
-        await module.RevertPathAsync(path);
+        await module.RevertPathAsync(path).ConfigureAwait(false);
+
+        if (!IsSessionActive(version))
+            return;
     }
 
-    private async void RestoreSingleFileFromRevisionAsync()
+    private async Task RestoreSingleFileFromRevisionAsync()
     {
-        if (svnUI == null) svnUI = SVNUI.Instance;
-        if (svnManager == null) svnManager = SVNManager.Instance;
+        int version = _sessionVersion;
+        if (!CanHandleAction() || !EnsureBound())
+            return;
 
         if (svnUI == null)
         {
-            SVNLogBridge.LogError("[RevisionPanel] SVNUI.Instance is not ready yet.");
+            LogErrorSafe("[RevisionPanel] SVNUI.Instance is not ready yet.");
             return;
         }
 
@@ -94,34 +184,39 @@ public class RevisionPanel : MonoBehaviour
 
         if (string.IsNullOrWhiteSpace(rev))
         {
-            SVNLogBridge.LogLine("<color=#FFAA00>[Restore File] Please enter a revision number.</color>");
+            LogLineSafe($"<color={SVNColors.Warning}>[Restore File] Please enter a revision number.</color>");
             return;
         }
         if (!long.TryParse(rev, out _))
         {
-            SVNLogBridge.LogLine("<color=#FFAA00>[Restore File] Invalid revision format (numbers only, e.g. 150).</color>");
+            LogLineSafe($"<color={SVNColors.Warning}>[Restore File] Invalid revision format (numbers only, e.g. 150).</color>");
             return;
         }
         if (string.IsNullOrWhiteSpace(filePath))
         {
-            SVNLogBridge.LogLine("<color=#FFAA00>[Restore File] Please enter a file path.</color>");
+            LogLineSafe($"<color={SVNColors.Warning}>[Restore File] Please enter a file path.</color>");
             return;
         }
 
-        var module = GetModule();
-        if (module == null) return;
+        SVNRevision module = GetModule();
+        if (module == null)
+            return;
 
-        await module.RestoreSingleFileAsync(filePath, rev);
+        await module.RestoreSingleFileAsync(filePath, rev).ConfigureAwait(false);
+
+        if (!IsSessionActive(version))
+            return;
     }
 
-    private async void ExtractSingleFileFromRevisionAsync()
+    private async Task ExtractSingleFileFromRevisionAsync()
     {
-        if (svnUI == null) svnUI = SVNUI.Instance;
-        if (svnManager == null) svnManager = SVNManager.Instance;
+        int version = _sessionVersion;
+        if (!CanHandleAction() || !EnsureBound())
+            return;
 
         if (svnUI == null)
         {
-            SVNLogBridge.LogError("[RevisionPanel] SVNUI.Instance is not ready yet.");
+            LogErrorSafe("[RevisionPanel] SVNUI.Instance is not ready yet.");
             return;
         }
 
@@ -130,24 +225,24 @@ public class RevisionPanel : MonoBehaviour
 
         if (string.IsNullOrWhiteSpace(rev) || string.IsNullOrWhiteSpace(filePath))
         {
-            SVNLogBridge.LogLine("<color=#FFAA00>[Extract File] Revision and file path are required.</color>");
+            LogLineSafe($"<color={SVNColors.Warning}>[Extract File] Revision and file path are required.</color>");
             return;
         }
 
         if (!long.TryParse(rev, out _))
         {
-            SVNLogBridge.LogLine("<color=#FFAA00>[Extract File] Invalid revision format (numbers only, e.g. 150).</color>");
+            LogLineSafe($"<color={SVNColors.Warning}>[Extract File] Invalid revision format (numbers only, e.g. 150).</color>");
             return;
         }
 
-        var module = GetModule();
-        if (module == null) return;
+        SVNRevision module = GetModule();
+        if (module == null)
+            return;
 
         string originalName = Path.GetFileName(filePath);
         string extension = Path.GetExtension(originalName).TrimStart('.');
         string suggestedName = $"{Path.GetFileNameWithoutExtension(originalName)}_r{rev}";
-
-        string startingDirectory = svnManager.WorkingDir ?? "";
+        string startingDirectory = svnManager?.WorkingDir ?? string.Empty;
 
         string chosenPath = StandaloneFileBrowser.SaveFilePanel(
             "Extract File From SVN Revision",
@@ -156,81 +251,89 @@ public class RevisionPanel : MonoBehaviour
             extension
         );
 
+        if (!IsSessionActive(version))
+            return;
+
         if (string.IsNullOrEmpty(chosenPath))
         {
-            SVNLogBridge.LogLine("<color=#FFAA00>[Extract File] Destination selection cancelled.</color>");
+            LogLineSafe($"<color={SVNColors.Warning}>[Extract File] Destination selection cancelled.</color>");
             return;
         }
 
-        await module.ExtractSingleFileToAsync(filePath, rev, chosenPath);
+        await module.ExtractSingleFileToAsync(filePath, rev, chosenPath).ConfigureAwait(false);
     }
 
-    private async void ExtractFolderFromRevisionAsync()
+    private async Task ExtractFolderFromRevisionAsync()
     {
-        if (svnUI == null) svnUI = SVNUI.Instance;
-        if (svnManager == null) svnManager = SVNManager.Instance;
+        int version = _sessionVersion;
+        if (!CanHandleAction() || !EnsureBound())
+            return;
 
         if (svnUI == null)
         {
-            SVNLogBridge.LogError("[RevisionPanel] SVNUI.Instance is not ready yet.");
+            LogErrorSafe("[RevisionPanel] SVNUI.Instance is not ready yet.");
             return;
         }
 
         string rev = svnUI.UpdateRevisionInput?.text?.Trim()?.TrimStart('r', 'R');
         string folderPath = svnUI.RevisionFilePathInput?.text?.Trim();
 
-        // === FIX: was a silent 'return' with no log - that's why "no logs appear" ===
         if (string.IsNullOrWhiteSpace(folderPath))
         {
-            SVNLogBridge.LogLine("<color=#FFAA00>[Extract Folder] Please enter or Browse a folder path first.</color>");
+            LogLineSafe($"<color={SVNColors.Warning}>[Extract Folder] Please enter or Browse a folder path first.</color>");
             return;
         }
 
         if (string.IsNullOrWhiteSpace(rev))
         {
-            // === FIX: empty revision -> HEAD instead of silence (remove if it should be required) ===
-            SVNLogBridge.LogLine("<color=#FFAA00>[Extract Folder] No revision entered - using HEAD (latest server state).</color>");
+            LogLineSafe($"<color={SVNColors.Warning}>[Extract Folder] No revision entered - using HEAD (latest server state).</color>");
             rev = "HEAD";
         }
-        else if (rev.Equals("HEAD", StringComparison.OrdinalIgnoreCase))
+        else if (!rev.Equals("HEAD", StringComparison.OrdinalIgnoreCase) && !long.TryParse(rev, out _))
         {
-            // explicit "HEAD" typed manually - OK
-        }
-        else if (!long.TryParse(rev, out _))
-        {
-            SVNLogBridge.LogLine("<color=#FFAA00>[Extract Folder] Invalid revision format (numbers only, e.g. 150, or HEAD).</color>");
+            LogLineSafe($"<color={SVNColors.Warning}>[Extract Folder] Invalid revision format (numbers only, e.g. 150, or HEAD).</color>");
             return;
         }
 
-        var module = GetModule();
-        if (module == null) return;
+        SVNRevision module = GetModule();
+        if (module == null)
+            return;
 
-        string startingDirectory = svnManager.WorkingDir ?? "";
+        string workingDir = svnManager?.WorkingDir ?? string.Empty;
 
         try
         {
-            // Folder name - handles absolute paths and "." (working copy root)
             string rawFolder = folderPath.TrimEnd('/', '\\');
-            string folderName = (rawFolder == "." || rawFolder.Length == 0)
-                ? new DirectoryInfo(svnManager.WorkingDir ?? ".").Name
-                : Path.GetFileName(rawFolder);
+            string folderName;
+            if (rawFolder == "." || rawFolder.Length == 0)
+            {
+                folderName = string.IsNullOrWhiteSpace(workingDir)
+                    ? "WorkingCopy"
+                    : new DirectoryInfo(workingDir).Name;
+            }
+            else
+            {
+                folderName = Path.GetFileName(rawFolder);
+            }
+
             string suggestedName = $"{folderName}_{rev}";
 
             string[] selectedFolders = StandaloneFileBrowser.OpenFolderPanel(
                 "Select Destination Folder for SVN Export",
-                startingDirectory,
+                workingDir,
                 false
             );
 
-            // === FIX: destination dialog cancellation was silent too ===
+            if (!IsSessionActive(version))
+                return;
+
             if (selectedFolders == null || selectedFolders.Length == 0 || string.IsNullOrEmpty(selectedFolders[0]))
             {
-                SVNLogBridge.LogLine("<color=#FFAA00>[Extract Folder] Destination selection cancelled.</color>");
+                LogLineSafe($"<color={SVNColors.Warning}>[Extract Folder] Destination selection cancelled.</color>");
                 return;
             }
 
             string chosenParentFolder = selectedFolders[0];
-
             string targetPath = Path.Combine(chosenParentFolder, suggestedName);
             int counter = 1;
             while (Directory.Exists(targetPath))
@@ -239,29 +342,40 @@ public class RevisionPanel : MonoBehaviour
                 counter++;
             }
 
-            await module.ExtractFolderToAsync(folderPath, rev, targetPath);
+            await module.ExtractFolderToAsync(folderPath, rev, targetPath).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            SVNLogBridge.LogLine($"<color=#FFAA00>[RevisionPanel] Failed to extract folder: {ex.Message}</color>");
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                LogLineSafe($"<color={SVNColors.Warning}>[RevisionPanel] Failed to extract folder: {ex.Message}</color>");
         }
     }
 
     public void ShowForPath(string relativePath, string revision = null, bool focusRevisionInput = true)
     {
-        if (svnUI == null) svnUI = SVNUI.Instance;
-        if (svnManager == null) svnManager = SVNManager.Instance;
+        if (!CanHandleAction())
+            return;
+
+        EnsureBound();
 
         if (!gameObject.activeSelf)
             gameObject.SetActive(true);
 
-        svnManager?.PanelHandler?.Button_OpenRevision();
+        try { svnManager?.PanelHandler?.Button_OpenRevision(); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
 
-        var module = GetModule();
+        SVNRevision module = GetModule();
         if (module != null)
         {
-            module.SetRevisionTargetPath(relativePath, revision, focusRevisionInput);
-            return;
+            try
+            {
+                module.SetRevisionTargetPath(relativePath, revision, focusRevisionInput);
+                return;
+            }
+            catch (Exception ex)
+            {
+                LogExceptionSafe(ex);
+            }
         }
 
         if (svnUI?.RevisionFilePathInput != null && !string.IsNullOrWhiteSpace(relativePath))
@@ -280,24 +394,95 @@ public class RevisionPanel : MonoBehaviour
             svnUI.UpdateRevisionInput.ActivateInputField();
     }
 
-    private async void DiffRevisionRangeFromInputAsync(bool openExternal = false)
+    private async Task DiffRevisionRangeFromInputAsync(bool openExternal = false)
     {
-        if (svnUI == null) svnUI = SVNUI.Instance;
-        if (svnManager == null) svnManager = SVNManager.Instance;
+        int version = _sessionVersion;
+        if (!CanHandleAction() || !EnsureBound())
+            return;
 
         if (svnUI == null)
         {
-            SVNLogBridge.LogError("[RevisionPanel] SVNUI.Instance is not ready yet.");
+            LogErrorSafe("[RevisionPanel] SVNUI.Instance is not ready yet.");
             return;
         }
 
         string filePath = svnUI.RevisionFilePathInput?.text?.Trim();
         string revInput = svnUI.UpdateRevisionInput?.text?.Trim();
 
-        var module = GetModule();
-        if (module == null) return;
+        SVNRevision module = GetModule();
+        if (module == null)
+            return;
 
-        await module.DiffRevisionRangeAsync(filePath, revInput, openExternal);
+        await module.DiffRevisionRangeAsync(filePath, revInput, openExternal).ConfigureAwait(false);
+
+        if (!IsSessionActive(version))
+            return;
     }
 
+    private async void RunAsync(Func<Task> operation, string operationName)
+    {
+        if (operation == null || !CanHandleAction())
+            return;
+
+        try
+        {
+            await operation().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Anulowanie jest oczekiwane.
+        }
+        catch (Exception ex)
+        {
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+            {
+                LogErrorSafe($"[RevisionPanel] {operationName} failed: {ex.Message}");
+                LogExceptionSafe(ex);
+            }
+        }
+    }
+
+    private bool IsSessionActive(int version)
+    {
+        return !_isDestroyed &&
+               !SVNLogBridge.IsShuttingDown &&
+               this != null &&
+               gameObject.activeInHierarchy &&
+               version == _sessionVersion;
+    }
+
+    private static void LogLineSafe(string message)
+    {
+        if (SVNLogBridge.IsShuttingDown)
+            return;
+
+        try { SVNLogBridge.LogLine(message); }
+        catch { }
+    }
+
+    private static void LogErrorSafe(string message)
+    {
+        if (SVNLogBridge.IsShuttingDown)
+            return;
+
+        try { SVNLogBridge.LogError(message); }
+        catch
+        {
+            try { Debug.LogError(message); }
+            catch { }
+        }
+    }
+
+    private static void LogExceptionSafe(Exception ex)
+    {
+        if (SVNLogBridge.IsShuttingDown || ex == null)
+            return;
+
+        try { SVNLogBridge.LogException(ex); }
+        catch
+        {
+            try { Debug.LogException(ex); }
+            catch { }
+        }
+    }
 }

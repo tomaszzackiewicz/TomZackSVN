@@ -1,12 +1,12 @@
-using UnityEngine;
-using System.Collections.Concurrent;
-using System.Text.RegularExpressions;
-using TMPro;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using TMPro;
+using UnityEngine;
 
 namespace SVN.Core
 {
@@ -16,19 +16,21 @@ namespace SVN.Core
         private const float DefaultNotificationDuration = 5f;
         private const int FlushThreshold = 10;
         private const int FlushDelayMs = 200;
+        private const int FileFlushDelayMs = 250;
 
         private const int MaxUILines = 500;
         private const int TrimBatch = 50;
         private const int MaxFieldLines = 400;
 
-        private static readonly object _bufferLock = new();
-        private static List<string> _buffer = new();
+        private static readonly object _bufferLock = new object();
+        private static readonly List<string> _buffer = new List<string>();
         private static bool _flushScheduled;
         private static Timer _flushTimer;
-        private static readonly object _timerLock = new();
+        private static readonly object _timerLock = new object();
 
-        private static readonly object _fieldLock = new();
-        private static readonly Dictionary<TextMeshProUGUI, StringBuilder> _fieldBuffers = new();
+        private static readonly object _fieldLock = new object();
+        private static readonly Dictionary<TextMeshProUGUI, StringBuilder> _fieldBuffers =
+            new Dictionary<TextMeshProUGUI, StringBuilder>();
         private static int _fieldFlushQueued;
 
         [ThreadStatic] private static bool _inGlobalHandler;
@@ -36,69 +38,192 @@ namespace SVN.Core
         private static readonly StringBuilder _fullLogBuilder = new StringBuilder(16 * 1024);
         private static readonly Queue<string> _allLines = new Queue<string>(MaxUILines + TrimBatch + 8);
 
-        private static bool _globalHandlingEnabled = false;
+        private static bool _globalHandlingEnabled;
         private static int _clearTooltipQueued;
 
-        // === FIX (late-log po Shutdown): flaga blokująca dalsze enqueue do pliku.
-        // Wcześniej po Shutdown kolejny LogLine startował nowy flusher task piszący
-        // do zamkniętego loggera.
         private static volatile bool _shutdown;
 
-        // =====================================================================
-        //  === FIX (perf): buforowany zapis do pliku
-        //
-        //  Wcześniej KAŻDA linia logu robiła `_ = Task.Run(() => SVNLogger.LogToFile(...))`.
-        //  Commit progress z 500 plikami = 500 Tasków + 500 File.AppendAllText.
-        //  Refresh z 5 subkomendami logującymi = dziesiątki Tasków w puli.
-        //  GC pressure i I/O serializacja przez File lock.
-        //
-        //  Teraz: kolejka + jeden flusher task, flush co ~250 ms partiami.
-        //  Setki zapisów/s → 4/s. Kolejność zachowana (ConcurrentQueue FIFO).
-        // =====================================================================
-        private static readonly ConcurrentQueue<(string text, string level)> _fileLogQueue = new();
+        private static readonly ConcurrentQueue<(string text, string level)> _fileLogQueue =
+            new ConcurrentQueue<(string text, string level)>();
+        private static readonly object _fileFlushLock = new object();
+        private static CancellationTokenSource _fileFlushCts = new CancellationTokenSource();
         private static Task _fileFlushTask;
 
-        private static void EnqueueFileLog(string text, string level)
+#if UNITY_EDITOR
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetDomainState()
         {
-            if (string.IsNullOrEmpty(text)) return;
-            if (_shutdown) return;   // po Shutdown nie piszemy
+            Shutdown();
 
-            _fileLogQueue.Enqueue((text, level));
-
-            if (_fileFlushTask == null || _fileFlushTask.IsCompleted)
-                _fileFlushTask = Task.Run(FileFlushLoop);
-        }
-
-        private static async Task FileFlushLoop()
-        {
-            await Task.Delay(250).ConfigureAwait(false);
-
-            var sb = new StringBuilder(2048);
-            string lastLevel = "INFO";
-
-            while (_fileLogQueue.TryDequeue(out var item))
+            lock (_fileFlushLock)
             {
-                sb.AppendLine(item.text);
-                lastLevel = item.level;
+                try { _fileFlushCts?.Dispose(); } catch { }
+                _fileFlushCts = new CancellationTokenSource();
+                _fileFlushTask = null;
             }
 
-            if (sb.Length == 0) return;
+            lock (_bufferLock)
+            {
+                _buffer.Clear();
+                _allLines.Clear();
+                _fullLogBuilder.Clear();
+            }
 
-            // Po Shutdown SVNLogger jest zamknięty — pomiń.
-            if (_shutdown) return;
+            lock (_fieldLock)
+            {
+                _fieldBuffers.Clear();
+            }
 
-            try { SVNLogger.LogToFile(sb.ToString(), lastLevel); } catch { }
+            _fieldFlushQueued = 0;
+            _clearTooltipQueued = 0;
+            _globalHandlingEnabled = false;
+            _shutdown = false;
         }
+#endif
+
+        public static bool IsShuttingDown => _shutdown;
 
         private static string NormalizeForDisplay(string text)
         {
             if (string.IsNullOrEmpty(text)) return text;
-            return text.Replace('\\', '/');
+            return text.IndexOf('\\') >= 0 ? text.Replace('\\', '/') : text;
+        }
+
+        private static string StripRichText(string input)
+        {
+            if (string.IsNullOrEmpty(input))
+                return string.Empty;
+
+            int openIdx = input.IndexOf('<');
+            if (openIdx < 0)
+                return input;
+
+            var sb = new StringBuilder(input.Length);
+            int i = 0;
+
+            while (i < input.Length)
+            {
+                char c = input[i];
+                if (c == '<')
+                {
+                    int closeIdx = input.IndexOf('>', i + 1);
+                    if (closeIdx >= 0)
+                    {
+                        i = closeIdx + 1;
+                        continue;
+                    }
+                }
+
+                sb.Append(c);
+                i++;
+            }
+
+            return sb.ToString();
+        }
+
+        private static int LevelPriority(string level)
+        {
+            if (string.Equals(level, "UNHANDLED_DOMAIN", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(level, "UNOBSERVED_TASK", StringComparison.OrdinalIgnoreCase))
+                return 4;
+
+            if (string.Equals(level, "EXCEPTION", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(level, "ERROR", StringComparison.OrdinalIgnoreCase))
+                return 3;
+
+            if (string.Equals(level, "WARN", StringComparison.OrdinalIgnoreCase))
+                return 2;
+
+            if (string.Equals(level, "SHUTDOWN", StringComparison.OrdinalIgnoreCase))
+                return 1;
+
+            return 0;
+        }
+
+        private static void EnqueueFileLog(string text, string level)
+        {
+            if (string.IsNullOrEmpty(text) || _shutdown) return;
+
+            _fileLogQueue.Enqueue((text, level ?? "INFO"));
+
+            lock (_fileFlushLock)
+            {
+                if (_shutdown) return;
+
+                if (_fileFlushCts == null || _fileFlushCts.IsCancellationRequested)
+                    _fileFlushCts = new CancellationTokenSource();
+
+                if (_fileFlushTask == null || _fileFlushTask.IsCompleted)
+                {
+                    CancellationToken token = _fileFlushCts.Token;
+                    _fileFlushTask = Task.Run(() => FileFlushLoopAsync(token), token);
+                }
+            }
+        }
+
+        private static async Task FileFlushLoopAsync(CancellationToken token)
+        {
+            try
+            {
+                await Task.Delay(FileFlushDelayMs, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            DrainFileQueue(finalFlush: false);
+        }
+
+        private static void DrainFileQueue(bool finalFlush)
+        {
+            if (!finalFlush && _shutdown)
+                return;
+
+            while (true)
+            {
+                if (!finalFlush && _shutdown)
+                    return;
+
+                StringBuilder sb = null;
+                string topLevel = finalFlush ? "SHUTDOWN" : "INFO";
+                int topPriority = finalFlush ? 1 : -1;
+                int dequeued = 0;
+
+                while (dequeued < 2048 && _fileLogQueue.TryDequeue(out var item))
+                {
+                    dequeued++;
+                    sb ??= new StringBuilder(4096);
+                    sb.AppendLine(item.text);
+
+                    int prio = LevelPriority(item.level);
+                    if (prio >= topPriority)
+                    {
+                        topPriority = prio;
+                        topLevel = item.level;
+                    }
+                }
+
+                if (sb == null || sb.Length == 0)
+                    return;
+
+                try
+                {
+                    SVNLogger.LogToFile(sb.ToString(), topLevel);
+                }
+                catch
+                {
+                    // Logger may already be closing during teardown.
+                }
+
+                if (_fileLogQueue.IsEmpty)
+                    return;
+            }
         }
 
         public static void EnableGlobalExceptionHandling()
         {
-            if (_globalHandlingEnabled) return;
+            if (_globalHandlingEnabled || _shutdown) return;
 
             Application.logMessageReceivedThreaded += HandleUnityLog;
             AppDomain.CurrentDomain.UnhandledException += HandleAppDomainException;
@@ -121,7 +246,7 @@ namespace SVN.Core
 
         private static void HandleUnityLog(string logString, string stackTrace, LogType type)
         {
-            if (_inGlobalHandler) return;
+            if (_shutdown || _inGlobalHandler) return;
             if (type != LogType.Exception && type != LogType.Error) return;
 
             _inGlobalHandler = true;
@@ -130,22 +255,31 @@ namespace SVN.Core
                 string msg = $"<color=#FF0000><b>[UNITY {type}]</b> {logString}</color>\n<color=88CCFF>{stackTrace}</color>";
                 LogLine(msg, true, type.ToString());
             }
-            finally { _inGlobalHandler = false; }
+            finally
+            {
+                _inGlobalHandler = false;
+            }
         }
 
         private static void HandleAppDomainException(object sender, UnhandledExceptionEventArgs e)
         {
-            if (_inGlobalHandler) return;
+            if (_shutdown || _inGlobalHandler) return;
             if (e.ExceptionObject is not Exception ex) return;
 
             _inGlobalHandler = true;
-            try { LogException(ex, true, "UNHANDLED_DOMAIN"); }
-            finally { _inGlobalHandler = false; }
+            try
+            {
+                LogException(ex, true, "UNHANDLED_DOMAIN");
+            }
+            finally
+            {
+                _inGlobalHandler = false;
+            }
         }
 
         private static void HandleUnobservedTaskException(object sender, UnobservedTaskExceptionEventArgs e)
         {
-            if (_inGlobalHandler) return;
+            if (_shutdown || _inGlobalHandler) return;
 
             _inGlobalHandler = true;
             try
@@ -153,20 +287,22 @@ namespace SVN.Core
                 LogException(e.Exception, true, "UNOBSERVED_TASK");
                 e.SetObserved();
             }
-            finally { _inGlobalHandler = false; }
+            finally
+            {
+                _inGlobalHandler = false;
+            }
         }
 
-        // === FIX (perf): przez kolejkę zamiast Task.Run per linia.
         public static void LogToFile(string message, string level = "INFO")
         {
-            if (string.IsNullOrEmpty(message)) return;
+            if (_shutdown || string.IsNullOrEmpty(message)) return;
             string cleanMessage = StripRichText(NormalizeForDisplay(message));
             EnqueueFileLog(cleanMessage, level);
         }
 
         public static void LogLine(string message, bool append = true, string level = "INFO")
         {
-            if (string.IsNullOrWhiteSpace(message)) return;
+            if (_shutdown || string.IsNullOrWhiteSpace(message)) return;
 
             message = NormalizeForDisplay(message);
 
@@ -211,11 +347,33 @@ namespace SVN.Core
             LogLine($"<color=#FFAA00><b>[WARN]</b> {message}</color>", append, "WARN");
         }
 
+        public static void LogPollingError(
+            int exitCode,
+            string errorOutput,
+            bool isShuttingDown,
+            CancellationToken shutdownToken)
+        {
+            bool emptyKilledOnShutdown =
+                (_shutdown || isShuttingDown || shutdownToken.IsCancellationRequested) &&
+                exitCode == 1 &&
+                (string.IsNullOrWhiteSpace(errorOutput) ||
+                 errorOutput.IndexOf("no error output", StringComparison.OrdinalIgnoreCase) >= 0);
+
+            if (emptyKilledOnShutdown)
+            {
+                LogLine("[SHUTDOWN] Polling process terminated during shutdown.", append: true, level: "SHUTDOWN");
+                return;
+            }
+
+            string cleanErr = string.IsNullOrWhiteSpace(errorOutput) ? "(no error output)" : errorOutput.Trim();
+            LogError($"[SVN Polling Error] SVN Error (Code {exitCode}): {cleanErr}");
+        }
+
         public static void LogException(Exception ex, bool append = true, string level = "EXCEPTION")
         {
-            if (ex == null) return;
+            if (_shutdown || ex == null) return;
 
-            StringBuilder sb = new StringBuilder();
+            var sb = new StringBuilder();
             sb.AppendLine($"<color=#FF0000><b>[{level}] {ex.GetType().Name}:</b> {ex.Message}</color>");
 
             if (ex.TargetSite != null)
@@ -236,12 +394,13 @@ namespace SVN.Core
             LogLine(sb.ToString(), append, level);
         }
 
-        public static void UpdateUIField(TextMeshProUGUI uiField, string content, string logLabel = "UI", bool append = false)
+        public static void UpdateUIField(
+            TextMeshProUGUI uiField,
+            string content,
+            string logLabel = "UI",
+            bool append = false)
         {
-            if (uiField == null)
-                return;
-
-            if (string.IsNullOrWhiteSpace(content))
+            if (_shutdown || uiField == null || string.IsNullOrWhiteSpace(content))
                 return;
 
             content = NormalizeForDisplay(content);
@@ -255,7 +414,7 @@ namespace SVN.Core
                 string replacement = content.TrimEnd('\n', '\r') + "\n";
                 UnityMainThreadDispatcher.Enqueue(() =>
                 {
-                    if (uiField == null) return;
+                    if (_shutdown || uiField == null) return;
                     uiField.text = replacement;
                 });
                 return;
@@ -263,11 +422,14 @@ namespace SVN.Core
 
             lock (_fieldLock)
             {
+                if (_shutdown) return;
+
                 if (!_fieldBuffers.TryGetValue(uiField, out var buffer))
                 {
                     buffer = new StringBuilder(1024);
                     _fieldBuffers[uiField] = buffer;
                 }
+
                 buffer.Append(content.TrimEnd('\n', '\r')).Append('\n');
             }
 
@@ -291,6 +453,7 @@ namespace SVN.Core
                         (dead ??= new List<TextMeshProUGUI>()).Add(kvp.Key);
                         continue;
                     }
+
                     if (kvp.Value.Length == 0) continue;
 
                     (chunks ??= new List<(TextMeshProUGUI, string)>()).Add((kvp.Key, kvp.Value.ToString()));
@@ -298,20 +461,33 @@ namespace SVN.Core
                 }
 
                 if (dead != null)
-                    foreach (var d in dead) _fieldBuffers.Remove(d);
+                {
+                    for (int i = 0; i < dead.Count; i++)
+                        _fieldBuffers.Remove(dead[i]);
+                }
             }
 
-            if (chunks == null) return;
+            if (_shutdown || chunks == null) return;
 
-            foreach (var entry in chunks)
+            for (int i = 0; i < chunks.Count; i++)
             {
-                try { AppendFieldChunk(entry.field, entry.chunk); }
-                catch { }
+                var entry = chunks[i];
+                try
+                {
+                    if (entry.field != null)
+                        AppendFieldChunk(entry.field, entry.chunk);
+                }
+                catch
+                {
+                    // Ignore destroyed TMP objects during scene unload.
+                }
             }
         }
 
         private static void AppendFieldChunk(TextMeshProUGUI field, string chunk)
         {
+            if (field == null || string.IsNullOrEmpty(chunk)) return;
+
             string current = field.text;
             string combined = string.IsNullOrEmpty(current)
                 ? chunk
@@ -322,44 +498,59 @@ namespace SVN.Core
 
         private static string TrimLeadingLines(string text, int maxLines)
         {
-            if (string.IsNullOrEmpty(text)) return text;
+            if (string.IsNullOrEmpty(text) || maxLines <= 0) return string.Empty;
 
-            int lineCount = 0;
+            int totalLines = 1;
             for (int i = 0; i < text.Length; i++)
-                if (text[i] == '\n') lineCount++;
-            if (text[text.Length - 1] != '\n') lineCount++;
-
-            if (lineCount <= maxLines) return text;
-
-            int linesToRemove = lineCount - maxLines;
-            int cutIndex = 0;
-            for (int i = 0; i < linesToRemove; i++)
             {
-                int next = text.IndexOf('\n', cutIndex);
-                if (next < 0) { cutIndex = text.Length; break; }
-                cutIndex = next + 1;
+                if (text[i] == '\n')
+                    totalLines++;
             }
 
-            return cutIndex <= text.Length ? text.Substring(cutIndex) : text;
+            if (text[text.Length - 1] == '\n')
+                totalLines--;
+
+            if (totalLines <= maxLines)
+                return text;
+
+            int linesToSkip = totalLines - maxLines;
+            int index = 0;
+            int skipped = 0;
+
+            while (skipped < linesToSkip && index < text.Length)
+            {
+                int nl = text.IndexOf('\n', index);
+                if (nl < 0)
+                    return string.Empty;
+
+                index = nl + 1;
+                skipped++;
+            }
+
+            return index < text.Length ? text.Substring(index) : string.Empty;
         }
 
         private static void ScheduleFlush()
         {
+            if (_shutdown) return;
+
             lock (_timerLock)
             {
-                if (_flushScheduled) return;
+                if (_shutdown || _flushScheduled) return;
                 _flushScheduled = true;
 
                 if (_flushTimer == null)
                 {
                     _flushTimer = new Timer(_ =>
                     {
+                        if (_shutdown) return;
                         UnityMainThreadDispatcher.Enqueue(Flush);
                     }, null, FlushDelayMs, Timeout.Infinite);
                 }
                 else
                 {
-                    _flushTimer.Change(FlushDelayMs, Timeout.Infinite);
+                    try { _flushTimer.Change(FlushDelayMs, Timeout.Infinite); }
+                    catch (ObjectDisposedException) { }
                 }
             }
         }
@@ -367,6 +558,7 @@ namespace SVN.Core
         private static void Flush()
         {
             lock (_timerLock) _flushScheduled = false;
+            if (_shutdown) return;
 
             List<string> linesToAdd;
             lock (_bufferLock)
@@ -382,11 +574,14 @@ namespace SVN.Core
 
         public static void FlushImmediate(string singleMessage = null, bool clear = false)
         {
+            if (_shutdown) return;
+
             singleMessage = NormalizeForDisplay(singleMessage);
 
             lock (_timerLock)
             {
-                _flushTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                try { _flushTimer?.Change(Timeout.Infinite, Timeout.Infinite); }
+                catch (ObjectDisposedException) { }
                 _flushScheduled = false;
             }
 
@@ -395,17 +590,21 @@ namespace SVN.Core
 
             UnityMainThreadDispatcher.Enqueue(() =>
             {
+                if (_shutdown) return;
+
                 if (doClear)
                 {
-                    lock (_bufferLock) _buffer.Clear();
-
-                    _allLines.Clear();
-                    _fullLogBuilder.Clear();
-
-                    if (!string.IsNullOrEmpty(single))
+                    lock (_bufferLock)
                     {
-                        _allLines.Enqueue(single);
-                        _fullLogBuilder.AppendLine(single);
+                        _buffer.Clear();
+                        _allLines.Clear();
+                        _fullLogBuilder.Clear();
+
+                        if (!string.IsNullOrEmpty(single))
+                        {
+                            _allLines.Enqueue(single);
+                            _fullLogBuilder.AppendLine(single);
+                        }
                     }
 
                     SetLogText(BuildCurrentText(), scroll: false);
@@ -418,6 +617,7 @@ namespace SVN.Core
                     pending = new List<string>(_buffer);
                     _buffer.Clear();
                 }
+
                 if (!string.IsNullOrEmpty(single))
                     pending.Add(single);
 
@@ -426,83 +626,124 @@ namespace SVN.Core
             });
         }
 
+        private static void FlushBufferToMemoryOnly()
+        {
+            List<string> pending;
+            lock (_bufferLock)
+            {
+                if (_buffer.Count == 0) return;
+                pending = new List<string>(_buffer);
+                _buffer.Clear();
+            }
+
+            AppendToLog(pending);
+        }
+
         private static void AppendToLog(List<string> linesToAdd)
         {
             if (linesToAdd == null || linesToAdd.Count == 0) return;
 
-            foreach (var line in linesToAdd)
+            lock (_bufferLock)
             {
-                _allLines.Enqueue(line);
-                _fullLogBuilder.AppendLine(line);
-            }
+                int count = linesToAdd.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    string line = linesToAdd[i];
+                    _allLines.Enqueue(line);
+                    _fullLogBuilder.AppendLine(line);
+                }
 
-            if (_allLines.Count > MaxUILines + TrimBatch)
-            {
-                int excess = _allLines.Count - MaxUILines;
-                for (int i = 0; i < excess; i++)
-                    _allLines.Dequeue();
+                int total = _allLines.Count;
+                if (total > MaxUILines + TrimBatch)
+                {
+                    int excess = total - MaxUILines;
+                    for (int i = 0; i < excess; i++)
+                        _allLines.Dequeue();
 
-                _fullLogBuilder.Clear();
-                foreach (var l in _allLines)
-                    _fullLogBuilder.AppendLine(l);
+                    _fullLogBuilder.Clear();
+                    int targetCapacity = Math.Min(_allLines.Count * 96, 256 * 1024);
+                    if (_fullLogBuilder.Capacity < targetCapacity)
+                        _fullLogBuilder.Capacity = targetCapacity;
+
+                    foreach (string l in _allLines)
+                        _fullLogBuilder.AppendLine(l);
+                }
             }
         }
 
-        private static string BuildCurrentText() => _fullLogBuilder.ToString();
+        private static string BuildCurrentText()
+        {
+            lock (_bufferLock)
+                return _fullLogBuilder.ToString();
+        }
 
         private static void SetLogText(string text, bool scroll)
         {
-            if (SVNUI.Instance == null || SVNUI.Instance.LogText == null) return;
-            SVNUI.Instance.LogText.text = text;
+            if (_shutdown) return;
 
-            if (scroll && SVNUI.Instance.LogScrollRect != null)
-                SVNUI.Instance.LogScrollRect.verticalNormalizedPosition = 0f;
+            SVNUI ui = SVNUI.Instance;
+            if (ui == null || ui.LogText == null) return;
+
+            ui.LogText.text = text;
+
+            if (scroll && ui.LogScrollRect != null)
+                ui.LogScrollRect.verticalNormalizedPosition = 0f;
         }
 
         public static void ShowNotification(string message)
         {
-            message = NormalizeForDisplay(message);
+            if (_shutdown) return;
 
+            message = NormalizeForDisplay(message);
             LogLine($"<color=blue>[NOTIFY]</color> {message}");
 
             string uiMessage = message;
             UnityMainThreadDispatcher.Enqueue(() =>
             {
-                if (SVNUI.Instance == null) return;
-                SVNUI.Instance.ShowNotificationWithTimer(uiMessage, DefaultNotificationDuration);
+                if (_shutdown) return;
+                SVNUI ui = SVNUI.Instance;
+                if (ui == null) return;
+                ui.ShowNotificationWithTimer(uiMessage, DefaultNotificationDuration);
             });
         }
 
         public static void LogTooltip(string message)
         {
-            message = NormalizeForDisplay(message);
+            if (_shutdown) return;
 
+            message = NormalizeForDisplay(message);
             string uiMessage = message;
             UnityMainThreadDispatcher.Enqueue(() =>
             {
-                if (SVNUI.Instance == null || SVNUI.Instance.TooltipText == null) return;
-                SVNUI.Instance.TooltipText.text = $"<color=#CCCCCC>{uiMessage}</color>";
+                if (_shutdown) return;
+                SVNUI ui = SVNUI.Instance;
+                if (ui == null || ui.TooltipText == null) return;
+                ui.TooltipText.text = $"<color=#CCCCCC>{uiMessage}</color>";
             });
         }
 
         public static void ClearTooltip()
         {
+            if (_shutdown) return;
             if (Interlocked.CompareExchange(ref _clearTooltipQueued, 1, 0) == 1)
                 return;
 
             UnityMainThreadDispatcher.Enqueue(() =>
             {
                 Interlocked.Exchange(ref _clearTooltipQueued, 0);
+                if (_shutdown) return;
 
-                if (SVNUI.Instance == null || SVNUI.Instance.TooltipText == null) return;
-                SVNUI.Instance.TooltipText.text = "";
+                SVNUI ui = SVNUI.Instance;
+                if (ui == null || ui.TooltipText == null) return;
+                ui.TooltipText.text = string.Empty;
             });
         }
 
         public static void LogCheckoutConsole(string message)
         {
-            message = NormalizeForDisplay(message);
+            if (_shutdown) return;
 
+            message = NormalizeForDisplay(message);
             string cleanMessage = StripRichText(message);
             if (!string.IsNullOrEmpty(cleanMessage))
                 EnqueueFileLog(cleanMessage, "CHECKOUT");
@@ -510,8 +751,10 @@ namespace SVN.Core
             string uiMessage = message;
             UnityMainThreadDispatcher.Enqueue(() =>
             {
-                if (SVNUI.Instance == null || SVNUI.Instance.CheckoutedFilesText == null) return;
-                SVNUI.Instance.CheckoutedFilesText.text = uiMessage;
+                if (_shutdown) return;
+                SVNUI ui = SVNUI.Instance;
+                if (ui == null || ui.CheckoutedFilesText == null) return;
+                ui.CheckoutedFilesText.text = uiMessage;
             });
         }
 
@@ -520,94 +763,97 @@ namespace SVN.Core
             FlushImmediate(NormalizeForDisplay(message), clear: true);
         }
 
-        private static string StripRichText(string input)
-        {
-            if (string.IsNullOrEmpty(input)) return string.Empty;
-            return RichTextRegex.Replace(input, string.Empty);
-        }
-
-        // =====================================================================
-        //  === FIX (late-log po Shutdown): flaga _shutdown ustawiana NA POCZĄTKU,
-        //  przed jakimkolwiek dalszym enqueue; ostatni flush kolejki pliku
-        //  PRZED zamknięciem loggera (best-effort).
-        // =====================================================================
         public static void Shutdown()
         {
-            // Flaga NA POCZĄTKU — blokuje nowe enqueue ZANIM zamkniemy logger.
+            if (_shutdown) return;
             _shutdown = true;
 
             DisableGlobalExceptionHandling();
-            FlushImmediate();
-
-            lock (_fieldLock) _fieldBuffers.Clear();
-            Interlocked.Exchange(ref _fieldFlushQueued, 0);
-            Interlocked.Exchange(ref _clearTooltipQueued, 0);
-
-            // Ostatni flush kolejki pliku — best effort, PRZED zamknięciem loggera.
-            try
-            {
-                var sb = new StringBuilder();
-                while (_fileLogQueue.TryDequeue(out var item))
-                    sb.AppendLine(item.text);
-
-                if (sb.Length > 0)
-                    SVNLogger.LogToFile(sb.ToString(), "SHUTDOWN");
-            }
-            catch { }
-
-            SVNLogger.Shutdown();
 
             lock (_timerLock)
             {
-                _flushTimer?.Dispose();
+                try { _flushTimer?.Dispose(); } catch { }
                 _flushTimer = null;
                 _flushScheduled = false;
             }
+
+            FlushBufferToMemoryOnly();
+
+            lock (_fieldLock)
+            {
+                _fieldBuffers.Clear();
+            }
+
+            Interlocked.Exchange(ref _fieldFlushQueued, 0);
+            Interlocked.Exchange(ref _clearTooltipQueued, 0);
+
+            CancellationTokenSource flushCts;
+            Task activeFlush;
+            lock (_fileFlushLock)
+            {
+                flushCts = _fileFlushCts;
+                _fileFlushCts = null;
+                activeFlush = _fileFlushTask;
+                _fileFlushTask = null;
+            }
+
+            try { flushCts?.Cancel(); } catch { }
+
+            if (activeFlush != null)
+            {
+                try { activeFlush.Wait(TimeSpan.FromMilliseconds(500)); } catch { }
+            }
+
+            try { DrainFileQueue(finalFlush: true); } catch { }
+            try { flushCts?.Dispose(); } catch { }
+
+            try { SVNLogger.Shutdown(); } catch { }
         }
 
         public static void LogToOutput(string message)
         {
-            message = NormalizeForDisplay(message);
+            if (_shutdown) return;
 
+            message = NormalizeForDisplay(message);
             string uiMessage = message;
             UnityMainThreadDispatcher.Enqueue(() =>
             {
-                if (SVNUI.Instance == null || SVNUI.Instance.OutputText == null)
-                    return;
-
-                SVNUI.Instance.OutputText.text = uiMessage;
+                if (_shutdown) return;
+                SVNUI ui = SVNUI.Instance;
+                if (ui == null || ui.OutputText == null) return;
+                ui.OutputText.text = uiMessage;
             });
         }
 
         public static void LogErrorToOutput(string message)
         {
-            if (string.IsNullOrWhiteSpace(message))
-                return;
+            if (_shutdown || string.IsNullOrWhiteSpace(message)) return;
 
             message = NormalizeForDisplay(message);
-
-            string formattedMessage = message.StartsWith("<color=")
+            string formattedMessage = message.StartsWith("<color=", StringComparison.Ordinal)
                 ? message
                 : $"<color=#FF9900>{message}</color>";
 
             UnityMainThreadDispatcher.Enqueue(() =>
             {
-                if (SVNUI.Instance == null || SVNUI.Instance.OutputText == null)
-                    return;
-
-                SVNUI.Instance.OutputText.text = formattedMessage;
+                if (_shutdown) return;
+                SVNUI ui = SVNUI.Instance;
+                if (ui == null || ui.OutputText == null) return;
+                ui.OutputText.text = formattedMessage;
             });
         }
 
         public static void TraceBar(string source, string message)
         {
-            message = NormalizeForDisplay(message);
+            if (_shutdown) return;
 
+            message = NormalizeForDisplay(message);
             string timestamp = DateTime.Now.ToString("HH:mm:ss.fff");
             string line = $"<color=white>[{timestamp}][BAR:{source}] {message}</color>";
 
             UnityMainThreadDispatcher.Enqueue(() =>
             {
+                if (_shutdown) return;
                 AppendToLog(new List<string> { line });
                 SetLogText(BuildCurrentText(), scroll: true);
             });
@@ -615,21 +861,29 @@ namespace SVN.Core
 
         public static void ClearConsole()
         {
+            if (_shutdown) return;
+
             lock (_timerLock)
             {
-                _flushTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                try { _flushTimer?.Change(Timeout.Infinite, Timeout.Infinite); }
+                catch (ObjectDisposedException) { }
                 _flushScheduled = false;
             }
 
             UnityMainThreadDispatcher.Enqueue(() =>
             {
-                lock (_bufferLock) _buffer.Clear();
+                if (_shutdown) return;
 
-                _allLines.Clear();
-                _fullLogBuilder.Clear();
+                lock (_bufferLock)
+                {
+                    _buffer.Clear();
+                    _allLines.Clear();
+                    _fullLogBuilder.Clear();
+                }
 
-                if (SVNUI.Instance != null && SVNUI.Instance.LogText != null)
-                    SVNUI.Instance.LogText.text = string.Empty;
+                SVNUI ui = SVNUI.Instance;
+                if (ui != null && ui.LogText != null)
+                    ui.LogText.text = string.Empty;
             });
         }
     }

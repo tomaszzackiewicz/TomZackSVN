@@ -1,8 +1,9 @@
-using SFB;
-using SVN.Core;
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
+using SFB;
+using SVN.Core;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -17,18 +18,11 @@ using UnityEngine.UI;
 ///
 /// Wrappery o starych nazwach pozostają jako aliasy — On Click dalej działa.
 ///
-/// === NATYCHMIASTOWY REFRESH TABELI PROTECTED (nowość):
+/// === NATYCHMIASTOWY REFRESH TABELI PROTECTED:
 /// Każda akcja zmieniająca stan (Protect/Unprotect/Lock/Unlock — Selected,
 /// All, In-Path) jest AWAITOWANA, a PO zakończeniu woła NotifyProtectedTable()
-/// → tabela w ProtectedPanel dociąga świeży snapshot od razu, nie przy
-/// następnym otwarciu. Dlatego zamieniono fire-and-forget (`_ = ...`)
-/// na await — notify „obok" akcji odświeżyłby STARE dane, a anti-flicker
-/// (identyczny snapshot = brak rebuildu) zamroziłby je na dobre.
+/// → tabela w ProtectedPanel dociąga świeży snapshot od razu.
 /// Wyjątek: UnprotectAllButton (async void w module) → notify teraz + po 2 s.
-///
-/// === KOMUNIKATY: LogToLockPanel → konsola panelu (LockDisplayArea),
-/// fallback LogLine. Zasada: user kliknął → odpowiedź w konsoli panelu;
-/// błąd konfiguracji → Debug.LogWarning (Unity Console).
 /// </summary>
 public class LocksPanel : MonoBehaviour
 {
@@ -45,99 +39,235 @@ public class LocksPanel : MonoBehaviour
     [Header("Tabela Protected — refresh po akcjach (opcjonalne; puste = auto-find)")]
     [SerializeField] private ProtectedPanel protectedTablePanel = null;
 
-    // === Kopia loggera z SVNLock: komunikaty przycisków → konsola panelu.
-    private void LogToLockPanel(string message, bool append = true)
+    private bool _isDestroyed;
+    private bool _projectChangedSubscribed;
+    private int _sessionVersion;
+    private CancellationTokenSource _delayedNotifyCts;
+
+    private void Awake()
     {
-        UnityMainThreadDispatcher.Enqueue(() =>
-        {
-            if (svnUI?.LockDisplayArea != null)
-                SVNLogBridge.UpdateUIField(svnUI.LockDisplayArea, message, append: append);
-            else
-                SVNLogBridge.LogLine(message, append);
-        });
+        _isDestroyed = false;
+        EnsureBound();
     }
 
     private void OnEnable()
     {
-        svnUI = SVNUI.Instance;
-        svnManager = SVNManager.Instance;
+        _isDestroyed = false;
+        Interlocked.Increment(ref _sessionVersion);
 
+        if (SVNLogBridge.IsShuttingDown)
+            return;
+
+        EnsureBound();
+        SubscribeProjectChanged();
         UpdateAutoLockLabel();
-        if (svnManager != null)
-            svnManager.OnProjectChanged += OnProjectChangedForLabel;
     }
 
     private void OnDisable()
     {
+        Interlocked.Increment(ref _sessionVersion);
+        CancelDelayedNotify();
+        UnsubscribeProjectChanged();
+    }
+
+    private void OnDestroy()
+    {
+        _isDestroyed = true;
+        Interlocked.Increment(ref _sessionVersion);
+        CancelDelayedNotify();
+        UnsubscribeProjectChanged();
+        svnUI = null;
+        svnManager = null;
+        protectedTablePanel = null;
+    }
+
+    private bool EnsureBound()
+    {
+        if (svnUI == null)
+            svnUI = SVNUI.Instance;
+
+        if (svnManager == null)
+            svnManager = SVNManager.Instance;
+
+        return svnManager != null;
+    }
+
+    private bool CanHandleAction()
+    {
+        return !_isDestroyed && isActiveAndEnabled && !SVNLogBridge.IsShuttingDown;
+    }
+
+    private void SubscribeProjectChanged()
+    {
+        if (_projectChangedSubscribed || svnManager == null)
+            return;
+
+        svnManager.OnProjectChanged += OnProjectChangedForLabel;
+        _projectChangedSubscribed = true;
+    }
+
+    private void UnsubscribeProjectChanged()
+    {
+        if (!_projectChangedSubscribed)
+            return;
+
         if (svnManager != null)
-            svnManager.OnProjectChanged -= OnProjectChangedForLabel;
+        {
+            try { svnManager.OnProjectChanged -= OnProjectChangedForLabel; }
+            catch { }
+        }
+
+        _projectChangedSubscribed = false;
+    }
+
+    private void LogToLockPanel(string message, bool append = true)
+    {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        int version = _sessionVersion;
+        string safeMessage = message ?? string.Empty;
+
+        UnityMainThreadDispatcher.Enqueue(() =>
+        {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown || version != _sessionVersion)
+                return;
+
+            SVNUI ui = svnUI != null ? svnUI : SVNUI.Instance;
+            if (ui?.LockDisplayArea != null)
+                SVNLogBridge.UpdateUIField(ui.LockDisplayArea, safeMessage, append: append);
+            else
+                SVNLogBridge.LogLine(safeMessage, append);
+        });
     }
 
     private void OnProjectChangedForLabel(SVNProject project)
     {
-        UnityMainThreadDispatcher.Enqueue(UpdateAutoLockLabel);
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        int version = _sessionVersion;
+        UnityMainThreadDispatcher.Enqueue(() =>
+        {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown || version != _sessionVersion)
+                return;
+
+            UpdateAutoLockLabel();
+        });
     }
 
     private void UpdateAutoLockLabel()
     {
-        var autoLock = svnManager?.GetModule<SVNAutoLock>();
-        if (autoLock == null || autoLockButton == null) return;
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown || autoLockButton == null)
+            return;
 
-        var label = autoLockButton.GetComponentInChildren<TMPro.TMP_Text>();
+        if (!EnsureBound())
+            return;
+
+        SVNAutoLock autoLock = svnManager.GetModule<SVNAutoLock>();
+        if (autoLock == null)
+            return;
+
+        string text = autoLock.Enabled ? "AutoLock: ON" : "AutoLock: OFF";
+
+        TMP_Text label = autoLockButton.GetComponentInChildren<TMP_Text>();
         if (label != null)
         {
-            label.text = autoLock.Enabled ? "AutoLock: ON" : "AutoLock: OFF";
+            label.text = text;
             return;
         }
 
-        var legacyLabel = autoLockButton.GetComponentInChildren<UnityEngine.UI.Text>();
+        Text legacyLabel = autoLockButton.GetComponentInChildren<Text>();
         if (legacyLabel != null)
-            legacyLabel.text = autoLock.Enabled ? "AutoLock: ON" : "AutoLock: OFF";
+            legacyLabel.text = text;
     }
 
     // ===================================================================
     //  TABELA PROTECTED — NATYCHMIASTOWY REFRESH PO AKCJACH
     // ===================================================================
 
-    /// <summary>
-    /// Refresh tabeli Protected zaraz po zakończonej akcji. Main-thread
-    /// (FindObjectOfType wymaga głównego wątku), panel znaleziony raz i
-    /// cache'owany. Panel nieaktywny (zamknięte okno) → no-op; przy otwarciu
-    /// OnEnable i tak odświeża.
-    /// </summary>
     private void NotifyProtectedTable()
     {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        int version = _sessionVersion;
+
         UnityMainThreadDispatcher.Enqueue(() =>
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown || version != _sessionVersion)
+                return;
+
             ProtectedPanel panel = protectedTablePanel;
 
             if (panel == null)
             {
-                panel = FindObjectOfType<ProtectedPanel>();
+                panel = FindFirstObjectByType<ProtectedPanel>(FindObjectsInactive.Include);
                 if (panel != null)
-                    protectedTablePanel = panel;     // cache — nie szukamy ponownie
+                    protectedTablePanel = panel;
             }
 
-            panel?.NotifyProtectionChanged();
+            try { panel?.NotifyProtectionChanged(); }
+            catch (Exception ex) { LogExceptionSafe(ex); }
         });
     }
 
-    /// <summary>
-    /// Safety net dla akcji, których nie da się awaitować (async void w
-    /// module): drugi notify z opóźnieniem. CTS w ProtectedPanel sprawia,
-    /// że nowszy refresh wygrywa — wyścig jest bezpieczny z definicji.
-    /// </summary>
-    private async Task NotifyProtectedTableDelayedAsync(TimeSpan delay)
+    private void ScheduleDelayedProtectedNotify(TimeSpan delay)
     {
-        await Task.Delay(delay).ConfigureAwait(false);
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        CancelDelayedNotify();
+        CancellationTokenSource cts = new CancellationTokenSource();
+        _delayedNotifyCts = cts;
+        int version = _sessionVersion;
+
+        _ = NotifyProtectedTableDelayedAsync(delay, version, cts.Token);
+    }
+
+    private async Task NotifyProtectedTableDelayedAsync(TimeSpan delay, int version, CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(delay, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch
+        {
+            return;
+        }
+
+        if (token.IsCancellationRequested || _isDestroyed || SVNLogBridge.IsShuttingDown || version != _sessionVersion)
+            return;
+
         NotifyProtectedTable();
+    }
+
+    private void CancelDelayedNotify()
+    {
+        if (_delayedNotifyCts == null)
+            return;
+
+        try { _delayedNotifyCts.Cancel(); }
+        catch { }
+
+        try { _delayedNotifyCts.Dispose(); }
+        catch { }
+
+        _delayedNotifyCts = null;
     }
 
     // ================= PRZYCISKI — LOCKI =================
 
     public async void Button_Lock()
     {
-        var lockModule = svnManager?.GetModule<SVNLock>();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        SVNLock lockModule = svnManager.GetModule<SVNLock>();
         if (lockModule == null)
         {
             Debug.LogWarning("[LocksPanel] SVNLock module is not registered.");
@@ -148,9 +278,13 @@ public class LocksPanel : MonoBehaviour
         {
             await lockModule.LockModified().ConfigureAwait(false);
         }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
         catch (Exception ex)
         {
-            LogToLockPanel($"<color=#FFAA00>[Lock] Error:</color> {ex.Message}");
+            LogToLockPanel($"<color={SVNColors.Warning}>[Lock] Error:</color> {ex.Message}");
         }
 
         NotifyProtectedTable();
@@ -158,7 +292,10 @@ public class LocksPanel : MonoBehaviour
 
     public async void Button_Unlock()
     {
-        var lockModule = svnManager?.GetModule<SVNLock>();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        SVNLock lockModule = svnManager.GetModule<SVNLock>();
         if (lockModule == null)
         {
             Debug.LogWarning("[LocksPanel] SVNLock module is not registered.");
@@ -169,20 +306,33 @@ public class LocksPanel : MonoBehaviour
         {
             await lockModule.UnlockAll().ConfigureAwait(false);
         }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
         catch (Exception ex)
         {
-            LogToLockPanel($"<color=#FFAA00>[Unlock] Error:</color> {ex.Message}");
+            LogToLockPanel($"<color={SVNColors.Warning}>[Unlock] Error:</color> {ex.Message}");
         }
 
         NotifyProtectedTable();
     }
 
     public void Button_ShowLocks()
-        => svnManager?.GetModule<SVNLock>()?.ShowAllLocksButton();
+    {
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        try { svnManager.GetModule<SVNLock>()?.ShowAllLocksButton(); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
+    }
 
     public async void Button_CleanupLocks()
     {
-        var lockModule = svnManager?.GetModule<SVNLock>();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        SVNLock lockModule = svnManager.GetModule<SVNLock>();
         if (lockModule == null)
         {
             Debug.LogWarning("[LocksPanel] SVNLock module is not registered.");
@@ -193,9 +343,13 @@ public class LocksPanel : MonoBehaviour
         {
             await lockModule.CleanupLocks().ConfigureAwait(false);
         }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
         catch (Exception ex)
         {
-            LogToLockPanel($"<color=#FFAA00>[Cleanup] Error:</color> {ex.Message}");
+            LogToLockPanel($"<color={SVNColors.Warning}>[Cleanup] Error:</color> {ex.Message}");
         }
 
         NotifyProtectedTable();
@@ -204,24 +358,39 @@ public class LocksPanel : MonoBehaviour
     // ================= PRZYCISKI — PROTECTED =================
 
     public void Button_ShowProtected()
-        => svnManager?.GetModule<SVNFileProtection>()?.ShowProtectedButton();
+    {
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        try { svnManager.GetModule<SVNFileProtection>()?.ShowProtectedButton(); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
+    }
 
     public async void Button_Protect()
     {
-        var protection = svnManager?.GetModule<SVNFileProtection>();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        SVNFileProtection protection = svnManager.GetModule<SVNFileProtection>();
         if (protection == null)
         {
             Debug.LogWarning("[LocksPanel] SVNFileProtection module is not registered in SVNManager.");
             return;
         }
 
+        List<string> selected = GetSelectedFiles();
+
         try
         {
-            await protection.ProtectFiles(GetSelectedFiles()).ConfigureAwait(false);
+            await protection.ProtectFiles(selected).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
         }
         catch (Exception ex)
         {
-            LogToLockPanel($"<color=#FFAA00>[Protect] Error:</color> {ex.Message}");
+            LogToLockPanel($"<color={SVNColors.Warning}>[Protect] Error:</color> {ex.Message}");
         }
 
         NotifyProtectedTable();
@@ -229,20 +398,29 @@ public class LocksPanel : MonoBehaviour
 
     public async void Button_Unprotect()
     {
-        var protection = svnManager?.GetModule<SVNFileProtection>();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        SVNFileProtection protection = svnManager.GetModule<SVNFileProtection>();
         if (protection == null)
         {
             Debug.LogWarning("[LocksPanel] SVNFileProtection module is not registered in SVNManager.");
             return;
         }
 
+        List<string> selected = GetSelectedFiles();
+
         try
         {
-            await protection.UnprotectFiles(GetSelectedFiles()).ConfigureAwait(false);
+            await protection.UnprotectFiles(selected).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
         }
         catch (Exception ex)
         {
-            LogToLockPanel($"<color=#FFAA00>[Unprotect] Error:</color> {ex.Message}");
+            LogToLockPanel($"<color={SVNColors.Warning}>[Unprotect] Error:</color> {ex.Message}");
         }
 
         NotifyProtectedTable();
@@ -250,44 +428,52 @@ public class LocksPanel : MonoBehaviour
 
     public void Button_UnprotectAll()
     {
-        var protection = svnManager?.GetModule<SVNFileProtection>();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        SVNFileProtection protection = svnManager.GetModule<SVNFileProtection>();
         if (protection == null)
         {
             Debug.LogWarning("[LocksPanel] SVNFileProtection module is not registered in SVNManager.");
             return;
         }
 
-        // UnprotectAllButton = async void w module (brak Taska do await) —
-        // nie da się poczekać na koniec. Safety net: notify TERAZ + po 2 s:
-        protection.UnprotectAllButton();
+        try { protection.UnprotectAllButton(); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
 
         NotifyProtectedTable();
-        _ = NotifyProtectedTableDelayedAsync(TimeSpan.FromSeconds(2));
+        ScheduleDelayedProtectedNotify(TimeSpan.FromSeconds(2));
     }
 
     // ===================================================================
     //  LOCK PROTECTED — scope z INPUTA (pole tekstowe / Browse / '.')
     // ===================================================================
 
-    /// <summary>Przycisk „Lock Protected in Path". Scope = lockScopeInput.</summary>
     public async void Button_LockProtectedFromInput()
     {
-        var lockModule = svnManager?.GetModule<SVNLock>();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        SVNLock lockModule = svnManager.GetModule<SVNLock>();
         if (lockModule == null)
         {
             Debug.LogWarning("[LocksPanel] SVNLock module is not registered.");
             return;
         }
 
-        string scope = lockScopeInput != null ? lockScopeInput.text : "";
+        string scope = lockScopeInput != null ? lockScopeInput.text : string.Empty;
 
         try
         {
             await lockModule.LockAllProtectedAsync(scope).ConfigureAwait(false);
         }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
         catch (Exception ex)
         {
-            LogToLockPanel($"<color=#FFAA00>[Lock] Error:</color> {ex.Message}");
+            LogToLockPanel($"<color={SVNColors.Warning}>[Lock] Error:</color> {ex.Message}");
         }
 
         NotifyProtectedTable();
@@ -297,10 +483,12 @@ public class LocksPanel : MonoBehaviour
     //  LOCK PROTECTED — scope z ZAZNACZENIA w drzewie
     // ===================================================================
 
-    /// <summary>Przycisk „Lock Protected in Selected Path". Brak = odmowa.</summary>
     public async void Button_LockProtectedFromSelection()
     {
-        var lockModule = svnManager?.GetModule<SVNLock>();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        SVNLock lockModule = svnManager.GetModule<SVNLock>();
         if (lockModule == null)
         {
             Debug.LogWarning("[LocksPanel] SVNLock module is not registered.");
@@ -311,7 +499,7 @@ public class LocksPanel : MonoBehaviour
         if (string.IsNullOrWhiteSpace(scope))
         {
             LogToLockPanel(
-                "<color=#FFAA00>[Lock] Nothing selected — select a folder (or file) in the tree first, " +
+                $"<color={SVNColors.Warning}>[Lock] Nothing selected — select a folder (or file) in the tree first, " +
                 "or type a path / '.' in the scope field.</color>");
             return;
         }
@@ -320,9 +508,13 @@ public class LocksPanel : MonoBehaviour
         {
             await lockModule.LockAllProtectedAsync(scope).ConfigureAwait(false);
         }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
         catch (Exception ex)
         {
-            LogToLockPanel($"<color=#FFAA00>[Lock] Error:</color> {ex.Message}");
+            LogToLockPanel($"<color={SVNColors.Warning}>[Lock] Error:</color> {ex.Message}");
         }
 
         NotifyProtectedTable();
@@ -332,25 +524,31 @@ public class LocksPanel : MonoBehaviour
     //  PROTECT FILES IN PATH — scope z INPUTA
     // ===================================================================
 
-    /// <summary>Przycisk „Protect Files in Path". Scope = lockScopeInput.</summary>
     public async void Button_ProtectFilesFromInput()
     {
-        var protection = svnManager?.GetModule<SVNFileProtection>();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        SVNFileProtection protection = svnManager.GetModule<SVNFileProtection>();
         if (protection == null)
         {
             Debug.LogWarning("[LocksPanel] SVNFileProtection module is not registered in SVNManager.");
             return;
         }
 
-        string scope = lockScopeInput != null ? lockScopeInput.text : "";
+        string scope = lockScopeInput != null ? lockScopeInput.text : string.Empty;
 
         try
         {
             await protection.ProtectInPathAsync(scope).ConfigureAwait(false);
         }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
         catch (Exception ex)
         {
-            LogToLockPanel($"<color=#FFAA00>[Protect] Error:</color> {ex.Message}");
+            LogToLockPanel($"<color={SVNColors.Warning}>[Protect] Error:</color> {ex.Message}");
         }
 
         NotifyProtectedTable();
@@ -360,10 +558,12 @@ public class LocksPanel : MonoBehaviour
     //  PROTECT FILES IN PATH — scope z ZAZNACZENIA w drzewie
     // ===================================================================
 
-    /// <summary>Przycisk „Protect Files in Selected Path". Brak = odmowa.</summary>
     public async void Button_ProtectFilesFromSelection()
     {
-        var protection = svnManager?.GetModule<SVNFileProtection>();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        SVNFileProtection protection = svnManager.GetModule<SVNFileProtection>();
         if (protection == null)
         {
             Debug.LogWarning("[LocksPanel] SVNFileProtection module is not registered in SVNManager.");
@@ -374,7 +574,7 @@ public class LocksPanel : MonoBehaviour
         if (string.IsNullOrWhiteSpace(scope))
         {
             LogToLockPanel(
-                "<color=#FFAA00>[Protect] Nothing selected — select a folder (or file) in the tree first, " +
+                $"<color={SVNColors.Warning}>[Protect] Nothing selected — select a folder (or file) in the tree first, " +
                 "or type a path / '.' in the scope field.</color>");
             return;
         }
@@ -383,9 +583,13 @@ public class LocksPanel : MonoBehaviour
         {
             await protection.ProtectInPathAsync(scope).ConfigureAwait(false);
         }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
         catch (Exception ex)
         {
-            LogToLockPanel($"<color=#FFAA00>[Protect] Error:</color> {ex.Message}");
+            LogToLockPanel($"<color={SVNColors.Warning}>[Protect] Error:</color> {ex.Message}");
         }
 
         NotifyProtectedTable();
@@ -395,19 +599,20 @@ public class LocksPanel : MonoBehaviour
     //  BROWSE (wspólny dla obu „…in Path" — wpisuje do pola scope)
     // ===================================================================
 
-    /// <summary>Browse — SFB, jak SVNExternal. Pole dostaje ścieżkę ABSOLUTNĄ;
-    /// normalizacja w modułach przy akcji.</summary>
     public void Button_BrowseLockScope()
     {
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
         string root = string.IsNullOrEmpty(svnManager?.WorkingDir)
-            ? ""
+            ? string.Empty
             : svnManager.WorkingDir;
 
         string[] paths = StandaloneFileBrowser.OpenFolderPanel(
             "Choose scope folder", root, false);
 
         if (paths == null || paths.Length == 0 || string.IsNullOrEmpty(paths[0]))
-            return;   // anulowano — pole nietknięte
+            return;
 
         string picked = paths[0].Replace('\\', '/').TrimEnd('/');
 
@@ -419,10 +624,12 @@ public class LocksPanel : MonoBehaviour
     //  AUTOLOCK
     // ===================================================================
 
-    /// <summary>Toggle AutoLocka — komunikat stanu → konsola panelu.</summary>
     public void Button_ToggleAutoLock()
     {
-        var autoLock = svnManager?.GetModule<SVNAutoLock>();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        SVNAutoLock autoLock = svnManager.GetModule<SVNAutoLock>();
         if (autoLock == null)
         {
             Debug.LogWarning("[LocksPanel] SVNAutoLock module is not registered in SVNManager.");
@@ -430,8 +637,10 @@ public class LocksPanel : MonoBehaviour
         }
 
         autoLock.Enabled = !autoLock.Enabled;
-        string state = autoLock.Enabled ? "<color=green>ON</color>" : "<color=red>OFF</color>";
-        LogToLockPanel($"<color=#00E5FF>[AutoLock]</color> Auto-lock is now: {state}");
+        string state = autoLock.Enabled
+            ? $"<color={SVNColors.StatusAdded}>ON</color>"
+            : $"<color={SVNColors.StatusDeleted}>OFF</color>";
+        LogToLockPanel($"<color={SVNColors.Info}>[AutoLock]</color> Auto-lock is now: {state}");
 
         UpdateAutoLockLabel();
     }
@@ -440,38 +649,38 @@ public class LocksPanel : MonoBehaviour
 
     public void Button_ClearLocksView()
     {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        EnsureBound();
         if (svnUI != null && svnUI.LockDisplayArea != null)
             SVNLogBridge.UpdateUIField(svnUI.LockDisplayArea, string.Empty, "LOCKS_VIEW", append: false);
     }
 
     // ===================================================================
-    //  ALIASY (stare nazwy — On Click w istniejących przyciskach dalej działają)
+    //  ALIASY
     // ===================================================================
 
-    /// <summary>ALIAS (stara nazwa) → Button_LockProtectedFromInput.</summary>
     public void Button_LockProtected() => Button_LockProtectedFromInput();
-
-    /// <summary>ALIAS (stara nazwa) → Button_LockProtectedFromSelection.</summary>
     public void Button_LockProtectedInPath() => Button_LockProtectedFromSelection();
-
-    /// <summary>ALIAS (stara nazwa) → Button_ProtectFilesFromInput.</summary>
     public void Button_ProtectFilesInPath() => Button_ProtectFilesFromInput();
 
     // ===================================================================
     //  POMOCNICZE
     // ===================================================================
 
-    /// <summary>
-    /// Scope z zaznaczenia: preferowany FOLDER (poddrzewo); fallback PLIK;
-    /// null = nic nie zaznaczone.
-    /// </summary>
     private string ResolveScopeFromSelection()
     {
-        var data = svnManager.GetModule<SVNStatus>()?.GetCurrentData();
-        if (data == null) return null;
+        if (!EnsureBound())
+            return null;
 
-        string root = (svnManager?.WorkingDir ?? "").Replace('\\', '/').TrimEnd('/');
-        if (string.IsNullOrEmpty(root)) return null;
+        var data = svnManager.GetModule<SVNStatus>()?.GetCurrentData();
+        if (data == null)
+            return null;
+
+        string root = (svnManager?.WorkingDir ?? string.Empty).Replace('\\', '/').TrimEnd('/');
+        if (string.IsNullOrEmpty(root))
+            return null;
 
         foreach (var e in data)
         {
@@ -482,7 +691,7 @@ public class LocksPanel : MonoBehaviour
 
         foreach (var e in data)
         {
-            if (e == null || e.IsChecked || e.IsFolder) continue;
+            if (e == null || !e.IsChecked || e.IsFolder) continue;
             if (string.IsNullOrWhiteSpace(e.FullPath)) continue;
             return e.FullPath.Replace('\\', '/').TrimStart('/');
         }
@@ -493,17 +702,20 @@ public class LocksPanel : MonoBehaviour
     private List<string> GetSelectedFiles()
     {
         var result = new List<string>();
+        if (!EnsureBound())
+            return result;
 
         var data = svnManager.GetModule<SVNStatus>()?.GetCurrentData();
-        if (data == null) return result;
+        if (data == null)
+            return result;
 
-        string root = (svnManager?.WorkingDir ?? "").Replace('\\', '/').TrimEnd('/');
-        if (string.IsNullOrEmpty(root)) return result;
+        string root = (svnManager?.WorkingDir ?? string.Empty).Replace('\\', '/').TrimEnd('/');
+        if (string.IsNullOrEmpty(root))
+            return result;
 
         foreach (var e in data)
         {
-            if (e == null || e.IsFolder) continue;
-            if (!e.IsChecked) continue;
+            if (e == null || e.IsFolder || !e.IsChecked) continue;
             if (string.IsNullOrWhiteSpace(e.FullPath)) continue;
 
             string p = e.FullPath.Replace('\\', '/').TrimStart('/');
@@ -515,5 +727,14 @@ public class LocksPanel : MonoBehaviour
         }
 
         return result;
+    }
+
+    private static void LogExceptionSafe(Exception ex)
+    {
+        if (SVNLogBridge.IsShuttingDown || ex == null)
+            return;
+
+        try { SVNLogBridge.LogException(ex); }
+        catch { }
     }
 }

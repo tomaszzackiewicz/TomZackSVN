@@ -41,33 +41,34 @@ namespace SVN.Core
         }
 
         private static async Task<string[]> FetchAvailableAsync(
-            SVNMerge merge,
-            bool isBranch,
-            bool force,
-            CancellationToken token)
+    SVNMerge merge,
+    bool isBranch,
+    bool force,
+    CancellationToken token)
         {
             if (merge == null)
                 return Array.Empty<string>();
 
             string kind = isBranch ? "Branches" : "Tags";
             string folder = isBranch ? "branches" : "tags";
+            string[] cached = GetCached(merge, isBranch);
 
             if (!merge.IsReady())
             {
                 merge.LogInfo($"[{kind}] Project not ready yet, returning cached or empty.");
-                return GetCached(merge, isBranch) ?? Array.Empty<string>();
+                return cached ?? Array.Empty<string>();
             }
 
             if (IsFetching(merge, isBranch))
             {
                 merge.LogInfo($"[{kind}] Fetch already in progress, returning cache.");
-                return GetCached(merge, isBranch) ?? Array.Empty<string>();
+                return cached ?? Array.Empty<string>();
             }
 
-            if (!force && IsCacheValid(merge, isBranch) && GetCached(merge, isBranch) != null)
+            if (!force && IsCacheValid(merge, isBranch) && cached != null)
             {
                 merge.LogInfo("[Cache] Using cached " + folder + ".");
-                return GetCached(merge, isBranch);
+                return cached;
             }
 
             bool ownsOperation = false;
@@ -87,13 +88,14 @@ namespace SVN.Core
 
                 ownsOperation = true;
 
-                if (!force && IsCacheValid(merge, isBranch) && GetCached(merge, isBranch) != null)
-                    return GetCached(merge, isBranch);
+                cached = GetCached(merge, isBranch);
+                if (!force && IsCacheValid(merge, isBranch) && cached != null)
+                    return cached;
 
                 if (merge.SVNManager == null)
                 {
                     merge.LogErrorLocal($"[{kind}] SVN Manager is not initialized.");
-                    return GetCached(merge, isBranch) ?? Array.Empty<string>();
+                    return cached ?? Array.Empty<string>();
                 }
 
                 token.ThrowIfCancellationRequested();
@@ -103,7 +105,7 @@ namespace SVN.Core
                 if (string.IsNullOrWhiteSpace(repoRoot) || IsSvnErrorOutput(repoRoot))
                 {
                     merge.LogErrorLocal($"[{kind}] Repo root not found.");
-                    return GetCached(merge, isBranch) ?? Array.Empty<string>();
+                    return cached ?? Array.Empty<string>();
                 }
 
                 string listUrl = $"{repoRoot.TrimEnd('/')}/{folder}";
@@ -115,7 +117,7 @@ namespace SVN.Core
                 if (list == null)
                 {
                     merge.LogErrorLocal($"[{kind}] List failed, keeping cached value.");
-                    return GetCached(merge, isBranch) ?? Array.Empty<string>();
+                    return cached ?? Array.Empty<string>();
                 }
 
                 SetCache(merge, isBranch, list);

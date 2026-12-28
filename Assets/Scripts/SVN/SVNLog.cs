@@ -13,6 +13,7 @@ namespace SVN.Core
         private readonly SemaphoreSlim _processingLock = new SemaphoreSlim(1, 1);
         private int _disposed;
         private int _processingFlag;
+        private int _ownsProcessing;
 
         public SVNLog(SVNUI ui, SVNManager manager) : base(ui, manager) { }
 
@@ -27,67 +28,74 @@ namespace SVN.Core
             catch (ObjectDisposedException) { }
         }
 
-        // === FIX Ś2: odczyt inputu na main thread (wejście z przycisku),
-        // PRZED ConfigureAwait — dalej pula.
         public async void ShowLog()
         {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             int count = ParseLogCount();
             try { await ShowLogAsync(count).ConfigureAwait(false); }
             catch (Exception ex)
             {
-                SVNLogBridge.LogLine($"<color=#FFAA00>Critical Log Error:</color> {ex.Message}");
+                LogSafe($"<color=#FFAA00>Critical Log Error:</color> {EscapeTmpText(ex.Message)}");
             }
         }
 
         public async void ShowLogForPath(string relativePath)
         {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             int count = ParseLogCount();
             try { await ShowLogForPathAsync(relativePath, count).ConfigureAwait(false); }
             catch (Exception ex)
             {
-                SVNLogBridge.LogLine($"<color=#FFAA00>Critical Log Error:</color> {ex.Message}");
+                LogSafe($"<color=#FFAA00>Critical Log Error:</color> {EscapeTmpText(ex.Message)}");
             }
         }
 
         public void ClearLog()
         {
+            if (SVNLogBridge.IsShuttingDown) return;
             SVNLogBridge.ClearConsole();
+        }
+
+        private static void LogSafe(string msg, bool? append = null)
+        {
+            if (SVNLogBridge.IsShuttingDown || string.IsNullOrEmpty(msg)) return;
+            if (append.HasValue)
+                SVNLogBridge.LogLine(msg, append: append.Value);
+            else
+                SVNLogBridge.LogLine(msg);
         }
 
         private async Task ShowLogAsync(int count)
         {
             if (!await TryEnterProcessingAsync().ConfigureAwait(false))
             {
-                // === FIX (UX): cichy return — user klika i nic się nie dzieje
-                SVNLogBridge.LogLine("<color=#FFAA00>[Log]</color> Another log operation is already running.");
+                LogSafe("<color=#FFAA00>[Log]</color> Another log operation is already running.");
                 return;
             }
 
             try
             {
-                string root = svnManager.WorkingDir;
+                string root = svnManager?.WorkingDir;
                 if (string.IsNullOrEmpty(root))
                 {
-                    SVNLogBridge.LogLine("<color=#FFAA00>Error:</color> Path not found.");
+                    LogSafe("<color=#FFAA00>Error:</color> Path not found.");
                     return;
                 }
 
-                // === FIX K1: token z LOKALNEJ referencji; Exchange + delayed dispose.
-                // Wcześniej 'Volatile.Read(_logCts)?.Token ?? None' — między odczytem
-                // referencji a pobraniem Token inny wątek (ExitProcessing) mógł
-                // zdisposować CTS → ObjectDisposedException POZA try/catch callerów.
                 var token = ResetCts(TimeSpan.FromSeconds(60));
 
-                SVNLogBridge.LogLine(
+                LogSafe(
                     $"[{DateTime.Now:HH:mm:ss}] <color=#00FF99>Fetching last {count} log entries...</color>",
                     append: false);
 
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+
                 string output = await LogAsync(root, count, token).ConfigureAwait(false);
 
                 if (string.IsNullOrWhiteSpace(output))
                 {
-                    SVNLogBridge.LogLine("<color=yellow>No history found for this path.</color>");
+                    LogSafe("<color=yellow>No history found for this path.</color>");
                 }
                 else
                 {
@@ -96,11 +104,11 @@ namespace SVN.Core
             }
             catch (OperationCanceledException)
             {
-                SVNLogBridge.LogLine("<color=#8B0000>>Log request cancelled or timed out.</color>");
+                LogSafe("<color=#8B0000>Log request cancelled or timed out.</color>");
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogLine($"<color=#FFAA00>Log Error:</color> {ex.Message}");
+                LogSafe($"<color=#FFAA00>Log Error:</color> {EscapeTmpText(ex.Message)}");
             }
             finally
             {
@@ -112,19 +120,16 @@ namespace SVN.Core
         {
             if (!await TryEnterProcessingAsync().ConfigureAwait(false))
             {
-                // === FIX (UX): jw.
-                SVNLogBridge.LogLine("<color=#FFAA00>[Log]</color> Another log operation is already running.");
+                LogSafe("<color=#FFAA00>[Log]</color> Another log operation is already running.");
                 return;
             }
 
             try
             {
-                string root = svnManager.WorkingDir;
+                string root = svnManager?.WorkingDir;
                 if (string.IsNullOrEmpty(root))
                 {
-                    // === FIX: było ciche return (ShowLogAsync w tym samym przypadku
-                    // loguje — niespójność)
-                    SVNLogBridge.LogLine("<color=#FFAA00>Error:</color> Path not found.");
+                    LogSafe("<color=#FFAA00>Error:</color> Path not found.");
                     return;
                 }
 
@@ -132,9 +137,6 @@ namespace SVN.Core
                 if (string.IsNullOrWhiteSpace(relativePath))
                     return;
 
-                // === FIX (.svn-root): element "[Repository Root Change]" ma SZTUCZNĄ
-                // ścieżkę ".svn-root" — svn status/log na niej padał błędem. Mapowanie
-                // na "." = log historii roota (rodzina fixów SVNCommit/SVNRevert).
                 if (string.Equals(relativePath, ".svn-root", StringComparison.Ordinal))
                     relativePath = ".";
 
@@ -143,8 +145,6 @@ namespace SVN.Core
                     relativePath.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
                     relativePath.StartsWith("svn://", StringComparison.OrdinalIgnoreCase) ||
                     relativePath.StartsWith("svn+ssh://", StringComparison.OrdinalIgnoreCase) ||
-                    // === FIX: spójnie z SVNShared.IsServerPath (bez tego file://
-                    // szedł do Path.Combine i kończył się błędem svn)
                     relativePath.StartsWith("file://", StringComparison.OrdinalIgnoreCase);
 
                 string targetPath;
@@ -158,24 +158,19 @@ namespace SVN.Core
                     targetPath = SvnRunner.ForceCleanPath(Path.Combine(root, relativePath));
                 }
 
-                // === FIX K1: token z lokalnej referencji
                 var token = ResetCts(TimeSpan.FromSeconds(60));
 
-                SVNLogBridge.LogLine($"<color=#00FF99>Fetching history for: {targetPath}</color>", append: false);
+                LogSafe($"<color=#00FF99>Fetching history for: {EscapeTmpText(targetPath)}</color>", append: false);
 
                 if (!isServerUrl)
                 {
-                    // === FIX Ś1: status na ścieżce WZGLĘDNEJ — wystarcza do checku '?',
-                    // a output svn nie rozjeżdża się z Expectacją (na absolutnej
-                    // svn zwraca ścieżki absolutne i check 'StartsWith("?")' był kruchy).
                     string statusCheck = await SvnRunner.RunAsync(
                         $"status \"{EscapeSvnArg(relativePath)}\"", root, token: token).ConfigureAwait(false);
 
                     if (!string.IsNullOrEmpty(statusCheck) &&
                         statusCheck.TrimStart().StartsWith("?", StringComparison.Ordinal))
                     {
-                        SVNLogBridge.LogLine(
-                            "<color=yellow>File is not under version control – no history available.</color>");
+                        LogSafe("<color=yellow>File is not under version control – no history available.</color>");
                         return;
                     }
                 }
@@ -185,7 +180,7 @@ namespace SVN.Core
 
                 if (string.IsNullOrWhiteSpace(output))
                 {
-                    SVNLogBridge.LogLine("<color=yellow>No history found for this file.</color>");
+                    LogSafe("<color=yellow>No history found for this file.</color>");
                 }
                 else
                 {
@@ -194,11 +189,11 @@ namespace SVN.Core
             }
             catch (OperationCanceledException)
             {
-                SVNLogBridge.LogLine("<color=#8B0000>>Log request cancelled or timed out.</color>");
+                LogSafe("<color=#8B0000>Log request cancelled or timed out.</color>");
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogLine($"<color=#FFAA00>Log Error:</color> {ex.Message}");
+                LogSafe($"<color=#FFAA00>Log Error:</color> {EscapeTmpText(ex.Message)}");
             }
             finally
             {
@@ -208,29 +203,35 @@ namespace SVN.Core
 
         private static string EscapeSvnArg(string arg) => SVNShared.EscapeSvnArg(arg);
 
-        // === FIX Ś-drobne: wspólny rendering (deduplikacja z dwóch metod).
+        private static string StripBanner(string rawText)
+        {
+            if (string.IsNullOrEmpty(rawText)) return rawText;
+            string[] lines = rawText.Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.None);
+            var result = new List<string>(lines.Length);
+            foreach (string line in lines)
+            {
+                if (line.StartsWith("===", StringComparison.Ordinal)) continue;
+                result.Add(line);
+            }
+            return string.Join("\n", result);
+        }
+
         private async Task RenderLogOutputAsync(string output)
         {
             string coloredOutput = ApplyColoring(StripBanner(output));
-            SVNLogBridge.LogLine("<color=#444444>------------------------------------------</color>");
-            SVNLogBridge.LogLine(coloredOutput);
-            SVNLogBridge.LogLine("<color=#444444>------------------------------------------</color>");
+            LogSafe("<color=#444444>------------------------------------------</color>");
+            LogSafe(coloredOutput);
+            LogSafe("<color=#444444>------------------------------------------</color>");
             await ScrollToBottomOnMainThreadAsync().ConfigureAwait(false);
         }
 
-        // === FIX K1: Exchange + delayed dispose; ZWRACA token (wywołujący trzyma
-        // lokalną referencję — pole może być podmienione przez następną operację,
-        // ale TEN token pozostaje ważny do końca bieżącej).
         private CancellationToken ResetCts(TimeSpan timeout)
         {
             var newCts = new CancellationTokenSource(timeout);
             var oldCts = Interlocked.Exchange(ref _logCts, newCts);
 
             if (oldCts != null)
-            {
-                try { oldCts.Cancel(); } catch { }
-                _ = Task.Delay(1000).ContinueWith(_ => { try { oldCts.Dispose(); } catch { } });
-            }
+                SVNShared.CancelAndDisposeLater(oldCts);
 
             return newCts.Token;
         }
@@ -240,13 +241,10 @@ namespace SVN.Core
             return SvnRunner.RunAsync($"log -l {lastN}", workingDir, token: token);
         }
 
-        // UWAGA: czyta UI — wywoływać na main thread (wejścia publiczne to robią).
-        // Notka: 500 wpisów ≈ 2000–3000 linii, a konsola trzyma ~500 (trim
-        // SVNLogBridge) — user zobaczy ogon. Świadomy kompromis pamięć/UX.
         private int ParseLogCount()
         {
             int count = 10;
-            if (svnUI.LogCountInputField != null &&
+            if (svnUI?.LogCountInputField != null &&
                 !string.IsNullOrWhiteSpace(svnUI.LogCountInputField.text) &&
                 int.TryParse(svnUI.LogCountInputField.text, out int parsed))
             {
@@ -255,12 +253,6 @@ namespace SVN.Core
             return Mathf.Clamp(count, 1, 500);
         }
 
-        // === FIX (GŁÓWNA poprawka): escape rich-text PRZED kolorowaniem —
-        // svn log zawiera HISTORYCZNE komunikaty commitów wszystkich commiterów
-        // (niesanityzowane — sanitizacja SVNCommit działa tylko na WEJŚCIU).
-        // Message z '<' / '>' był parsowany przez TMP jako tag (znikanie treści /
-        // wstrzyknięcie formatowania). Wzorzec <noparse> — ten sam co w
-        // SVNDiff.FormatDiffForUnity.
         private static string ApplyColoring(string rawText)
         {
             if (string.IsNullOrEmpty(rawText)) return rawText;
@@ -273,8 +265,6 @@ namespace SVN.Core
                 string trimmed = rawLine.TrimEnd();
                 string line = EscapeTmpText(trimmed);
 
-                // checki formatu na SUROWEJ linii (escape nie psuje
-                // StartsWith/Contains, ale tak jest stabilnie)
                 if (trimmed.StartsWith("r", StringComparison.Ordinal) && trimmed.Contains(" | "))
                     compressedLines.Add($"<color=yellow><b>{line}</b></color>");
                 else if (trimmed.StartsWith("---", StringComparison.Ordinal))
@@ -297,14 +287,18 @@ namespace SVN.Core
         {
             var tcs = new TaskCompletionSource<bool>();
 
+            if (SVNLogBridge.IsShuttingDown || Volatile.Read(ref _disposed) == 1)
+            {
+                tcs.TrySetResult(false);
+                return tcs.Task;
+            }
+
             UnityMainThreadDispatcher.Enqueue(() =>
             {
                 try
                 {
-                    if (svnUI.LogScrollRect != null)
+                    if (svnUI?.LogScrollRect != null)
                     {
-                        // (legalne użycie: layout musi być aktualny PRZED ustawieniem
-                        // pozycji scrolla — ten sam przypadek co RevGraph w PanelHandler)
                         Canvas.ForceUpdateCanvases();
                         svnUI.LogScrollRect.verticalNormalizedPosition = 0f;
                     }
@@ -338,16 +332,25 @@ namespace SVN.Core
                 return false;
             }
 
+            if (Volatile.Read(ref _disposed) == 1)
+            {
+                try { _processingLock.Release(); }
+                catch (SemaphoreFullException) { }
+                catch (ObjectDisposedException) { }
+                Interlocked.Exchange(ref _processingFlag, 0);
+                return false;
+            }
+
+            Interlocked.Exchange(ref _ownsProcessing, 1);
             IsProcessing = true;
             return true;
         }
 
-        // === FIX K1: ExitProcessing NIE rusza _logCts (własność operacji, nie
-        // guardu). Wcześniej dispose+null w locie — źródło race z Cancel() i
-        // tokenami trzymanymi przez callerów.
         private void ExitProcessing()
         {
-            IsProcessing = false;
+            if (Interlocked.Exchange(ref _ownsProcessing, 0) == 1)
+                IsProcessing = false;
+
             Interlocked.Exchange(ref _processingFlag, 0);
 
             try { _processingLock.Release(); }
@@ -363,21 +366,19 @@ namespace SVN.Core
 
             var cts = Interlocked.Exchange(ref _logCts, null);
             if (cts != null)
-            {
-                _ = Task.Delay(1000).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
-            }
+                SVNShared.CancelAndDisposeLater(cts);
 
-            // Natychmiastowy dispose semafora jest tu bezpieczny (każde
-            // Release/WaitAsync łapie ODE), ale niespójny z grace-period
-            // z SVNRevert — przy okazji można ujednolicić.
             try { _processingLock.Dispose(); } catch { }
+            GC.SuppressFinalize(this);
         }
 
         public void OpenLogForPath(string relativePath)
         {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+
             if (string.IsNullOrWhiteSpace(relativePath))
             {
-                SVNLogBridge.LogLine("<color=#FFAA00>[Log]</color> No file path provided.");
+                LogSafe("<color=#FFAA00>[Log]</color> No file path provided.");
                 return;
             }
 
@@ -422,7 +423,8 @@ namespace SVN.Core
             else
                 UnityMainThreadDispatcher.Enqueue(OpenAndFetch);
 
-            _ = ShowLogForPathAsync(relativePath, count);
+            if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
+                _ = ShowLogForPathAsync(relativePath, count);
         }
     }
 }

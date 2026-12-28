@@ -17,26 +17,26 @@ namespace SVN.Core
         private readonly string _rootFolder;
         private CancellationTokenSource _cts;
         private int _processingFlag;
+        private int _ownsProcessing;
         private int _disposed;
         private readonly SynchronizationContext _mainThreadContext;
 
         public SVNSnapshot(SVNUI ui, SVNManager manager) : base(ui, manager)
         {
             _mainThreadContext = SynchronizationContext.Current;
-            // === FIX K2: podfoldery per-projekt (restore projektu A nie może
-            // trafić na working copy projektu B)
             _rootFolder = Path.Combine(SVNPrefs.PersistentDataPath, "SVN_Snapshots");
             Directory.CreateDirectory(_rootFolder);
+
+            if (!SVNLogBridge.IsShuttingDown)
+                UnityMainThreadDispatcher.EnsureExists();
         }
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
 
-            // === FIX: delayed dispose — natychmiastowy Cancel+Dispose rzucał
-            // ODE (nie-OCE) w locie operacji → fałszywy "FAILED" zamiast
-            // "Cancelled" (wzorzec D1 z SVNRevert)
             SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _cts, null));
+            GC.SuppressFinalize(this);
         }
 
         public void Cancel()
@@ -52,46 +52,99 @@ namespace SVN.Core
 
         private bool TryEnterProcessing()
         {
-            if (Volatile.Read(ref _disposed) == 1) return false;
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return false;
             if (Interlocked.Exchange(ref _processingFlag, 1) == 1) return false;
+            Interlocked.Exchange(ref _ownsProcessing, 1);
             IsProcessing = true;
             return true;
         }
 
         private void ExitProcessing()
         {
-            IsProcessing = false;
+            if (Interlocked.Exchange(ref _ownsProcessing, 0) == 1)
+                IsProcessing = false;
             Interlocked.Exchange(ref _processingFlag, 0);
         }
 
         private void PostUI(Action action)
         {
-            if (_mainThreadContext != null)
-                _mainThreadContext.Post(_ => action(), null);
-            else
+            if (action == null || Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+
+            if (UnityMainThreadDispatcher.IsMainThread)
+            {
                 action();
+                return;
+            }
+
+            if (_mainThreadContext != null)
+            {
+                try
+                {
+                    _mainThreadContext.Post(_ =>
+                    {
+                        if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
+                            action();
+                    }, null);
+                    return;
+                }
+                catch { }
+            }
+
+            UnityMainThreadDispatcher.Enqueue(() =>
+            {
+                if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
+                    action();
+            });
+        }
+
+        private void LogLine(string message)
+        {
+            PostUI(() => SVNLogBridge.LogLine(message));
+        }
+
+        private static string EscapeForTMP(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            if (s.IndexOf('<') < 0 && s.IndexOf('>') < 0) return s;
+            return s.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
+        }
+
+        private static string QuoteSvnArg(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "\"\"";
+            string escaped = SVNShared.EscapeSvnArg(value);
+            if (escaped.StartsWith("\"") && escaped.EndsWith("\"") && escaped.Length >= 2)
+                return escaped;
+            return $"\"{escaped}\"";
         }
 
         private void SafeFireAndForget(Func<Task> operation)
         {
+            if (operation == null || Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             _ = FireAndForget(operation);
         }
 
         private async Task FireAndForget(Func<Task> operation)
         {
-            try { await operation().ConfigureAwait(false); }
+            try
+            {
+                await operation().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                LogLine("<color=#8B0000>[Snapshot] Cancelled.</color>");
+            }
             catch (Exception ex)
             {
-                PostUI(() => SVNLogBridge.LogLine($"<color=#FFAA00>[Snapshot] Unhandled:</color> {ex.Message}"));
+                LogLine($"<color=#FFAA00>[Snapshot] Unhandled:</color> {EscapeForTMP(ex.Message)}");
             }
         }
 
-        // === FIX K2: podfolder per-projekt (nazwa + krótki hash ścieżki)
         private string GetProjectFolder()
         {
             string wd = svnManager?.WorkingDir;
             if (string.IsNullOrWhiteSpace(wd))
-                return _rootFolder; // fallback — restore z niego odmówi (K2)
+                return _rootFolder;
 
             string normalized = wd.Replace('\\', '/').Trim().TrimEnd('/');
 
@@ -116,7 +169,7 @@ namespace SVN.Core
 
         public void ExecuteCreateSnapshot()
         {
-            // === FIX K3: toggle czytany NA MAIN (tu jesteśmy — przycisk)
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             bool unversionedOnly = svnUI?.SnapshotUnversionedOnlyToggle?.isOn ?? false;
 
             SafeFireAndForget(async () =>
@@ -133,12 +186,11 @@ namespace SVN.Core
             });
         }
 
-        // === FIX Ś2: guard na delete (nie kasuje pod nogami operacji)
         public void ExecuteDeleteSnapshot()
         {
             if (!TryEnterProcessing())
             {
-                SVNLogBridge.LogLine("<color=#FFAA00>[Snapshot] Cannot delete — another snapshot operation is running.</color>");
+                LogLine("<color=#FFAA00>[Snapshot] Cannot delete — another snapshot operation is running.</color>");
                 return;
             }
 
@@ -150,14 +202,18 @@ namespace SVN.Core
                 string metaPath = GetMetadataPath();
 
                 if (File.Exists(patchPath)) File.Delete(patchPath);
-                if (Directory.Exists(addedFilesPath)) Directory.Delete(addedFilesPath, true);
+                if (Directory.Exists(addedFilesPath))
+                {
+                    ForceClearReadOnly(new DirectoryInfo(addedFilesPath));
+                    Directory.Delete(addedFilesPath, true);
+                }
                 if (File.Exists(metaPath)) File.Delete(metaPath);
 
-                SVNLogBridge.LogLine($"<color=yellow>[Snapshot] Snapshot deleted.\nPath: {folder}</color>");
+                LogLine($"<color=yellow>[Snapshot] Snapshot deleted.\nPath: {EscapeForTMP(folder)}</color>");
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogLine($"<color=#FFAA00>[Snapshot] Delete failed:</color> {ex.Message}");
+                LogLine($"<color=#FFAA00>[Snapshot] Delete failed:</color> {EscapeForTMP(ex.Message)}");
             }
             finally
             {
@@ -165,48 +221,42 @@ namespace SVN.Core
             }
         }
 
-        // ===================================================================
-        //  PUBLICZNY ENTRY POINT DLA SVNRepoRepair
-        //  Ciche utworzenie snapshotu przed destrukcyjną operacją (repair).
-        //  Restore pozostaje manualny (ExecuteRestoreSnapshot z UI).
-        // ===================================================================
         public Task<bool> CreateSnapshotForRepairAsync(string reason = "Pre-Repair")
         {
             return CreateSnapshotAsync(reason, unversionedOnly: false);
         }
 
-        // === ZMIENIONO NA public — wywoływane przez SVNRepoRepair ===
         public async Task<bool> CreateSnapshotAsync(string reason = null, bool unversionedOnly = false)
         {
             if (!TryEnterProcessing())
             {
-                PostUI(() => SVNLogBridge.LogLine("<color=#FFAA00>[Snapshot] Another operation is already running.</color>"));
+                LogLine("<color=#FFAA00>[Snapshot] Another operation is already running.</color>");
                 return false;
             }
 
             var cts = new CancellationTokenSource();
-            Interlocked.Exchange(ref _cts, cts);
+            var prevCts = Interlocked.Exchange(ref _cts, cts);
+            if (prevCts != null && !ReferenceEquals(prevCts, cts))
+                SVNShared.CancelAndDisposeLater(prevCts);
             CancellationToken token = cts.Token;
 
             try
             {
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                var manager = svnManager;
+                if (manager != null)
+                    await manager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
-                string root = svnManager?.WorkingDir;
+                string root = manager?.WorkingDir;
                 if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
                 {
-                    PostUI(() => SVNLogBridge.LogLine("<color=#FF9900>[Snapshot] Invalid working directory.</color>"));
+                    LogLine("<color=#FF9900>[Snapshot] Invalid working directory.</color>");
                     return false;
                 }
 
-                // === FIX: brak .svn/wc.db = nie ma working copy = svn status/diff
-                // zwrócą E155007. Zwracamy false BEZ wyjątku — repair i tak idzie
-                // dalej bez siatki.
                 string wcDbPath = Path.Combine(root, ".svn", "wc.db");
                 if (!File.Exists(wcDbPath))
                 {
-                    PostUI(() => SVNLogBridge.LogLine(
-                        "<color=#FFAA00>[Snapshot] Working copy has no .svn (already removed or never existed) — snapshot skipped.</color>"));
+                    LogLine("<color=#FFAA00>[Snapshot] Working copy has no .svn (already removed or never existed) — snapshot skipped.</color>");
                     return false;
                 }
 
@@ -216,18 +266,19 @@ namespace SVN.Core
                 string patchPath = Path.Combine(projectFolder, SnapshotName + ".patch");
                 string addedFilesPath = Path.Combine(projectFolder, SnapshotName + "_Files");
 
-                PostUI(() => SVNLogBridge.LogLine($"[Snapshot] Creating snapshot ({reason ?? "Manual"})...\nDestination: {projectFolder}"));
+                string safeReason = reason ?? "Manual";
+                LogLine($"[Snapshot] Creating snapshot ({EscapeForTMP(safeReason)})...\nDestination: {EscapeForTMP(projectFolder)}");
 
                 string statusOutput = await SvnRunner.RunAsync("status", root, false, token).ConfigureAwait(false);
 
                 if (string.IsNullOrWhiteSpace(statusOutput))
                 {
-                    PostUI(() => SVNLogBridge.LogLine($"<color=yellow>[Snapshot] Working copy is clean. Creating empty snapshot.\nPath: {projectFolder}</color>"));
+                    LogLine($"<color=yellow>[Snapshot] Working copy is clean. Creating empty snapshot.\nPath: {EscapeForTMP(projectFolder)}</color>");
                 }
                 else
                 {
                     int statusLineCount = statusOutput.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Length;
-                    PostUI(() => SVNLogBridge.LogLine($"[Snapshot] Detected {statusLineCount} changed/untracked items."));
+                    LogLine($"[Snapshot] Detected {statusLineCount} changed/untracked items.");
                 }
 
                 List<string> unversionedFiles = ParseUnversionedFiles(statusOutput, root);
@@ -238,31 +289,32 @@ namespace SVN.Core
 
                 if (!unversionedOnly)
                 {
-                    PostUI(() => SVNLogBridge.LogLine("[Snapshot] Generating patch..."));
+                    LogLine("[Snapshot] Generating patch...");
                     diff = await SvnRunner.RunAsync("diff", root, false, token).ConfigureAwait(false);
                     hasTrackedChanges = !string.IsNullOrWhiteSpace(diff);
 
-                    // === FIX K1: binaria nie są w patchu — idą do _Files
                     binaryModified = ParseBinaryModifiedFromDiff(diff, root);
                     if (binaryModified.Count > 0)
-                        PostUI(() => SVNLogBridge.LogLine(
-                            $"<color=yellow>[Snapshot] {binaryModified.Count} binary file(s) detected (not patchable) — backing up directly.</color>"));
+                        LogLine($"<color=yellow>[Snapshot] {binaryModified.Count} binary file(s) detected (not patchable) — backing up directly.</color>");
                 }
                 else
                 {
-                    PostUI(() => SVNLogBridge.LogLine("<color=yellow>[Snapshot] Unversioned-only mode. Skipping diff generation.</color>"));
+                    LogLine("<color=yellow>[Snapshot] Unversioned-only mode. Skipping diff generation.</color>");
                 }
 
-                bool hasUnversionedFiles = unversionedFiles.Count > 0;
+                token.ThrowIfCancellationRequested();
 
                 if (File.Exists(patchPath)) File.Delete(patchPath);
-                if (Directory.Exists(addedFilesPath)) Directory.Delete(addedFilesPath, true);
+                if (Directory.Exists(addedFilesPath))
+                {
+                    ForceClearReadOnly(new DirectoryInfo(addedFilesPath));
+                    Directory.Delete(addedFilesPath, true);
+                }
                 Directory.CreateDirectory(addedFilesPath);
 
                 string normalizedDiff = hasTrackedChanges ? diff.Replace("\r\n", "\n") : string.Empty;
                 await File.WriteAllTextAsync(patchPath, normalizedDiff, new UTF8Encoding(false), token).ConfigureAwait(false);
 
-                // === FIX K1: preserve-set = unversioned + zmodyfikowane binaria
                 var copySet = unversionedFiles
                     .Concat(binaryModified)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -270,7 +322,7 @@ namespace SVN.Core
 
                 if (copySet.Count > 0)
                 {
-                    PostUI(() => SVNLogBridge.LogLine($"[Snapshot] Backing up {copySet.Count} file(s)/folder(s)..."));
+                    LogLine($"[Snapshot] Backing up {copySet.Count} file(s)/folder(s)...");
                     foreach (string sourcePath in copySet)
                     {
                         token.ThrowIfCancellationRequested();
@@ -284,31 +336,30 @@ namespace SVN.Core
                             Directory.CreateDirectory(destinationDirectory);
 
                         if (File.Exists(sourcePath))
-                            File.Copy(sourcePath, destinationPath, true);
+                            CopyFileOverwrite(sourcePath, destinationPath);
                         else if (Directory.Exists(sourcePath))
                             CopyDirectory(sourcePath, destinationPath);
                     }
                 }
 
-                WriteMetadata(reason, hasTrackedChanges, unversionedFiles.Count, unversionedOnly);
+                WriteMetadata(safeReason, hasTrackedChanges, unversionedFiles.Count, unversionedOnly, root);
 
-                PostUI(() => SVNLogBridge.LogLine($"<color=#55FF55>[Snapshot] Successfully created ({reason ?? "Manual"})\nSaved to: {projectFolder}</color>"));
+                LogLine($"<color=#55FF55>[Snapshot] Successfully created ({EscapeForTMP(safeReason)})\nSaved to: {EscapeForTMP(projectFolder)}</color>");
                 return true;
             }
             catch (OperationCanceledException)
             {
-                PostUI(() => SVNLogBridge.LogLine("<color=#8B0000>>[Snapshot] Cancelled.</color>"));
+                LogLine("<color=#8B0000>[Snapshot] Cancelled.</color>");
                 return false;
             }
             catch (Exception ex)
             {
-                PostUI(() => SVNLogBridge.LogLine($"<color=#FF9900>[Snapshot] FAILED:\n{ex}</color>"));
+                LogLine($"<color=#FF9900>[Snapshot] FAILED:\n{EscapeForTMP(ex.ToString())}</color>");
                 return false;
             }
             finally
             {
                 Interlocked.CompareExchange(ref _cts, null, cts);
-                // === FIX: delayed dispose (ODE pattern)
                 SVNShared.CancelAndDisposeLater(cts);
                 ExitProcessing();
             }
@@ -318,19 +369,23 @@ namespace SVN.Core
         {
             if (!TryEnterProcessing())
             {
-                PostUI(() => SVNLogBridge.LogLine("<color=#FFAA00>[Snapshot] Another operation is already running.</color>"));
+                LogLine("<color=#FFAA00>[Snapshot] Another operation is already running.</color>");
                 return false;
             }
 
             var cts = new CancellationTokenSource();
-            Interlocked.Exchange(ref _cts, cts);
+            var prevCts = Interlocked.Exchange(ref _cts, cts);
+            if (prevCts != null && !ReferenceEquals(prevCts, cts))
+                SVNShared.CancelAndDisposeLater(prevCts);
             CancellationToken token = cts.Token;
 
             try
             {
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                var manager = svnManager;
+                if (manager != null)
+                    await manager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
-                string root = svnManager?.WorkingDir;
+                string root = manager?.WorkingDir;
                 string projectFolder = GetProjectFolder();
                 string patchPath = Path.Combine(projectFolder, SnapshotName + ".patch");
                 string addedFilesPath = Path.Combine(projectFolder, SnapshotName + "_Files");
@@ -338,14 +393,13 @@ namespace SVN.Core
 
                 if (!File.Exists(patchPath))
                 {
-                    PostUI(() => SVNLogBridge.LogLine($"<color=#FFAA00>[Snapshot] No snapshot found to restore.\nExpected at: {projectFolder}</color>"));
+                    LogLine($"<color=#FFAA00>[Snapshot] No snapshot found to restore.\nExpected at: {EscapeForTMP(projectFolder)}</color>");
                     return false;
                 }
 
-                // === FIX K2: legacy/fallback folder — odmowa (brak weryfikacji projektu)
-                if (string.IsNullOrWhiteSpace(root) || projectFolder == _rootFolder)
+                if (string.IsNullOrWhiteSpace(root) || string.Equals(projectFolder, _rootFolder, StringComparison.OrdinalIgnoreCase))
                 {
-                    PostUI(() => SVNLogBridge.LogLine("<color=#FF9900>[Snapshot] Cannot verify project ownership — load a project first.</color>"));
+                    LogLine("<color=#FF9900>[Snapshot] Cannot verify project ownership — load a project first.</color>");
                     return false;
                 }
 
@@ -367,39 +421,39 @@ namespace SVN.Core
                     catch { }
                 }
 
-                // === FIX K2 (weryfikacja): snapshot z INNEGO projektu = hard stop
                 if (!string.IsNullOrWhiteSpace(snapshotWorkingDir))
                 {
                     string currentNorm = root.Replace('\\', '/').Trim().TrimEnd('/');
                     string snapNorm = snapshotWorkingDir.Replace('\\', '/').Trim().TrimEnd('/');
                     if (!string.Equals(currentNorm, snapNorm, StringComparison.OrdinalIgnoreCase))
                     {
-                        PostUI(() => SVNLogBridge.LogLine(
+                        LogLine(
                             $"<color=#FF4444><b>[Snapshot] MISMATCH — this snapshot belongs to another project!</b></color>\n" +
-                            $"Snapshot: {snapshotWorkingDir}\nCurrent:  {root}"));
+                            $"Snapshot: {EscapeForTMP(snapshotWorkingDir)}\nCurrent:  {EscapeForTMP(root)}");
                         return false;
                     }
                 }
 
+                token.ThrowIfCancellationRequested();
+
                 if (isUnversionedOnly)
                 {
-                    PostUI(() => SVNLogBridge.LogLine($"<color=yellow>[Snapshot] Unversioned-only mode detected. Restoring files directly from:\n{projectFolder}</color>"));
+                    LogLine($"<color=yellow>[Snapshot] Unversioned-only mode detected. Restoring files directly from:\n{EscapeForTMP(projectFolder)}</color>");
 
                     if (Directory.Exists(addedFilesPath))
                     {
                         CopyDirectory(addedFilesPath, root);
-                        PostUI(() => SVNLogBridge.LogLine("<color=green>[Snapshot] Unversioned files restored successfully.</color>"));
+                        LogLine("<color=green>[Snapshot] Unversioned files restored successfully.</color>");
                     }
                     else
                     {
-                        PostUI(() => SVNLogBridge.LogLine("<color=yellow>[Snapshot] No unversioned files backup found.</color>"));
+                        LogLine("<color=yellow>[Snapshot] No unversioned files backup found.</color>");
                     }
                 }
                 else
                 {
-                    PostUI(() => SVNLogBridge.LogLine("[Snapshot] Full snapshot detected. Pre-flight check: Verifying working copy..."));
+                    LogLine("[Snapshot] Full snapshot detected. Pre-flight check: Verifying working copy...");
 
-                    // === FIX Ś1: blokujemy TYLKO wersjonowane zmiany (?/I/X nie przeszkadzają)
                     string currentStatus = await SvnRunner.RunAsync("status --ignore-externals", root, false, token).ConfigureAwait(false);
                     bool hasVersionedChanges = false;
 
@@ -414,19 +468,20 @@ namespace SVN.Core
 
                     if (hasVersionedChanges)
                     {
-                        PostUI(() => SVNLogBridge.LogLine(
+                        LogLine(
                             "<color=#FF4444><b>[Snapshot] RESTORE BLOCKED</b></color>\n" +
                             "Your working copy has uncommitted VERSIONED changes. Restoring now could corrupt your current files.\n\n" +
                             "<b>What to do:</b>\n" +
                             "1. If you want to keep current changes -> Use <b>Shelve</b> first, then restore snapshot.\n" +
-                            "2. If you want to discard current changes -> Use <b>Revert</b> first, then restore snapshot."));
+                            "2. If you want to discard current changes -> Use <b>Revert</b> first, then restore snapshot.");
                         return false;
                     }
 
-                    PostUI(() => SVNLogBridge.LogLine("<color=green>[Snapshot] Working copy is clean. Applying patch...</color>"));
+                    token.ThrowIfCancellationRequested();
+                    LogLine("<color=green>[Snapshot] Working copy is clean. Applying patch...</color>");
 
                     string output = await SvnRunner.RunAsync(
-                        $"patch --ignore-whitespace \"{patchPath}\" \"{root}\"",
+                        $"patch --ignore-whitespace {QuoteSvnArg(patchPath)} {QuoteSvnArg(root)}",
                         root, true, token).ConfigureAwait(false);
 
                     string safeOutput = output ?? string.Empty;
@@ -440,45 +495,63 @@ namespace SVN.Core
                             ? safeOutput.Substring(0, 500) + "\n... (truncated)"
                             : safeOutput;
 
-                        PostUI(() => SVNLogBridge.LogLine($"<color=#FFAA00>[Snapshot] SVN Patch failed (working copy may be partially patched — inspect status!). Details:\n{errorMsg}</color>"));
+                        LogLine($"<color=#FFAA00>[Snapshot] SVN Patch failed (working copy may be partially patched — inspect status!). Details:\n{EscapeForTMP(errorMsg)}</color>");
                         return false;
                     }
 
-                    PostUI(() => SVNLogBridge.LogLine("<color=green>[Snapshot] Patch applied successfully.</color>"));
+                    LogLine("<color=green>[Snapshot] Patch applied successfully.</color>");
 
+                    token.ThrowIfCancellationRequested();
                     if (Directory.Exists(addedFilesPath))
                     {
-                        PostUI(() => SVNLogBridge.LogLine("[Snapshot] Restoring unversioned/binary files..."));
-                        // === FIX K1: binaria wracają (CopyDirectory nadpisuje patchowane wersje)
+                        LogLine("[Snapshot] Restoring unversioned/binary files...");
                         CopyDirectory(addedFilesPath, root);
                     }
                 }
 
-                PostUI(() => SVNLogBridge.LogLine("[Snapshot] Refreshing workspace..."));
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return true;
+
+                LogLine("[Snapshot] Refreshing workspace...");
 
 #if UNITY_EDITOR
-                PostUI(() => UnityEditor.AssetDatabase.Refresh());
+                var refreshTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var reg = token.Register(() => refreshTcs.TrySetCanceled(token));
+                PostUI(() =>
+                {
+                    try
+                    {
+                        UnityEditor.AssetDatabase.Refresh();
+                        refreshTcs.TrySetResult(true);
+                    }
+                    catch (Exception ex)
+                    {
+                        refreshTcs.TrySetException(ex);
+                    }
+                });
+                await Task.WhenAny(refreshTcs.Task, Task.Delay(TimeSpan.FromSeconds(10), token)).ConfigureAwait(false);
+                if (refreshTcs.Task.IsFaulted)
+                    await refreshTcs.Task.ConfigureAwait(false);
 #endif
 
-                await svnManager.RefreshStatus().ConfigureAwait(false);
+                if (manager != null && Volatile.Read(ref _disposed) == 0)
+                    await manager.RefreshStatus().ConfigureAwait(false);
 
-                PostUI(() => SVNLogBridge.LogLine($"<color=#55FF55>[Snapshot] Restore process completed successfully (from: {projectFolder}).</color>"));
+                LogLine($"<color=#55FF55>[Snapshot] Restore process completed successfully (from: {EscapeForTMP(projectFolder)}).</color>");
                 return true;
             }
             catch (OperationCanceledException)
             {
-                PostUI(() => SVNLogBridge.LogLine("<color=#8B0000>>[Snapshot] Restore cancelled.</color>"));
+                LogLine("<color=#8B0000>[Snapshot] Restore cancelled.</color>");
                 return false;
             }
             catch (Exception ex)
             {
-                PostUI(() => SVNLogBridge.LogLine($"<color=#FFAA00>[Snapshot] Restore failed: {ex.Message}</color>"));
+                LogLine($"<color=#FFAA00>[Snapshot] Restore failed: {EscapeForTMP(ex.Message)}</color>");
                 return false;
             }
             finally
             {
                 Interlocked.CompareExchange(ref _cts, null, cts);
-                // === FIX: delayed dispose (ODE pattern)
                 SVNShared.CancelAndDisposeLater(cts);
                 ExitProcessing();
             }
@@ -569,12 +642,6 @@ namespace SVN.Core
             return result.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         }
 
-        // === FIX (KRYTYCZNY): marker "Cannot display: file marked as binary"
-        // NIE dopasowywał rzeczywistego komunikatu svn — "Cannot display: file
-        // marked as a binary type." (pełną, działającą formę używa Wasz SVNDiff).
-        // Detekcja binariów była MARTWA → FIX K1 (backup binariów) nie działał.
-        // Match tolerancyjny: "Cannot display" + "binary" (odporny na warianty
-        // komunikatu między wersjami svn); linie treści diffu (+/-) wykluczone.
         private static List<string> ParseBinaryModifiedFromDiff(string diff, string root)
         {
             var result = new List<string>();
@@ -606,13 +673,13 @@ namespace SVN.Core
                 }
 
                 if (isDiffContentLine)
-                    pendingIndex = null; // treść tekstowa → to nie binarium
+                    pendingIndex = null;
             }
 
             return result;
         }
 
-        private void WriteMetadata(string reason, bool hasTracked, int unversionedCount, bool unversionedOnly = false)
+        private void WriteMetadata(string reason, bool hasTracked, int unversionedCount, bool unversionedOnly, string workingDir)
         {
             try
             {
@@ -620,7 +687,7 @@ namespace SVN.Core
                 var sb = new StringBuilder();
                 sb.AppendLine($"Reason={reason ?? "Manual"}");
                 sb.AppendLine($"Date={DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-                sb.AppendLine($"WorkingDir={svnManager?.WorkingDir ?? ""}");
+                sb.AppendLine($"WorkingDir={workingDir ?? ""}");
                 sb.AppendLine($"Tracked={(hasTracked ? 1 : 0)}");
                 sb.AppendLine($"Unversioned={unversionedCount}");
                 sb.AppendLine($"UnversionedOnly={(unversionedOnly ? 1 : 0)}");
@@ -647,6 +714,35 @@ namespace SVN.Core
             return Path.Combine(folder, SnapshotName + ".meta");
         }
 
+        private static void ForceClearReadOnly(DirectoryInfo directory)
+        {
+            if (!directory.Exists) return;
+
+            foreach (FileInfo file in directory.GetFiles())
+            {
+                if ((file.Attributes & FileAttributes.ReadOnly) == FileAttributes.ReadOnly)
+                    file.Attributes = FileAttributes.Normal;
+            }
+
+            foreach (DirectoryInfo subDir in directory.GetDirectories())
+                ForceClearReadOnly(subDir);
+        }
+
+        private static void CopyFileOverwrite(string sourceFile, string destFile)
+        {
+            if (File.Exists(destFile))
+            {
+                try
+                {
+                    var attrs = File.GetAttributes(destFile);
+                    if ((attrs & FileAttributes.ReadOnly) == FileAttributes.ReadOnly)
+                        File.SetAttributes(destFile, attrs & ~FileAttributes.ReadOnly);
+                }
+                catch { }
+            }
+            File.Copy(sourceFile, destFile, true);
+        }
+
         private static void CopyDirectory(string sourceDir, string destDir)
         {
             if (!Directory.Exists(sourceDir)) return;
@@ -655,7 +751,7 @@ namespace SVN.Core
             foreach (string file in Directory.GetFiles(sourceDir))
             {
                 string destFile = Path.Combine(destDir, Path.GetFileName(file));
-                File.Copy(file, destFile, true);
+                CopyFileOverwrite(file, destFile);
             }
 
             foreach (string dir in Directory.GetDirectories(sourceDir))

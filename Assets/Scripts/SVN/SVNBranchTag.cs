@@ -7,6 +7,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
 using System.Xml.Linq;
 using TMPro;
 using UnityEngine;
@@ -51,9 +52,31 @@ namespace SVN.Core
 
         public SVNBranchTag(SVNUI ui, SVNManager manager) : base(ui, manager)
         {
-            UnityMainThreadDispatcher.EnsureExists();
+            if (!SVNLogBridge.IsShuttingDown)
+                UnityMainThreadDispatcher.EnsureExists();
+
             if (manager != null)
                 manager.OnProjectChanged += OnProjectChangedHandler;
+        }
+
+        private bool IsInactive() => Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown;
+
+        private static XDocument ParseXmlSafe(string xml)
+        {
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null
+            };
+
+            using var sr = new StringReader(xml);
+            using var reader = XmlReader.Create(sr, settings);
+            return XDocument.Load(reader, LoadOptions.None);
+        }
+
+        private static string QuoteSvnArg(string value)
+        {
+            return $"\"{SVNShared.EscapeSvnArg(value ?? string.Empty)}\"";
         }
 
         public void Dispose()
@@ -99,7 +122,8 @@ namespace SVN.Core
                     return;
 
                 cts.Cancel();
-                LogInfo("<color=#8B0000>>Cancellation requested...</color>");
+                if (!SVNLogBridge.IsShuttingDown)
+                    LogInfo("<color=#8B0000>>Cancellation requested...</color>");
             }
             catch (ObjectDisposedException)
             {
@@ -113,12 +137,11 @@ namespace SVN.Core
                 _cachedRepoRoot = null;
                 _cachedRepoRootWorkingDir = null;
             }
-
         }
 
         private async Task RunWithOperationLockAsync(Func<CancellationToken, Task> action, Action onLockAcquired = null)
         {
-            if (action == null)
+            if (action == null || IsInactive())
                 return;
 
             Interlocked.Increment(ref _activeOperationCalls);
@@ -126,7 +149,7 @@ namespace SVN.Core
 
             try
             {
-                if (Volatile.Read(ref _disposed) == 1)
+                if (IsInactive())
                     return;
 
                 try
@@ -140,7 +163,8 @@ namespace SVN.Core
 
                 if (!hasLock)
                 {
-                    LogInfo("<color=#8B0000>>Another branch/tag operation is already in progress.</color>");
+                    if (!IsInactive())
+                        LogInfo("<color=#8B0000>>Another branch/tag operation is already in progress.</color>");
                     return;
                 }
 
@@ -150,27 +174,32 @@ namespace SVN.Core
                 }
                 catch (Exception ex)
                 {
-                    LogErrorLocal($"[Operation Error] {ex.Message}");
+                    if (!IsInactive())
+                        LogErrorLocal($"[Operation Error] {ex.Message}");
                     return;
                 }
 
                 var localCts = new CancellationTokenSource();
-                Interlocked.Exchange(ref _operationCts, localCts);
+                CancellationTokenSource previousCts = Interlocked.Exchange(ref _operationCts, localCts);
+                if (previousCts != null && !ReferenceEquals(previousCts, localCts))
+                    SVNShared.CancelAndDisposeLater(previousCts);
 
                 try
                 {
-                    if (Volatile.Read(ref _disposed) == 1)
+                    if (IsInactive())
                         return;
 
                     await action(localCts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
-                    LogInfo("<color=#8B0000>>Operation cancelled.</color>");
+                    if (!IsInactive())
+                        LogInfo("<color=#8B0000>>Operation cancelled.</color>");
                 }
                 catch (Exception ex)
                 {
-                    LogErrorLocal($"[Operation Error] {ex.Message}");
+                    if (!IsInactive())
+                        LogErrorLocal($"[Operation Error] {ex.Message}");
                 }
                 finally
                 {
@@ -216,6 +245,7 @@ namespace SVN.Core
         private static async Task<T> ReadOnMainAsync<T>(Func<T> read, CancellationToken token, int timeoutMs = 5000)
         {
             if (read == null) throw new ArgumentNullException(nameof(read));
+            if (SVNLogBridge.IsShuttingDown) throw new OperationCanceledException(token);
             token.ThrowIfCancellationRequested();
 
             var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -230,7 +260,11 @@ namespace SVN.Core
 
             UnityMainThreadDispatcher.Enqueue(() =>
             {
-                if (dispatchToken.IsCancellationRequested) { tcs.TrySetCanceled(); return; }
+                if (SVNLogBridge.IsShuttingDown || dispatchToken.IsCancellationRequested)
+                {
+                    tcs.TrySetCanceled();
+                    return;
+                }
                 try { tcs.TrySetResult(read()); }
                 catch (Exception ex) { tcs.TrySetException(ex); }
             });
@@ -250,10 +284,12 @@ namespace SVN.Core
 
         private void OnProjectChangedHandler(SVNProject project)
         {
-            if (Volatile.Read(ref _disposed) == 1) return;
+            if (IsInactive()) return;
 
             CancelOperation();
-            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _refreshCts, null));
+
+            var refreshCts = new CancellationTokenSource();
+            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _refreshCts, refreshCts));
 
             lock (_deleteConfirmationLock)
             {
@@ -277,26 +313,28 @@ namespace SVN.Core
 
             PostToMainThread(() =>
             {
-                if (Volatile.Read(ref _disposed) == 1) return;
+                if (IsInactive()) return;
                 UpdateDropdown(svnUI?.BranchesDropdown, Array.Empty<string>(), "Loading...", false);
                 UpdateDropdown(svnUI?.TagsDropdown, Array.Empty<string>(), "Loading...", false);
             });
 
-            _ = RefreshOnProjectLoadedAsync();
+            _ = RefreshOnProjectLoadedAsync(refreshCts);
         }
 
-        private async Task RefreshOnProjectLoadedAsync()
+        private async Task RefreshOnProjectLoadedAsync(CancellationTokenSource refreshCts)
         {
+            CancellationToken token = refreshCts.Token;
             try
             {
-                await Task.Delay(150).ConfigureAwait(false);
-                if (Volatile.Read(ref _disposed) == 1) return;
-                await RefreshUnifiedList().ConfigureAwait(false);
+                await Task.Delay(150, token).ConfigureAwait(false);
+                if (IsInactive() || !IsCurrentRefresh(refreshCts)) return;
+                await RefreshUnifiedList(refreshCts).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
-                LogWarning($"[BranchTag] Auto-refresh failed: {ex.Message}");
+                if (!IsInactive() && IsCurrentRefresh(refreshCts))
+                    LogWarning($"[BranchTag] Auto-refresh failed: {ex.Message}");
             }
         }
 
@@ -304,7 +342,7 @@ namespace SVN.Core
 
         private bool IsReady()
         {
-            if (Volatile.Read(ref _disposed) == 1 || svnManager == null) return false;
+            if (IsInactive() || svnManager == null) return false;
 
             string workingDir = svnManager.WorkingDir;
             if (string.IsNullOrWhiteSpace(workingDir) || !Directory.Exists(workingDir)) return false;
@@ -332,7 +370,7 @@ namespace SVN.Core
         private string EnsureRepoRoot()
         {
             string workingDir = GetWorkingDirSnapshot();
-            if (string.IsNullOrWhiteSpace(workingDir) || svnManager == null)
+            if (string.IsNullOrWhiteSpace(workingDir) || svnManager == null || IsInactive())
                 return null;
 
             string normalizedWorkingDir;
@@ -348,7 +386,7 @@ namespace SVN.Core
 
             lock (_repoRootCacheLock)
             {
-                if (Volatile.Read(ref _disposed) == 1 || !IsSameWorkingCopy(workingDir))
+                if (IsInactive() || !IsSameWorkingCopy(workingDir))
                     return null;
 
                 if (!string.IsNullOrWhiteSpace(_cachedRepoRoot) &&
@@ -365,7 +403,7 @@ namespace SVN.Core
                     string root = svnManager.GetRepoRoot()?.Trim().TrimEnd('/');
                     if (string.IsNullOrWhiteSpace(root) ||
                         !IsSameWorkingCopy(workingDir) ||
-                        Volatile.Read(ref _disposed) == 1)
+                        IsInactive())
                     {
                         return null;
                     }
@@ -376,7 +414,8 @@ namespace SVN.Core
                 }
                 catch (Exception ex)
                 {
-                    LogWarning($"[SVNBranchTag] GetRepoRoot failed: {ex.Message}");
+                    if (!IsInactive())
+                        LogWarning($"[SVNBranchTag] GetRepoRoot failed: {ex.Message}");
                     return null;
                 }
             }
@@ -384,10 +423,12 @@ namespace SVN.Core
 
         private static async Task<string[]> GetRepoListAsync(string url, string workingDir, bool isBranches, CancellationToken token)
         {
+            if (SVNLogBridge.IsShuttingDown) return Array.Empty<string>();
+
             string output;
             try
             {
-                output = await SvnRunner.RunAsync($"list --xml --non-interactive \"{url}\"", workingDir, false, token).ConfigureAwait(false);
+                output = await SvnRunner.RunAsync($"list --xml --non-interactive {QuoteSvnArg(url)}", workingDir, false, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) when (IsSvnPathNotFoundError(ex) && Directory.Exists(workingDir))
@@ -398,7 +439,7 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(output)) return Array.Empty<string>();
 
             XDocument document;
-            try { document = XDocument.Parse(output); }
+            try { document = ParseXmlSafe(output); }
             catch (Exception ex) { throw new InvalidDataException("SVN list returned invalid XML.", ex); }
 
             return document.Root?
@@ -415,7 +456,7 @@ namespace SVN.Core
 
         public async Task RefreshIfEmpty()
         {
-            if (Volatile.Read(ref _disposed) == 1) return;
+            if (IsInactive()) return;
             if (!IsReady()) return;
 
             bool needsRefresh;
@@ -428,9 +469,11 @@ namespace SVN.Core
                     return branchesEmpty || tagsEmpty;
                 }, CancellationToken.None).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) { return; }
             catch (TimeoutException ex)
             {
-                LogWarning($"[Refresh] Could not read dropdown state: {ex.Message}");
+                if (!IsInactive())
+                    LogWarning($"[Refresh] Could not read dropdown state: {ex.Message}");
                 return;
             }
 
@@ -441,7 +484,7 @@ namespace SVN.Core
         private bool IsCurrentRefresh(CancellationTokenSource source)
         {
             return source != null &&
-                   Volatile.Read(ref _disposed) == 0 &&
+                   !IsInactive() &&
                    ReferenceEquals(Volatile.Read(ref _refreshCts), source);
         }
 
@@ -529,15 +572,18 @@ namespace SVN.Core
             dropdown.RefreshShownValue();
         }
 
-        public async Task RefreshUnifiedList()
+        public Task RefreshUnifiedList() => RefreshUnifiedList(null);
+
+        private async Task RefreshUnifiedList(CancellationTokenSource existingCts)
         {
-            if (Volatile.Read(ref _disposed) == 1) return;
+            if (IsInactive()) return;
             if (svnUI?.BranchesDropdown == null && svnUI?.TagsDropdown == null) return;
 
-            var newCts = new CancellationTokenSource();
-            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _refreshCts, newCts));
-            CancellationToken token = newCts.Token;
+            CancellationTokenSource newCts = existingCts ?? new CancellationTokenSource();
+            if (existingCts == null)
+                SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _refreshCts, newCts));
 
+            CancellationToken token = newCts.Token;
             string workingDir = GetWorkingDirSnapshot();
 
             try
@@ -648,8 +694,8 @@ namespace SVN.Core
             }
         }
 
-        public async Task CreateBranchFromTrunk() => await RunWithOperationLockAsync(CreateBranchFromTrunkCore);
-        public async Task CreateBranchFromSelected() => await RunWithOperationLockAsync(CreateBranchFromSelectedCore);
+        public Task CreateBranchFromTrunk() => RunWithOperationLockAsync(CreateBranchFromTrunkCore);
+        public Task CreateBranchFromSelected() => RunWithOperationLockAsync(CreateBranchFromSelectedCore);
 
         private async Task CreateBranchFromTrunkCore(CancellationToken token)
         {
@@ -704,7 +750,9 @@ namespace SVN.Core
                 return;
             }
 
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            if (svnManager != null)
+                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+
             token.ThrowIfCancellationRequested();
             if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
 
@@ -714,7 +762,7 @@ namespace SVN.Core
 
             string sourceWithRevision = revisionValue != null ? $"{sourceUrl}@{revisionValue}" : sourceUrl;
             string revisionArgument = revisionValue != null ? $"-r {revisionValue} " : string.Empty;
-            string command = $"copy {revisionArgument}\"{sourceWithRevision}\" \"{targetUrl}\" -m \"{SVNShared.EscapeSvnArg(message)}\" --parents --non-interactive";
+            string command = $"copy {revisionArgument}{QuoteSvnArg(sourceWithRevision)} {QuoteSvnArg(targetUrl)} -m {QuoteSvnArg(message)} --parents --non-interactive";
 
             if (!await ExecuteBranchTagCopyAsync(command, workingDir, sourceUrl, targetUrl, $"{subFolder}/{cleanName}", token).ConfigureAwait(false))
                 return;
@@ -785,13 +833,15 @@ namespace SVN.Core
                 return;
             }
 
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            if (svnManager != null)
+                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+
             token.ThrowIfCancellationRequested();
             if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
 
             PostToMainThread(() =>
             {
-                if (Volatile.Read(ref _disposed) == 0 && IsSameWorkingCopy(workingDir) && svnUI?.BranchSourcePathInput != null)
+                if (!IsInactive() && IsSameWorkingCopy(workingDir) && svnUI?.BranchSourcePathInput != null)
                     svnUI.BranchSourcePathInput.SetTextWithoutNotify(sourceRelativePath);
             });
 
@@ -801,7 +851,7 @@ namespace SVN.Core
 
             string sourceWithRevision = revisionValue != null ? $"{sourceUrl}@{revisionValue}" : sourceUrl;
             string revisionArgument = revisionValue != null ? $"-r {revisionValue} " : string.Empty;
-            string command = $"copy {revisionArgument}\"{sourceWithRevision}\" \"{targetUrl}\" -m \"{SVNShared.EscapeSvnArg(message)}\" --parents --non-interactive";
+            string command = $"copy {revisionArgument}{QuoteSvnArg(sourceWithRevision)} {QuoteSvnArg(targetUrl)} -m {QuoteSvnArg(message)} --parents --non-interactive";
 
             if (!await ExecuteBranchTagCopyAsync(command, workingDir, sourceUrl, targetUrl, $"{subFolder}/{cleanName}", token).ConfigureAwait(false))
                 return;
@@ -813,38 +863,6 @@ namespace SVN.Core
                 : $"Created: {cleanName} from {sourceRelativePath}");
 
             await RefreshUnifiedList().ConfigureAwait(false);
-        }
-
-        private async Task SwitchToSelectedBranchCore(CancellationToken token)
-        {
-            if (!IsReady()) { LogWarning("[Switch] SVN not ready."); return; }
-
-            string selected = await ReadOnMainAsync(() => GetSelectedDropdownValue(svnUI?.BranchesDropdown), token).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
-
-            if (!IsValidEntrySelection(selected, "branches"))
-            {
-                LogErrorLocal("[Switch] Please select a valid branch.");
-                return;
-            }
-
-            await ExecuteUnifiedSwitch(selected, "branches", token).ConfigureAwait(false);
-        }
-
-        private async Task SwitchToSelectedTagCore(CancellationToken token)
-        {
-            if (!IsReady()) { LogWarning("[Switch] SVN not ready."); return; }
-
-            string selected = await ReadOnMainAsync(() => GetSelectedDropdownValue(svnUI?.TagsDropdown), token).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
-
-            if (!IsValidEntrySelection(selected, "tags"))
-            {
-                LogErrorLocal("[Switch] Please select a valid tag.");
-                return;
-            }
-
-            await ExecuteUnifiedSwitch(selected, "tags", token).ConfigureAwait(false);
         }
 
         private async Task ExecuteUnifiedSwitch(string targetName, string subFolder, CancellationToken token)
@@ -875,7 +893,9 @@ namespace SVN.Core
                 return;
             }
 
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            if (svnManager != null)
+                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+
             token.ThrowIfCancellationRequested();
             if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
 
@@ -921,7 +941,7 @@ namespace SVN.Core
                 shelfName = $"AutoSwitch_{GetSafeShelfName(currentBranchName)}_To_{GetSafeShelfName(targetName)}_{DateTime.Now:yyyyMMdd_HHmmss}";
 
                 LogWarning("[Switch] Local changes detected – creating automatic shelf...");
-                var shelve = svnManager.GetModule<SVNShelve>();
+                var shelve = svnManager?.GetModule<SVNShelve>();
                 if (shelve == null)
                 {
                     LogErrorLocal("[Switch] Shelve module unavailable.");
@@ -1025,13 +1045,15 @@ namespace SVN.Core
                 LogInfo("[Switch] Restore them manually from the Shelves panel.");
             }
 
-            var bar = svnManager.GetModule<SVNBar>();
+            var bar = svnManager?.GetModule<SVNBar>();
             if (bar != null) await bar.ShowProjectInfo(null, workingDir).ConfigureAwait(false);
 
             token.ThrowIfCancellationRequested();
             if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
 
-            await svnManager.RefreshStatus().ConfigureAwait(false);
+            if (svnManager != null)
+                await svnManager.RefreshStatus().ConfigureAwait(false);
+
             await RefreshUnifiedList().ConfigureAwait(false);
         }
 
@@ -1040,12 +1062,12 @@ namespace SVN.Core
             try
             {
                 string xml = await SvnRunner.RunAsync(
-                    $"log \"{branchUrl}\" --stop-on-copy --limit 1 -r 0:HEAD --verbose --xml --non-interactive",
+                    $"log {QuoteSvnArg(branchUrl)} --stop-on-copy --limit 1 -r 0:HEAD --verbose --xml --non-interactive",
                     workingDir, false, token).ConfigureAwait(false);
 
                 if (string.IsNullOrWhiteSpace(xml)) return "No log entries were returned.";
 
-                var doc = XDocument.Parse(xml);
+                var doc = ParseXmlSafe(xml);
                 var entry = doc.Descendants("logentry").FirstOrDefault();
                 if (entry == null) return "No log entries were found.";
 
@@ -1099,7 +1121,8 @@ namespace SVN.Core
 
             try
             {
-                await svnManager.RefreshStatus().ConfigureAwait(false);
+                if (svnManager != null)
+                    await svnManager.RefreshStatus().ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -1115,7 +1138,7 @@ namespace SVN.Core
 
         private async Task DeleteSelectedEntryAsync(string subFolder)
         {
-            if (Volatile.Read(ref _disposed) == 1)
+            if (IsInactive())
                 return;
 
             string workingDir = GetWorkingDirSnapshot();
@@ -1132,14 +1155,20 @@ namespace SVN.Core
                     () => GetSelectedDropdownValue(subFolder == "branches" ? svnUI?.BranchesDropdown : svnUI?.TagsDropdown),
                     CancellationToken.None).ConfigureAwait(false);
             }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
             catch (TimeoutException ex)
             {
-                LogWarning($"[Delete] Could not read the selected entry: {ex.Message}");
+                if (!IsInactive())
+                    LogWarning($"[Delete] Could not read the selected entry: {ex.Message}");
                 return;
             }
             catch (Exception ex)
             {
-                LogErrorLocal($"[Delete] Could not read the selected entry: {ex.Message}");
+                if (!IsInactive())
+                    LogErrorLocal($"[Delete] Could not read the selected entry: {ex.Message}");
                 return;
             }
 
@@ -1211,7 +1240,9 @@ namespace SVN.Core
                 return;
             }
 
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            if (svnManager != null)
+                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+
             token.ThrowIfCancellationRequested();
             if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
 
@@ -1279,7 +1310,7 @@ namespace SVN.Core
             }
         }
 
-        public async Task DiffWithCurrent(bool isTag) => await RunWithOperationLockAsync(token => DiffWithCurrentCore(isTag, token));
+        public Task DiffWithCurrent(bool isTag) => RunWithOperationLockAsync(token => DiffWithCurrentCore(isTag, token));
 
         private async Task DiffWithCurrentCore(bool isTag, CancellationToken token)
         {
@@ -1308,7 +1339,9 @@ namespace SVN.Core
             string repoRoot = EnsureRepoRoot();
             if (string.IsNullOrWhiteSpace(repoRoot)) return;
 
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            if (svnManager != null)
+                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+
             token.ThrowIfCancellationRequested();
             if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
 
@@ -1346,7 +1379,7 @@ namespace SVN.Core
             LogInfo($"[Diff] {currentName} vs {selected}");
 
             string output = await SvnRunner.RunAsync(
-                $"diff --summarize --non-interactive \"{currentRootUrl}\" \"{selectedUrl}\"",
+                $"diff --summarize --non-interactive {QuoteSvnArg(currentRootUrl)} {QuoteSvnArg(selectedUrl)}",
                 workingDir, false, token).ConfigureAwait(false);
 
             token.ThrowIfCancellationRequested();
@@ -1401,17 +1434,20 @@ namespace SVN.Core
             string fileName = $"Diff_{GetSafeFileName(currentName)}_vs_{GetSafeFileName(selected)}_{DateTime.Now:yyyyMMdd_HHmmss}.txt";
             string tempFilePath = Path.Combine(cachePath, fileName);
 
-            await File.WriteAllTextAsync(tempFilePath, sb.ToString(), token).ConfigureAwait(false);
+            await File.WriteAllTextAsync(tempFilePath, sb.ToString(), new UTF8Encoding(false), token).ConfigureAwait(false);
             SVNShared.CleanupOldFiles(cachePath, "Diff_*.txt", TimeSpan.FromHours(24));
 
-            try { OpenDiffFile(tempFilePath); }
-            catch (Exception ex) { LogWarning($"[Diff] Could not open file: {ex.Message}"); }
+            if (!IsInactive())
+            {
+                try { OpenDiffFile(tempFilePath); }
+                catch (Exception ex) { LogWarning($"[Diff] Could not open file: {ex.Message}"); }
+            }
 
             LogSuccess($"[Diff] Exported: {fileName}");
             LogInfo($"<color=#55FF55>+{added}</color>  <color=#FFFF55>~{modified}</color>  <color=#FF9900>-{deleted}</color>");
         }
 
-        public async Task ShowDetailsForSelected() => await RunWithOperationLockAsync(ShowDetailsForSelectedCore);
+        public Task ShowDetailsForSelected() => RunWithOperationLockAsync(ShowDetailsForSelectedCore);
 
         private async Task ShowDetailsForSelectedCore(CancellationToken token)
         {
@@ -1448,14 +1484,16 @@ namespace SVN.Core
                 return;
             }
 
-            await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+            if (svnManager != null)
+                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+
             token.ThrowIfCancellationRequested();
             if (!IsSameWorkingCopy(workingDir)) throw new OperationCanceledException(token);
 
             LogInfo($"[Details] {selected} @ {branchUrl}");
 
             string logOutput = await SvnRunner.RunAsync(
-                $"log \"{branchUrl}\" --stop-on-copy --limit 1 -r 0:HEAD --verbose --xml --non-interactive",
+                $"log {QuoteSvnArg(branchUrl)} --stop-on-copy --limit 1 -r 0:HEAD --verbose --xml --non-interactive",
                 workingDir, false, token).ConfigureAwait(false);
 
             token.ThrowIfCancellationRequested();
@@ -1467,7 +1505,7 @@ namespace SVN.Core
             {
                 try
                 {
-                    var document = XDocument.Parse(logOutput);
+                    var document = ParseXmlSafe(logOutput);
                     var entry = document.Descendants("logentry").FirstOrDefault();
                     if (entry != null)
                     {
@@ -1549,14 +1587,12 @@ namespace SVN.Core
             if (value.IndexOf('/') >= 0 || value.IndexOf('\\') >= 0)
                 throw new ArgumentException("Branch/tag name must be a single repository path component.");
 
-            // Znaki niedozwolone w nazwach plików Windows + kontrolne
             if (value.IndexOfAny(new[] { '<', '>', ':', '"', '|', '?', '*', '\0' }) >= 0)
                 throw new ArgumentException("Name contains invalid characters.");
 
             if (value.Any(char.IsControl))
                 throw new ArgumentException("Name contains control characters.");
 
-            // Nazwy zarezerwowane w Windows (opcjonalnie, ale bezpieczne)
             string upper = value.ToUpperInvariant();
             if (upper is "CON" or "PRN" or "AUX" or "NUL" ||
                 upper.StartsWith("COM") && upper.Length == 4 && char.IsDigit(upper[3]) ||
@@ -1578,28 +1614,26 @@ namespace SVN.Core
 
             string value = revisionText.Trim();
 
-            // r123 → 123
             if (value.StartsWith("r", StringComparison.OrdinalIgnoreCase))
                 value = value.Substring(1);
 
             if (long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long revision) && revision >= 0)
                 return revision.ToString(CultureInfo.InvariantCulture);
 
-            // Data w formacie {yyyy-MM-dd...} lub bez nawiasów
             string dateValue = value;
             if (dateValue.Length >= 2 && dateValue[0] == '{' && dateValue[^1] == '}')
                 dateValue = dateValue[1..^1].Trim();
 
             string[] dateFormats =
             {
-        "yyyy-MM-dd",
-        "yyyy-MM-dd HH:mm",
-        "yyyy-MM-dd HH:mm:ss",
-        "yyyy-MM-dd'T'HH:mm:ss'Z'",
-        "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
-        "yyyy-MM-dd'T'HH:mm:sszzz",
-        "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz"
-    };
+                "yyyy-MM-dd",
+                "yyyy-MM-dd HH:mm",
+                "yyyy-MM-dd HH:mm:ss",
+                "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
+                "yyyy-MM-dd'T'HH:mm:sszzz",
+                "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz"
+            };
 
             if (DateTimeOffset.TryParseExact(
                     dateValue,
@@ -1969,16 +2003,10 @@ namespace SVN.Core
             return parts.Length > 0 ? parts[parts.Length - 1] : clean;
         }
 
-        private static bool IsSvnPathNotFoundError(Exception exception)
-        {
-            return HasSvnErrorCode(exception, "E160013");
-        }
+        private static bool IsSvnPathNotFoundError(Exception exception) => HasSvnErrorCode(exception, "E160013");
 
-        private static bool IsSvnPathAlreadyExistsError(Exception exception)
-        {
-            return HasSvnErrorCode(exception, "E160020") ||
-                   HasSvnErrorCode(exception, "E150002");
-        }
+        private static bool IsSvnPathAlreadyExistsError(Exception exception) =>
+            HasSvnErrorCode(exception, "E160020") || HasSvnErrorCode(exception, "E150002");
 
         private static bool HasSvnErrorCode(Exception exception, string errorCode)
         {
@@ -2004,11 +2032,8 @@ namespace SVN.Core
         {
             try
             {
-                // @ na końcu wymusza traktowanie jako URL (a nie ścieżkę lokalną)
-                await SvnRunner.RunAsync($"info \"{targetUrl}@\" --non-interactive", workingDir, false, token)
+                await SvnRunner.RunAsync($"info {QuoteSvnArg($"{targetUrl}@")} --non-interactive", workingDir, false, token)
                     .ConfigureAwait(false);
-
-                // Jeśli info się udało → ścieżka już istnieje
                 return false;
             }
             catch (OperationCanceledException)
@@ -2017,17 +2042,17 @@ namespace SVN.Core
             }
             catch (Exception ex) when (IsSvnPathNotFoundError(ex) && Directory.Exists(workingDir))
             {
-                return true; // nie istnieje → można tworzyć
+                return true;
             }
         }
 
         private async Task<bool> ExecuteBranchTagCopyAsync(
-    string command,
-    string workingDir,
-    string sourceUrl,
-    string targetUrl,
-    string destination,
-    CancellationToken token)
+            string command,
+            string workingDir,
+            string sourceUrl,
+            string targetUrl,
+            string destination,
+            CancellationToken token)
         {
             try
             {
@@ -2060,7 +2085,6 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                // Pozostałe błędy (permission, network, ancestry itd.)
                 LogErrorLocal($"[Create] Failed: {ex.Message}");
                 return false;
             }
@@ -2132,7 +2156,7 @@ namespace SVN.Core
             XDocument document;
             try
             {
-                document = XDocument.Parse(output);
+                document = ParseXmlSafe(output);
             }
             catch (Exception ex)
             {
@@ -2200,7 +2224,7 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(targetUrl))
                 throw new ArgumentException("Target URL is empty.", nameof(targetUrl));
 
-            string command = $"switch \"{targetUrl}\" \"{workingDir}\"";
+            string command = $"switch {QuoteSvnArg(targetUrl)} {QuoteSvnArg(workingDir)}";
             if (ignoreAncestry) command += " --ignore-ancestry";
             command += " --non-interactive";
 
@@ -2212,7 +2236,7 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(sourceUrl) || string.IsNullOrWhiteSpace(destUrl))
                 throw new ArgumentException("Source and destination URLs are required.");
 
-            string command = $"copy \"{sourceUrl}\" \"{destUrl}\" -m \"{SVNShared.EscapeSvnArg(message ?? string.Empty)}\" --non-interactive";
+            string command = $"copy {QuoteSvnArg(sourceUrl)} {QuoteSvnArg(destUrl)} -m {QuoteSvnArg(message)} --non-interactive";
             return await SvnRunner.RunAsync(command, workingDir, false, token).ConfigureAwait(false);
         }
 
@@ -2221,88 +2245,83 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(remoteUrl))
                 throw new ArgumentException("Remote URL is empty.", nameof(remoteUrl));
 
-            string args = $"rm \"{remoteUrl}\" -m \"{SVNShared.EscapeSvnArg(message ?? string.Empty)}\" --non-interactive";
+            string args = $"rm {QuoteSvnArg(remoteUrl)} -m {QuoteSvnArg(message)} --non-interactive";
             return await SvnRunner.RunAsync(args, workingDir, false, token).ConfigureAwait(false);
         }
 
-        public async Task<bool> SwitchToNameAsync(string name, bool isTag)
+        public Task<bool> SwitchToNameAsync(string name, bool isTag)
         {
-            if (!TryStart())
+            if (IsInactive())
+                return Task.FromResult(false);
+
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            Task lockTask = RunWithOperationLockAsync(async token =>
             {
-                LogWarning("[Switch] Another operation is already in progress.");
-                return false;
-            }
-
-            CancellationTokenSource cts = new CancellationTokenSource();
-            CancellationToken token = cts.Token;
-
-            try
-            {
-                LogInfo($"[Switch] Preparing: '{name}' ({(isTag ? "tag" : "branch")})");
-
-                SvnSwitchPlan plan = await SvnSwitchOperations.PrepareSwitchAsync(
-                    svnManager, name, isTag, token).ConfigureAwait(false);
-
-                if (!plan.Ok)
+                try
                 {
-                    LogErrorLocal($"[Switch] {plan.Message}");
+                    LogInfo($"[Switch] Preparing: '{name}' ({(isTag ? "tag" : "branch")})");
 
-                    if (plan.Report != null)
+                    SvnSwitchPlan plan = await SvnSwitchOperations.PrepareSwitchAsync(
+                        svnManager, name, isTag, token).ConfigureAwait(false);
+
+                    if (!plan.Ok)
                     {
-                        foreach (string i in plan.Report.Info) LogInfo($"[Switch] {i}");
-                        foreach (string e in plan.Report.Errors) LogWarning($"[Switch] {e}");
+                        LogErrorLocal($"[Switch] {plan.Message}");
+
+                        if (plan.Report != null)
+                        {
+                            foreach (string i in plan.Report.Info) LogInfo($"[Switch] {i}");
+                            foreach (string e in plan.Report.Errors) LogWarning($"[Switch] {e}");
+                        }
+
+                        LogWarning("[Switch] Fix Settings > Path Settings (Detect / WC anchor) and retry.");
+                        tcs.TrySetResult(false);
+                        return;
                     }
 
-                    LogWarning("[Switch] Fix Settings > Path Settings (Detect / WC anchor) and retry.");
-                    return false;
-                }
+                    if (plan.HasLocalChanges)
+                    {
+                        string from = await SvnSwitchOperations.GetCurrentBranchLabelAsync(svnManager, token)
+                            .ConfigureAwait(false);
 
-                if (plan.HasLocalChanges)
+                        string shelfName = $"AutoSwitch_{from}_To_{name}_{DateTime.Now:yyyyMMdd_HHmmss}";
+
+                        LogWarning($"[Switch] Local changes detected – creating automatic shelf: {shelfName}");
+                        LogInfo($"[Switch] Local changes saved as: {shelfName}");
+                        LogWarning("[Switch] Unversioned files are present. They are NOT shelved and will be preserved in place.");
+                    }
+
+                    bool ok = await SvnSwitchOperations.ExecuteSwitchAsync(
+                        svnManager, plan, token, LogInfo).ConfigureAwait(false);
+
+                    if (ok)
+                        LogSuccess($"[Switch Complete] Now on '{plan.TargetRepoPath}'.");
+                    else
+                        LogErrorLocal("[Switch] Switch failed.");
+
+                    tcs.TrySetResult(ok);
+                }
+                catch (OperationCanceledException)
                 {
-                    string from = await SvnSwitchOperations.GetCurrentBranchLabelAsync(svnManager, token)
-                        .ConfigureAwait(false);
-
-                    string shelfName = $"AutoSwitch_{from}_To_{name}_{DateTime.Now:yyyyMMdd_HHmmss}";
-
-                    LogWarning($"[Switch] Local changes detected – creating automatic shelf: {shelfName}");
-
-                    // TODO: call your existing shelve method here
-                    // await CreateAutoShelfAsync(shelfName);
-
-                    LogInfo($"[Switch] Local changes saved as: {shelfName}");
-                    LogWarning("[Switch] Unversioned files are present. They are NOT shelved and will be preserved in place.");
+                    LogWarning("[Switch] Cancelled by user.");
+                    tcs.TrySetResult(false);
                 }
+                catch (Exception ex)
+                {
+                    LogErrorLocal($"[Switch Error] {ex.Message}");
+                    tcs.TrySetResult(false);
+                }
+            });
 
-                bool ok = await SvnSwitchOperations.ExecuteSwitchAsync(
-                    svnManager, plan, token, LogInfo).ConfigureAwait(false);
+            _ = lockTask.ContinueWith(
+                _ => tcs.TrySetResult(false),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
 
-                if (ok)
-                    LogSuccess($"[Switch Complete] Now on '{plan.TargetRepoPath}'.");
-                else
-                    LogErrorLocal("[Switch] Switch failed.");
-
-                return ok;
-            }
-            catch (OperationCanceledException)
-            {
-                LogWarning("[Switch] Cancelled by user.");
-                return false;
-            }
-            catch (Exception ex)
-            {
-                LogErrorLocal($"[Switch Error] {ex.Message}");
-                return false;
-            }
-            finally
-            {
-                cts.Dispose();
-                End();
-            }
+            return tcs.Task;
         }
-
-        // =====================================================================
-        // Wrappery dla przycisków — podmień ciało istniejących metod
-        // =====================================================================
 
         public async Task SwitchToSelectedBranch()
         {
@@ -2315,9 +2334,11 @@ namespace SVN.Core
                     () => GetSelectedDropdownValue(svnUI?.BranchesDropdown),
                     CancellationToken.None).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) { return; }
             catch (Exception ex)
             {
-                LogErrorLocal($"[Switch] Could not read selected branch: {ex.Message}");
+                if (!IsInactive())
+                    LogErrorLocal($"[Switch] Could not read selected branch: {ex.Message}");
                 return;
             }
 
@@ -2341,9 +2362,11 @@ namespace SVN.Core
                     () => GetSelectedDropdownValue(svnUI?.TagsDropdown),
                     CancellationToken.None).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) { return; }
             catch (Exception ex)
             {
-                LogErrorLocal($"[Switch] Could not read selected tag: {ex.Message}");
+                if (!IsInactive())
+                    LogErrorLocal($"[Switch] Could not read selected tag: {ex.Message}");
                 return;
             }
 
@@ -2359,4 +2382,3 @@ namespace SVN.Core
         protected override TMP_Text GetConsole() => svnUI?.BranchTagConsoleText;
     }
 }
-

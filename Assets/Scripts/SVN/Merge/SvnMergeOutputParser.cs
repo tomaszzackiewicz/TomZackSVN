@@ -50,8 +50,6 @@ namespace SVN.Core
                 if (string.IsNullOrWhiteSpace(rawLine))
                     continue;
 
-                // Do sprawdzania komunikatów używamy przyciętej kopii.
-                // Parsowanie kolumn statusu wykonujemy na rawLine.
                 string textLine = rawLine.Trim();
 
                 if (ContainsIgnoreCase(textLine, "already up to date"))
@@ -64,10 +62,11 @@ namespace SVN.Core
                     continue;
                 }
 
-                // To są podsumowania, a nie osobne konflikty.
                 if (ConflictSummaryRegex.IsMatch(textLine) ||
                     ContainsIgnoreCase(textLine, "Summary of conflicts"))
                 {
+                    if (textLine.StartsWith("Tree conflicts", StringComparison.OrdinalIgnoreCase))
+                        result.HasTreeConflicts = true;
                     continue;
                 }
 
@@ -83,9 +82,6 @@ namespace SVN.Core
 
                 Match statusMatch = MergeLineRegex.Match(rawLine);
 
-                // Najpierw parsujemy status wiersza. Dzięki temu ścieżka,
-                // która zawiera słowa "tree conflict", nie zostanie uznana
-                // za opis konfliktu.
                 if (statusMatch.Success)
                 {
                     char col1 = statusMatch.Groups[1].Value[0];
@@ -95,7 +91,8 @@ namespace SVN.Core
 
                     if (col1 == 'C' || col2 == 'C')
                     {
-                        AddConflict(result, path);
+                        bool isTreeConflictLine = ContainsIgnoreCase(textLine, "tree conflict");
+                        AddConflict(result, path, isTreeConflictLine);
                         continue;
                     }
 
@@ -108,19 +105,12 @@ namespace SVN.Core
                         continue;
                     }
 
-                    // Druga kolumna opisuje property/status roboczej kopii.
                     if (col1 == ' ')
                     {
                         switch (col2)
                         {
                             case 'A':
-                                AddChange(result, 'A', path);
-                                break;
-
                             case 'D':
-                                AddChange(result, 'D', path);
-                                break;
-
                             case 'U':
                             case 'G':
                             case 'M':
@@ -128,8 +118,6 @@ namespace SVN.Core
                                 AddChange(result, col2, path);
                                 break;
 
-                            // E oznacza zwykle istniejący element;
-                            // samo w sobie nie jest zmianą do zliczenia.
                             case 'E':
                             case ' ':
                                 break;
@@ -138,8 +126,6 @@ namespace SVN.Core
                         continue;
                     }
 
-                    // E w pierwszej kolumnie nie jest zwykłym stanem
-                    // zmiany merge. Nie klasyfikujemy go arbitralnie jako U.
                     if (col1 == 'E')
                         continue;
 
@@ -150,15 +136,12 @@ namespace SVN.Core
                     continue;
                 }
 
-                // Opis konfliktu drzewa może wystąpić jako osobna linia,
-                // bez kolumn statusu. Podsumowania zostały odfiltrowane wyżej.
                 if (ContainsIgnoreCase(textLine, "tree conflict"))
                 {
-                    string conflictPath =
-                        ExtractPathFromConflictLine(textLine);
+                    string conflictPath = ExtractPathFromConflictLine(textLine);
 
                     if (!string.IsNullOrWhiteSpace(conflictPath))
-                        AddConflict(result, StripFromSuffix(conflictPath));
+                        AddConflict(result, StripFromSuffix(conflictPath), isTreeConflict: true);
                     else
                         result.HasTreeConflicts = true;
                 }
@@ -204,13 +187,17 @@ namespace SVN.Core
             });
         }
 
-        private static void AddConflict(MergeFileResult result, string path)
+        private static void AddConflict(
+    MergeFileResult result,
+    string path,
+    bool isTreeConflict = false)
         {
             if (result == null)
                 return;
 
             result.Conflicts++;
-            result.HasTreeConflicts = true;
+            if (isTreeConflict)
+                result.HasTreeConflicts = true;
 
             if (!string.IsNullOrWhiteSpace(path))
             {
@@ -248,25 +235,34 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(path))
                 return path;
 
-            // Usuwamy wyłącznie typowy, końcowy opis źródła merge:
-            // "file.txt (from /branch/file.txt:123)"
-            // Nie obcinamy tekstu, jeśli nie wygląda na kompletny sufiks.
-            int index = path.LastIndexOf(" (from ", StringComparison.Ordinal);
+            const string marker = " (from ";
+            int index = path.LastIndexOf(marker, StringComparison.Ordinal);
 
             if (index < 0 || !path.EndsWith(")", StringComparison.Ordinal))
+                return path;
+
+            int innerStart = index + marker.Length;
+            int innerLength = path.Length - innerStart - 1;
+            if (innerLength <= 0)
+                return path;
+
+            string inner = path.Substring(innerStart, innerLength);
+            if (inner.IndexOf(':') < 0 && inner.IndexOf('@') < 0)
                 return path;
 
             return path.Substring(0, index).TrimEnd();
         }
 
         private static bool TryExtractSkippedPath(
-            string textLine,
-            out string path)
+    string textLine,
+    out string path)
         {
             path = string.Empty;
 
-            Match quoted = SkippedQuotedRegex.Match(textLine);
+            if (string.IsNullOrWhiteSpace(textLine))
+                return false;
 
+            Match quoted = SkippedQuotedRegex.Match(textLine);
             if (quoted.Success)
             {
                 path = quoted.Groups[1].Value.Trim();
@@ -274,10 +270,17 @@ namespace SVN.Core
             }
 
             Match unquoted = SkippedUnquotedRegex.Match(textLine);
-
             if (unquoted.Success)
             {
-                path = unquoted.Groups[1].Value.Trim().Trim('\'', '"');
+                string candidate = unquoted.Groups[1].Value.Trim();
+                if (candidate.Length >= 2 &&
+                    ((candidate[0] == '\'' && candidate[candidate.Length - 1] == '\'') ||
+                     (candidate[0] == '"' && candidate[candidate.Length - 1] == '"')))
+                {
+                    candidate = candidate.Substring(1, candidate.Length - 2).Trim();
+                }
+
+                path = candidate;
                 return !string.IsNullOrWhiteSpace(path);
             }
 

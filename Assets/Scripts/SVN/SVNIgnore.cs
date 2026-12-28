@@ -6,22 +6,30 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
 using UnityEngine;
 
 namespace SVN.Core
 {
     public class SVNIgnore : SVNBase
     {
-        private List<string> _cachedIgnoreRules = new List<string>();
+        private const int MaxRegexCacheEntries = 2048;
+
+        private readonly List<string> _cachedIgnoreRules = new List<string>();
         private readonly object _cacheLock = new object();
         private bool _rulesLoadAttempted;
         private int _processingFlag;
-        private static readonly Dictionary<string, Regex> _regexCache = new Dictionary<string, Regex>();
+        private int _ownsProcessing;
+
+        private static readonly Dictionary<string, Regex> _regexCache =
+            new Dictionary<string, Regex>(StringComparer.Ordinal);
+        private static readonly LinkedList<string> _regexCacheOrder = new LinkedList<string>();
         private static readonly object _regexCacheLock = new object();
+
         private float _lastDeletePropertyClickTime = -10f;
 
         private static readonly Dictionary<string, (DateTime time, List<string> rules)> _svnRulesCache =
-        new Dictionary<string, (DateTime, List<string>)>(StringComparer.OrdinalIgnoreCase);
+            new Dictionary<string, (DateTime, List<string>)>(StringComparer.OrdinalIgnoreCase);
         private static readonly object _svnRulesCacheLock = new object();
         private static readonly TimeSpan SvnRulesCacheTtl = TimeSpan.FromSeconds(30);
         private string _cachedIgnoreRulesRoot;
@@ -33,7 +41,7 @@ namespace SVN.Core
             if (!string.IsNullOrEmpty(manager?.WorkingDir))
             {
                 try { LoadIgnoreRulesFromFile(manager.WorkingDir); }
-                catch (Exception ex) { SVNLogBridge.LogToOutput($"[SVN] Preload rules failed: {ex.Message}"); }
+                catch (Exception ex) { SVNLogBridge.LogToOutput($"[SVN] Preload rules failed: {EscapeForTMP(ex.Message)}"); }
             }
         }
 
@@ -60,7 +68,7 @@ namespace SVN.Core
             if (needsLoad)
             {
                 try { LoadIgnoreRulesFromFile(rootKey); }
-                catch (Exception ex) { SVNLogBridge.LogToOutput($"[SVN] EnsureRulesLoaded failed: {ex.Message}"); }
+                catch (Exception ex) { SVNLogBridge.LogToOutput($"[SVN] EnsureRulesLoaded failed: {EscapeForTMP(ex.Message)}"); }
             }
 
             lock (_cacheLock)
@@ -74,30 +82,42 @@ namespace SVN.Core
         private bool TryEnterProcessing()
         {
             if (Interlocked.Exchange(ref _processingFlag, 1) == 1) return false;
+            Interlocked.Exchange(ref _ownsProcessing, 1);
             IsProcessing = true;
             return true;
         }
 
         private void ExitProcessing()
         {
-            IsProcessing = false;
+            if (Interlocked.Exchange(ref _ownsProcessing, 0) == 1)
+                IsProcessing = false;
             Interlocked.Exchange(ref _processingFlag, 0);
         }
 
         private void PostUI(Action action)
         {
-            UnityMainThreadDispatcher.Enqueue(action);
+            if (action == null || SVNLogBridge.IsShuttingDown) return;
+            UnityMainThreadDispatcher.Enqueue(() =>
+            {
+                if (SVNLogBridge.IsShuttingDown) return;
+                action();
+            });
         }
 
         private void SafeFireAndForget(Func<Task> operation)
         {
+            if (operation == null || SVNLogBridge.IsShuttingDown) return;
             _ = FireAndForget(operation);
         }
 
         private async Task FireAndForget(Func<Task> operation)
         {
             try { await operation().ConfigureAwait(false); }
-            catch (Exception ex) { PostUI(() => SVNLogBridge.LogErrorToOutput($"[SVN] Unhandled: {ex.Message}")); }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                PostUI(() => SVNLogBridge.LogErrorToOutput($"[SVN] Unhandled: {EscapeForTMP(ex.Message)}"));
+            }
         }
 
         private void TriggerStatusRefresh()
@@ -160,7 +180,7 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Error deleting property:</color> {ex.Message}"));
+                PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Error deleting property:</color> {EscapeForTMP(ex.Message)}"));
             }
             finally { ExitProcessing(); }
         }
@@ -188,7 +208,9 @@ namespace SVN.Core
             if (!EnsureRulesLoaded())
                 return false;
 
-            relativePath = relativePath.Replace("\\", "/").TrimStart('/');
+            string normalized = relativePath.Replace("\\", "/").TrimStart('/');
+            bool? isDir = normalized.EndsWith("/") ? true : (bool?)null;
+            normalized = normalized.TrimEnd('/');
 
             List<string> rulesCopy;
             lock (_cacheLock)
@@ -197,22 +219,22 @@ namespace SVN.Core
                 rulesCopy = new List<string>(_cachedIgnoreRules);
             }
 
-            // FIX: wykryj czy to folder, żeby reguły z / jak .cache/ działały poprawnie
-            // dla IsPathIgnoredLocally, gdzie wcześniej było zawsze null.
-            bool? isDir = null;
-            try
+            if (!isDir.HasValue)
             {
-                string root = svnManager?.WorkingDir;
-                if (!string.IsNullOrWhiteSpace(root))
+                try
                 {
-                    string full = Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar));
-                    if (Directory.Exists(full)) isDir = true;
-                    else if (File.Exists(full)) isDir = false;
+                    string root = svnManager?.WorkingDir;
+                    if (!string.IsNullOrWhiteSpace(root))
+                    {
+                        string full = Path.Combine(root, normalized.Replace('/', Path.DirectorySeparatorChar));
+                        if (Directory.Exists(full)) isDir = true;
+                        else if (File.Exists(full)) isDir = false;
+                    }
                 }
+                catch { }
             }
-            catch { }
 
-            return IsIgnoredByRules(Path.GetFileName(relativePath), relativePath, rulesCopy, isDir);
+            return IsIgnoredByRules(Path.GetFileName(normalized), normalized, rulesCopy, isDir);
         }
 
         public void FilterOutLocallyIgnored(Dictionary<string, SVNStatus.SvnChangeInfo> statusDict)
@@ -276,9 +298,11 @@ namespace SVN.Core
             {
                 string path = paths[i];
                 if (string.IsNullOrWhiteSpace(path)) continue;
-                string rel = path.Replace("\\", "/").TrimStart('/');
+                string normalized = path.Replace("\\", "/").TrimStart('/');
+                bool? isDir = normalized.EndsWith("/") ? true : (bool?)null;
+                string rel = normalized.TrimEnd('/');
                 string name = Path.GetFileName(rel);
-                if (IsIgnoredByRules(name, rel, rulesSnapshot)) paths.RemoveAt(i);
+                if (IsIgnoredByRules(name, rel, rulesSnapshot, isDir)) paths.RemoveAt(i);
             }
         }
 
@@ -353,12 +377,14 @@ namespace SVN.Core
             LoadIgnoreRulesFromFile(root);
             string ignoreFilePath = ResolveIgnoreFilePath(root);
             var sb = new StringBuilder(4096);
-            int fileRuleCount;
-            lock (_cacheLock) { fileRuleCount = _cachedIgnoreRules.Count; }
-            sb.AppendLine($"<color={SVNColors.Success}><b>Rules loaded from file: {fileRuleCount}</b></color>\n");
+
+            List<string> fileRulesSnapshot;
+            lock (_cacheLock) { fileRulesSnapshot = new List<string>(_cachedIgnoreRules); }
+
+            sb.AppendLine($"<color={SVNColors.Success}><b>Rules loaded from file: {fileRulesSnapshot.Count}</b></color>\n");
             sb.AppendLine("<color=#444444><b>System Info:</b></color>");
-            sb.AppendLine($"<color={SVNColors.Dim}>Working Dir:</color> <color={SVNColors.StatusDefault}>{root}</color>");
-            sb.AppendLine($"<color={SVNColors.Dim}>Config File:</color> <color={SVNColors.StatusDefault}>{ignoreFilePath}</color>");
+            sb.AppendLine($"<color={SVNColors.Dim}>Working Dir:</color> <color={SVNColors.StatusDefault}>{EscapeForTMP(root)}</color>");
+            sb.AppendLine($"<color={SVNColors.Dim}>Config File:</color> <color={SVNColors.StatusDefault}>{EscapeForTMP(ignoreFilePath)}</color>");
             bool fileExists = File.Exists(ignoreFilePath);
             string fileStatus = fileExists ? $"<color={SVNColors.Success}>FOUND</color>" : $"<color={SVNColors.Warning}>NOT FOUND</color>";
             sb.AppendLine($"<color={SVNColors.Dim}>File Status:</color> {fileStatus}");
@@ -369,15 +395,15 @@ namespace SVN.Core
                 sb.AppendLine("Please ensure <b>.svnignore</b> is located in the folder above to load local rules.");
                 sb.AppendLine("--------------------------------------------------\n");
             }
+
+            var fileRuleSet = new HashSet<string>(fileRulesSnapshot, StringComparer.OrdinalIgnoreCase);
             List<string> activeRules = await GetIgnoreRulesFromSvnAsync(root, token).ConfigureAwait(false);
-            lock (_cacheLock)
+            foreach (var fileRule in fileRulesSnapshot)
             {
-                foreach (var fileRule in _cachedIgnoreRules)
-                {
-                    if (!activeRules.Contains(fileRule, StringComparer.OrdinalIgnoreCase))
-                        activeRules.Add(fileRule);
-                }
+                if (!activeRules.Contains(fileRule, StringComparer.OrdinalIgnoreCase))
+                    activeRules.Add(fileRule);
             }
+
             sb.AppendLine($"<color={SVNColors.StatusReplaced}><b>Active Ignore Rules:</b></color>");
             if (activeRules.Count == 0)
             {
@@ -387,29 +413,27 @@ namespace SVN.Core
             {
                 foreach (var rule in activeRules)
                 {
-                    bool isFromFile;
-                    lock (_cacheLock) { isFromFile = _cachedIgnoreRules.Contains(rule); }
+                    bool isFromFile = fileRuleSet.Contains(rule);
                     string color = isFromFile ? SVNColors.Header : SVNColors.Success;
-                    sb.AppendLine($"<color={color}> {(isFromFile ? "[FILE]" : "[SVN]")} {rule}</color>");
+                    sb.AppendLine($"<color={color}> {(isFromFile ? "[FILE]" : "[SVN]")} {EscapeForTMP(rule)}</color>");
                 }
             }
             sb.AppendLine($"\n<color={SVNColors.Warning}><i>Use 'Open in Editor' to generate and view the full list of ignored files on disk.</i></color>");
-            lock (_cacheLock)
+
+            if (fileRulesSnapshot.Count > 0)
             {
-                if (_cachedIgnoreRules.Count > 0)
-                {
-                    sb.AppendLine();
-                    sb.AppendLine($"<color={SVNColors.Success}><b>Successfully loaded {_cachedIgnoreRules.Count} rules from:</b></color>");
-                    sb.AppendLine($"<color={SVNColors.Success}><b>{ignoreFilePath}</b></color>");
-                    sb.AppendLine($"<color={SVNColors.Warning}><i>These rules are now active for filtering commit list (local only).</i></color>");
-                }
-                else if (!fileExists)
-                {
-                    sb.AppendLine();
-                    sb.AppendLine($"<color={SVNColors.Warning}><b>No rules loaded – .svnignore file missing at:</b></color>");
-                    sb.AppendLine($"<color={SVNColors.Warning}><b>{ignoreFilePath}</b></color>");
-                }
+                sb.AppendLine();
+                sb.AppendLine($"<color={SVNColors.Success}><b>Successfully loaded {fileRulesSnapshot.Count} rules from:</b></color>");
+                sb.AppendLine($"<color={SVNColors.Success}><b>{EscapeForTMP(ignoreFilePath)}</b></color>");
+                sb.AppendLine($"<color={SVNColors.Warning}><i>These rules are now active for filtering commit list (local only).</i></color>");
             }
+            else if (!fileExists)
+            {
+                sb.AppendLine();
+                sb.AppendLine($"<color={SVNColors.Warning}><b>No rules loaded – .svnignore file missing at:</b></color>");
+                sb.AppendLine($"<color={SVNColors.Warning}><b>{EscapeForTMP(ignoreFilePath)}</b></color>");
+            }
+
             string trailingInfo = await BuildPushBreadcrumbAsync(root, token).ConfigureAwait(false);
             sb.AppendLine();
             sb.AppendLine(trailingInfo);
@@ -465,15 +489,17 @@ namespace SVN.Core
                 }
                 PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}><b>[DISK SCAN]</b> Scanning all local files against ignore rules...\nThis may take 10-30 seconds for large projects. Please wait.</color>"));
                 LoadIgnoreRulesFromFile(root);
+
+                List<string> fileRulesSnapshot;
+                lock (_cacheLock) { fileRulesSnapshot = new List<string>(_cachedIgnoreRules); }
+
                 List<string> activeRules = await GetIgnoreRulesFromSvnAsync(root, linkedToken).ConfigureAwait(false);
-                lock (_cacheLock)
+                foreach (var fileRule in fileRulesSnapshot)
                 {
-                    foreach (var fileRule in _cachedIgnoreRules)
-                    {
-                        if (!activeRules.Contains(fileRule, StringComparer.OrdinalIgnoreCase))
-                            activeRules.Add(fileRule);
-                    }
+                    if (!activeRules.Contains(fileRule, StringComparer.OrdinalIgnoreCase))
+                        activeRules.Add(fileRule);
                 }
+
                 var fullIgnoredList = new List<string>();
                 if (activeRules.Count > 0 && Directory.Exists(root))
                 {
@@ -508,20 +534,19 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Error opening editor:</color> {ex.Message}"));
+                PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Error opening editor:</color> {EscapeForTMP(ex.Message)}"));
             }
             finally { ExitProcessing(); }
         }
 
         private void OpenFullIgnoredListInEditor(List<string> ignoredFiles)
         {
-            string tempFilePath = null;
             try
             {
                 CleanupOldTempFiles();
-                tempFilePath = Path.Combine(Path.GetTempPath(), $"svn_ignored_list_{DateTime.Now:yyyyMMdd_HHmmss}.txt");
+                string tempFilePath = Path.Combine(Path.GetTempPath(), $"svn_ignored_list_{DateTime.Now:yyyyMMdd_HHmmss}.txt");
                 var fileSb = new StringBuilder();
-                fileSb.AppendLine($"# SVN Ignored Files Report");
+                fileSb.AppendLine("# SVN Ignored Files Report");
                 fileSb.AppendLine($"# Root: {svnManager?.WorkingDir}");
                 fileSb.AppendLine($"# Generated: {DateTime.Now:G}");
                 fileSb.AppendLine($"# Total ignored items: {ignoredFiles.Count}");
@@ -533,7 +558,7 @@ namespace SVN.Core
                 {
                     if (!string.IsNullOrWhiteSpace(editorPath) && File.Exists(editorPath))
                     {
-                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                         {
                             FileName = editorPath,
                             Arguments = $"\"{tempFilePath}\"",
@@ -543,16 +568,16 @@ namespace SVN.Core
                     }
                     else
                     {
-                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                         {
                             FileName = tempFilePath,
                             UseShellExecute = true
                         });
                     }
                 }
-                catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Ignore] Could not open text editor: {ex.Message}"); }
+                catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Ignore] Could not open text editor: {EscapeForTMP(ex.Message)}"); }
             }
-            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Ignore] Could not create report: {ex.Message}"); }
+            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Ignore] Could not create report: {EscapeForTMP(ex.Message)}"); }
         }
 
         private static void CleanupOldTempFiles()
@@ -607,7 +632,7 @@ namespace SVN.Core
                 }
             }
             catch (OperationCanceledException) { throw; }
-            catch (Exception ex) { SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN Ignore]</color> Error fetching rules: {ex.Message}"); }
+            catch (Exception ex) { SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN Ignore]</color> Error fetching rules: {EscapeForTMP(ex.Message)}"); }
             return new List<string>(rules);
         }
 
@@ -617,14 +642,14 @@ namespace SVN.Core
             try
             {
                 using var sr = new StringReader(xml);
-                using var reader = System.Xml.XmlReader.Create(sr, new System.Xml.XmlReaderSettings
+                using var reader = XmlReader.Create(sr, new XmlReaderSettings
                 {
-                    DtdProcessing = System.Xml.DtdProcessing.Prohibit,
+                    DtdProcessing = DtdProcessing.Prohibit,
                     IgnoreWhitespace = true
                 });
                 while (reader.Read())
                 {
-                    if (reader.NodeType == System.Xml.XmlNodeType.Element && reader.Name == "property")
+                    if (reader.NodeType == XmlNodeType.Element && reader.Name == "property")
                     {
                         string data = reader.ReadElementContentAsString();
                         if (string.IsNullOrWhiteSpace(data)) continue;
@@ -640,28 +665,18 @@ namespace SVN.Core
                     }
                 }
             }
-            catch (Exception ex) { SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN Ignore]</color> XML parse fallback skipped: {ex.Message}"); }
+            catch (Exception ex) { SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN Ignore]</color> XML parse fallback skipped: {EscapeForTMP(ex.Message)}"); }
         }
 
-        // FIX: tłumaczenie reguł .svnignore na składnię svn:global-ignores.
-        // Natywny SVN nie rozumie **/ ani ścieżek, tylko nazwy. Bez tego Push nadpisywał
-        // dobrą listę z PowerShell wersją z **/ i natywny svn status znowu pokazywał ? na .lib.
         private static string TranslateRuleForSvn(string rawRule)
         {
             if (string.IsNullOrWhiteSpace(rawRule)) return null;
             string rule = rawRule.Trim();
             if (rule.StartsWith("#")) return null;
-            if (rule.StartsWith("!")) return null; // SVN nie wspiera negacji
-            bool isDirOnly = rule.EndsWith("/");
-            if (isDirOnly) rule = rule.TrimEnd('/');
+            if (rule.StartsWith("!")) return null;
+            if (rule.EndsWith("/")) rule = rule.TrimEnd('/');
             if (string.IsNullOrEmpty(rule)) return null;
-            // Usuń wiodące / (anchored)
             rule = rule.TrimStart('/');
-            // **/Intermediate/**/*.lib -> *.lib
-            // **/Binaries/**/*.lib -> *.lib
-            // Config/DefaultEditor.ini -> DefaultEditor.ini
-            // trunk_WwiseProject/.cache -> .cache
-            // .cache -> .cache
             if (rule.Contains("/"))
             {
                 string last = rule.Substring(rule.LastIndexOf('/') + 1);
@@ -697,7 +712,6 @@ namespace SVN.Core
                 {
                     string line = rawLine.Trim();
                     if (line.Length == 0 || line.StartsWith("#")) continue;
-                    // Dla SVN: przetłumaczona wersja
                     string translated = TranslateRuleForSvn(line);
                     if (translated == null) continue;
                     if (seen.Add(translated)) svnRules.Add(translated);
@@ -713,13 +727,13 @@ namespace SVN.Core
                 if (removed.Count > 0)
                 {
                     sb.AppendLine($"<color={SVNColors.Warning}><b>Rules REMOVED for the whole team ({removed.Count}):</b></color>");
-                    foreach (var r in removed) sb.AppendLine($" <color={SVNColors.StatusObstructed}>- {r}</color>");
+                    foreach (var r in removed) sb.AppendLine($" <color={SVNColors.StatusObstructed}>- {EscapeForTMP(r)}</color>");
                     sb.AppendLine();
                 }
                 if (added.Count > 0)
                 {
                     sb.AppendLine($"<color={SVNColors.Header}><b>Rules ADDED ({added.Count}):</b></color>");
-                    foreach (var r in added) sb.AppendLine($" <color={SVNColors.Success}>+ {r}</color>");
+                    foreach (var r in added) sb.AppendLine($" <color={SVNColors.Success}>+ {EscapeForTMP(r)}</color>");
                     sb.AppendLine();
                 }
                 if (removed.Count == 0 && added.Count == 0)
@@ -731,7 +745,7 @@ namespace SVN.Core
                 TriggerStatusRefresh();
             }
             catch (OperationCanceledException) { PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Push cancelled / timed out.</color>")); }
-            catch (Exception ex) { PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Error pushing rules:</color> {ex.Message}")); }
+            catch (Exception ex) { PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Error pushing rules:</color> {EscapeForTMP(ex.Message)}")); }
             finally { ExitProcessing(); }
         }
 
@@ -740,7 +754,7 @@ namespace SVN.Core
             string tempFilePath = Path.Combine(Path.GetTempPath(), $"svn_global_ignore_{Guid.NewGuid():N}.txt");
             try
             {
-                await File.WriteAllTextAsync(tempFilePath, rulesRawText.Replace("\r\n", "\n"), token).ConfigureAwait(false);
+                await File.WriteAllTextAsync(tempFilePath, (rulesRawText ?? string.Empty).Replace("\r\n", "\n"), token).ConfigureAwait(false);
                 await SvnRunner.RunAsync($"propset svn:global-ignores -F \"{tempFilePath}\" .", workingDir, false, token).ConfigureAwait(false);
             }
             finally { try { if (File.Exists(tempFilePath)) File.Delete(tempFilePath); } catch { } }
@@ -755,13 +769,11 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN Ignore]</color> propdel failed: {ex.Message}");
+                SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN Ignore]</color> propdel failed: {EscapeForTMP(ex.Message)}");
                 return false;
             }
         }
 
-        // FIX: .svnignore może być w WorkingDir albo w WorkingDir/trunk.
-        // Wcześniej jak WorkingDir = MontanaGold1885, a plik był w trunk/, to loader zwracał NOT FOUND.
         private static string ResolveIgnoreFilePath(string workingDir)
         {
             if (string.IsNullOrWhiteSpace(workingDir)) return "";
@@ -772,7 +784,6 @@ namespace SVN.Core
             if (File.Exists(direct)) return direct;
             string inTrunk = Path.Combine(root, "trunk", ".svnignore");
             if (File.Exists(inTrunk)) return inTrunk;
-            // Jak WorkingDir to już trunk, to direct i tak był sprawdzony, zwróć direct.
             return direct;
         }
 
@@ -783,10 +794,14 @@ namespace SVN.Core
             try { root = Path.GetFullPath(workingDir).Replace('\\', '/').TrimEnd('/'); }
             catch (Exception ex)
             {
-                SVNLogBridge.LogErrorToOutput($"[SVN Ignore] Invalid working directory: {ex.Message}");
+                SVNLogBridge.LogErrorToOutput($"[SVN Ignore] Invalid working directory: {EscapeForTMP(ex.Message)}");
                 return;
             }
             string ignoreFilePath = ResolveIgnoreFilePath(root);
+            bool missingFile = false;
+            bool readError = false;
+            int loadedCount = 0;
+
             lock (_cacheLock)
             {
                 _cachedIgnoreRules.Clear();
@@ -794,27 +809,42 @@ namespace SVN.Core
                 _cachedIgnoreRulesRoot = root;
                 if (!File.Exists(ignoreFilePath))
                 {
-                    SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN]</color> .svnignore file not found at: {ignoreFilePath}");
-                    PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Not found:</color> .svnignore file does not exist."));
-                    return;
+                    missingFile = true;
                 }
-                try
+                else
                 {
-                    foreach (string line in File.ReadLines(ignoreFilePath))
+                    try
                     {
-                        string trimmed = line.Trim();
-                        if (string.IsNullOrWhiteSpace(trimmed) || trimmed.StartsWith("#")) continue;
-                        if (!_cachedIgnoreRules.Contains(trimmed, StringComparer.OrdinalIgnoreCase))
-                            _cachedIgnoreRules.Add(trimmed);
+                        foreach (string line in File.ReadLines(ignoreFilePath))
+                        {
+                            string trimmed = line.Trim();
+                            if (string.IsNullOrWhiteSpace(trimmed) || trimmed.StartsWith("#")) continue;
+                            if (!_cachedIgnoreRules.Contains(trimmed, StringComparer.OrdinalIgnoreCase))
+                                _cachedIgnoreRules.Add(trimmed);
+                        }
+                        loadedCount = _cachedIgnoreRules.Count;
                     }
-                    SVNLogBridge.LogToOutput($"<color={SVNColors.Header}>[SVN]</color> Loaded {_cachedIgnoreRules.Count} rules from: {ignoreFilePath}");
+                    catch (Exception ex)
+                    {
+                        _cachedIgnoreRules.Clear();
+                        readError = true;
+                        SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN]</color> File read error: {EscapeForTMP(ex.Message)}");
+                    }
                 }
-                catch (Exception ex)
-                {
-                    _cachedIgnoreRules.Clear();
-                    SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN]</color> File read error: {ex.Message}");
-                    PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Error:</color> Could not read .svnignore file."));
-                }
+            }
+
+            if (missingFile)
+            {
+                SVNLogBridge.LogToOutput($"<color={SVNColors.Warning}>[SVN]</color> .svnignore file not found at: {EscapeForTMP(ignoreFilePath)}");
+                PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Not found:</color> .svnignore file does not exist."));
+            }
+            else if (readError)
+            {
+                PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Error:</color> Could not read .svnignore file."));
+            }
+            else
+            {
+                SVNLogBridge.LogToOutput($"<color={SVNColors.Header}>[SVN]</color> Loaded {loadedCount} rules from: {EscapeForTMP(ignoreFilePath)}");
             }
         }
 
@@ -836,7 +866,7 @@ namespace SVN.Core
                 }
                 catch (Exception ex)
                 {
-                    PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Error:</color> Could not create .svnignore file: {ex.Message}"));
+                    PostUI(() => UpdateStatusInUI($"<color={SVNColors.Warning}>Error:</color> Could not create .svnignore file: {EscapeForTMP(ex.Message)}"));
                     return;
                 }
             }
@@ -845,7 +875,7 @@ namespace SVN.Core
                 string editorPath = svnManager?.MergeToolPath;
                 if (!string.IsNullOrWhiteSpace(editorPath) && File.Exists(editorPath))
                 {
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                     {
                         FileName = editorPath,
                         Arguments = $"\"{filePath}\"",
@@ -855,14 +885,14 @@ namespace SVN.Core
                 }
                 else
                 {
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                     {
                         FileName = filePath,
                         UseShellExecute = true
                     });
                 }
             }
-            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Ignore] Could not open text editor: {ex.Message}"); }
+            catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN Ignore] Could not open text editor: {EscapeForTMP(ex.Message)}"); }
         }
 
         private bool ConfirmAction(float currentTime, ref float lastClickTime, string warningMessage)
@@ -886,8 +916,6 @@ namespace SVN.Core
             return true;
         }
 
-        // ============ GŁÓWNA LOGIKA IGNOROWANIA - POPRAWIONA ============
-
         private static bool IsIgnoredByRules(string name, string relPath, List<string> rules)
             => IsIgnoredByRules(name, relPath, rules, isDirectory: null);
 
@@ -904,11 +932,10 @@ namespace SVN.Core
 
             foreach (var rawRule in rules)
             {
+                if (string.IsNullOrWhiteSpace(rawRule)) continue;
                 string rule = rawRule.Trim();
-                if (string.IsNullOrEmpty(rule) || rule.StartsWith("#"))
-                    continue;
+                if (rule.StartsWith("#")) continue;
 
-                // FIX: obsługa negacji ! - np. !KeepMe.dll od-ignorowuje plik
                 bool isNegation = rule.StartsWith("!");
                 if (isNegation) rule = rule.Substring(1).Trim();
                 if (string.IsNullOrEmpty(rule)) continue;
@@ -925,9 +952,6 @@ namespace SVN.Core
 
                 if (matches && isDirectoryOnly && isDirectory == false)
                 {
-                    // Plik jest ignorowany tylko gdy KTÓRYKOLWIEK katalog nadrzędny
-                    // pasuje do reguły katalogowej.
-                    // Np. Plugins/P/Intermediate/Build/Win64/plik.dll dla Intermediate/
                     bool ancestorMatches = false;
                     int idx = relPath.Length;
                     while ((idx = relPath.LastIndexOf('/', idx - 1)) > 0)
@@ -943,10 +967,7 @@ namespace SVN.Core
                 }
 
                 if (matches)
-                {
-                    // Negacja nadpisuje wcześniejszą decyzję, normalna reguła ustawia true
                     finalDecision = !isNegation;
-                }
             }
 
             return finalDecision;
@@ -962,7 +983,6 @@ namespace SVN.Core
             bool hasSlash = rule.Contains("/");
             bool hasWildcard = rule.Contains("*") || rule.Contains("?");
 
-            // Reguły z / na początku - ściśle od roota
             if (mustBeRoot)
             {
                 if (!hasWildcard)
@@ -982,8 +1002,6 @@ namespace SVN.Core
                 return false;
             }
 
-            // 1. Prosta nazwa bez / i bez wildcarda: dopasuj DOWOLNY segment
-            // Intermediate, Saved, .vs, .backup, .cache (bez /) itd.
             if (!hasSlash && !hasWildcard)
             {
                 foreach (string segment in relPath.Split('/'))
@@ -993,8 +1011,6 @@ namespace SVN.Core
                 return false;
             }
 
-            // 2. Wildcard bez /: dopasuj nazwę pliku lub dowolny segment
-            // *.pdb, *.obj, *.lib, *.tmp, *.cache itd.
             if (!hasSlash && hasWildcard)
             {
                 if (IsMatch(name, rule)) return true;
@@ -1005,9 +1021,6 @@ namespace SVN.Core
                 return false;
             }
 
-            // 3. Ścieżka bez wildcarda, ze /: Config/DefaultEditor.ini, trunk_WwiseProject/.cache
-            // FIX: sprawdź też sufiks, żeby działało dla relPath = trunk/Config/DefaultEditor.ini
-            // gdy WorkingDir to checkout, a nie trunk.
             if (!hasWildcard)
             {
                 return relPath.Equals(rule, StringComparison.OrdinalIgnoreCase) ||
@@ -1016,10 +1029,8 @@ namespace SVN.Core
                        relPath.Contains("/" + rule + "/", StringComparison.OrdinalIgnoreCase);
             }
 
-            // 4. Wildcard ze /: **/Intermediate/**/*.lib, **/Binaries/**/*.lib
             if (IsMatch(relPath, rule)) return true;
 
-            // FIX: spróbuj też każdy sufiks, żeby trunk/Config/*.ini działało
             int slashIdx = relPath.IndexOf('/');
             while (slashIdx >= 0)
             {
@@ -1028,7 +1039,6 @@ namespace SVN.Core
                 slashIdx = relPath.IndexOf('/', slashIdx + 1);
             }
 
-            // Trailing /** : Intermediate/** znaczy Intermediate i wszystko w środku
             if (rule.EndsWith("/**", StringComparison.Ordinal))
             {
                 string head = rule.Substring(0, rule.Length - 3);
@@ -1040,7 +1050,6 @@ namespace SVN.Core
                     return true;
             }
 
-            // Sprawdź też prefiksy - dla reguł katalogowych jak **/Intermediate/**
             int index = relPath.Length;
             while ((index = relPath.LastIndexOf('/', index - 1)) > 0)
             {
@@ -1059,12 +1068,13 @@ namespace SVN.Core
             {
                 if (!_regexCache.TryGetValue(pattern, out regex))
                 {
-                    // FIX: poprawna konwersja glob -> regex
-                    // **/ -> (.*/)?  czyli ZERO lub więcej katalogów
-                    // /**/ -> /(.*/)? 
-                    // /** na końcu -> (/.*)?
-                    // ** samotne -> .*
-                    // * -> [^/]*, ? -> [^/]
+                    while (_regexCache.Count >= MaxRegexCacheEntries && _regexCacheOrder.First != null)
+                    {
+                        string oldestKey = _regexCacheOrder.First.Value;
+                        _regexCacheOrder.RemoveFirst();
+                        _regexCache.Remove(oldestKey);
+                    }
+
                     var sb = new StringBuilder();
                     sb.Append("^");
                     for (int i = 0; i < pattern.Length; i++)
@@ -1098,11 +1108,21 @@ namespace SVN.Core
                         sb.Append(Regex.Escape(pattern[i].ToString()));
                     }
                     sb.Append("$");
-                    regex = new Regex(sb.ToString(), RegexOptions.IgnoreCase | RegexOptions.Compiled);
+                    regex = new Regex(
+                        sb.ToString(),
+                        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
                     _regexCache[pattern] = regex;
+                    _regexCacheOrder.AddLast(pattern);
                 }
             }
             return regex.IsMatch(text);
+        }
+
+        private static string EscapeForTMP(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s ?? string.Empty;
+            if (s.IndexOf('<') < 0 && s.IndexOf('>') < 0) return s;
+            return s.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
         }
 
         private void UpdateStatusInUI(string message)

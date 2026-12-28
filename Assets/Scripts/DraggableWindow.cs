@@ -1,41 +1,65 @@
 using UnityEngine;
 using UnityEngine.EventSystems;
 
-[RequireComponent(typeof(RectTransform))]
-public class DraggableWindow : MonoBehaviour, IBeginDragHandler, IDragHandler
+namespace SVN.Core
 {
-    private RectTransform _window;
-    private Vector2 _offset;
-
-    private void Awake()
+    [RequireComponent(typeof(RectTransform))]
+    public class DraggableWindow : MonoBehaviour, IBeginDragHandler, IDragHandler
     {
-        // === FIX (crash bez RequireComponent): wcześniej rzutowanie
-        // (RectTransform)transform wybuchało InvalidCastException w Awake,
-        // gdy GameObject nie ma RectTransform (np. przestawiony na UI → 3D).
-        // [RequireComponent] daje Unity-error w edytorze zanim odpalisz grę.
-        _window = (RectTransform)transform;
-    }
+        private RectTransform _window;
+        private Vector2 _offset;
 
-    public void OnBeginDrag(PointerEventData eventData)
-    {
-        RectTransformUtility.ScreenPointToLocalPointInRectangle(
-            (RectTransform)_window.parent,
-            eventData.position,
-            eventData.pressEventCamera,
-            out Vector2 localPoint);
-
-        _offset = _window.anchoredPosition - localPoint;
-    }
-
-    public void OnDrag(PointerEventData eventData)
-    {
-        if (RectTransformUtility.ScreenPointToLocalPointInRectangle(
-                (RectTransform)_window.parent,
-                eventData.position,
-                eventData.pressEventCamera,
-                out Vector2 localPoint))
+        private void Awake()
         {
-            _window.anchoredPosition = localPoint + _offset;
+            _window = GetComponent<RectTransform>();
+        }
+
+        public void OnBeginDrag(PointerEventData eventData)
+        {
+            if (eventData == null) return;
+
+            RectTransform window = EnsureWindow();
+            if (window == null || window.parent is not RectTransform parentRect)
+                return;
+
+            if (RectTransformUtility.ScreenPointToLocalPointInRectangle(
+                    parentRect,
+                    eventData.position,
+                    eventData.pressEventCamera,
+                    out Vector2 localPoint))
+            {
+                _offset = window.anchoredPosition - localPoint;
+            }
+        }
+
+        public void OnDrag(PointerEventData eventData)
+        {
+            if (eventData == null) return;
+
+            RectTransform window = EnsureWindow();
+            if (window == null || window.parent is not RectTransform parentRect)
+                return;
+
+            Camera cam = eventData.pressEventCamera != null
+                ? eventData.pressEventCamera
+                : eventData.enterEventCamera;
+
+            if (RectTransformUtility.ScreenPointToLocalPointInRectangle(
+                    parentRect,
+                    eventData.position,
+                    cam,
+                    out Vector2 localPoint))
+            {
+                window.anchoredPosition = localPoint + _offset;
+            }
+        }
+
+        private RectTransform EnsureWindow()
+        {
+            if (_window == null)
+                _window = GetComponent<RectTransform>();
+
+            return _window;
         }
     }
 }

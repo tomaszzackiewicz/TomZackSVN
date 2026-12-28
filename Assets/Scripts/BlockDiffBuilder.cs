@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Text;
 
 namespace SVN.Core
 {
@@ -47,8 +46,23 @@ namespace SVN.Core
             public readonly List<DiffHunk> Hunks = new List<DiffHunk>();
         }
 
-        // Bezpiecznik na tablicę DP LCS (np. 16M komórek ~ 64 MB przy int, tu używamy int[n+1, m+1] dla małych/średnich bloków)
-        private const int MaxLcsCells = 12_000_000;
+        private readonly struct EditEntry
+        {
+            public readonly DiffOp Op;
+            public readonly int OldIdx;
+            public readonly int NewIdx;
+            public readonly string Text;
+
+            public EditEntry(DiffOp op, int oldIdx, int newIdx, string text)
+            {
+                Op = op;
+                OldIdx = oldIdx;
+                NewIdx = newIdx;
+                Text = text;
+            }
+        }
+
+        private const long MaxLcsCells = 12_000_000L;
 
         public static DiffResult Build(
             string[] oldLines,
@@ -67,6 +81,8 @@ namespace SVN.Core
 
             int n = a.Length;
             int m = b.Length;
+            if (n == 0 && m == 0)
+                return result;
 
             // 1. Wspólny prefiks
             int prefix = 0;
@@ -83,7 +99,7 @@ namespace SVN.Core
             int aMidLen = n - prefix - suffix;
             int bMidLen = m - prefix - suffix;
 
-            var edits = new List<(DiffOp op, int oldIdx, int newIdx, string text)>(aMidLen + bMidLen + 16);
+            var edits = new List<EditEntry>(aMidLen + bMidLen + 16);
 
             if (aMidLen > 0 && bMidLen > 0)
             {
@@ -103,7 +119,7 @@ namespace SVN.Core
                 for (int i = 0; i < aMidLen; i++)
                 {
                     int idx = prefix + i;
-                    edits.Add((DiffOp.Remove, idx, -1, a[idx]));
+                    edits.Add(new EditEntry(DiffOp.Remove, idx, -1, a[idx]));
                     result.Removed++;
                 }
             }
@@ -112,7 +128,7 @@ namespace SVN.Core
                 for (int j = 0; j < bMidLen; j++)
                 {
                     int idx = prefix + j;
-                    edits.Add((DiffOp.Add, -1, idx, b[idx]));
+                    edits.Add(new EditEntry(DiffOp.Add, -1, idx, b[idx]));
                     result.Added++;
                 }
             }
@@ -122,7 +138,6 @@ namespace SVN.Core
             if (edits.Count == 0)
                 return result;
 
-            // 3. Grupowanie zmian w hunki z kontekstem i scalanie sąsiednich hunków
             BuildHunks(a, b, prefix, edits, contextLines, result);
             return result;
         }
@@ -130,10 +145,9 @@ namespace SVN.Core
         private static void AppendLcsEdits(
             string[] a, int aStart, int aLen,
             string[] b, int bStart, int bLen,
-            List<(DiffOp op, int oldIdx, int newIdx, string text)> edits,
+            List<EditEntry> edits,
             DiffResult result)
         {
-            // Hashowanie linii przyspiesza porównania w pętli DP; weryfikacja StringComparison.Ordinal chroni przed kolizją.
             ulong[] hashA = new ulong[aLen];
             ulong[] hashB = new ulong[bLen];
             for (int i = 0; i < aLen; i++) hashA[i] = Fnv1a64(a[aStart + i]);
@@ -171,14 +185,14 @@ namespace SVN.Core
                 else if (dp[x + 1, y] >= dp[x, y + 1])
                 {
                     int oldIdx = aStart + x;
-                    edits.Add((DiffOp.Remove, oldIdx, -1, a[oldIdx]));
+                    edits.Add(new EditEntry(DiffOp.Remove, oldIdx, -1, a[oldIdx]));
                     result.Removed++;
                     x++;
                 }
                 else
                 {
                     int newIdx = bStart + y;
-                    edits.Add((DiffOp.Add, -1, newIdx, b[newIdx]));
+                    edits.Add(new EditEntry(DiffOp.Add, -1, newIdx, b[newIdx]));
                     result.Added++;
                     y++;
                 }
@@ -187,7 +201,7 @@ namespace SVN.Core
             while (x < aLen)
             {
                 int oldIdx = aStart + x;
-                edits.Add((DiffOp.Remove, oldIdx, -1, a[oldIdx]));
+                edits.Add(new EditEntry(DiffOp.Remove, oldIdx, -1, a[oldIdx]));
                 result.Removed++;
                 x++;
             }
@@ -195,7 +209,7 @@ namespace SVN.Core
             while (y < bLen)
             {
                 int newIdx = bStart + y;
-                edits.Add((DiffOp.Add, -1, newIdx, b[newIdx]));
+                edits.Add(new EditEntry(DiffOp.Add, -1, newIdx, b[newIdx]));
                 result.Added++;
                 y++;
             }
@@ -204,20 +218,20 @@ namespace SVN.Core
         private static void AppendFastMidEdits(
             string[] a, int aStart, int aLen,
             string[] b, int bStart, int bLen,
-            List<(DiffOp op, int oldIdx, int newIdx, string text)> edits,
+            List<EditEntry> edits,
             DiffResult result)
         {
             for (int i = 0; i < aLen; i++)
             {
                 int oldIdx = aStart + i;
-                edits.Add((DiffOp.Remove, oldIdx, -1, a[oldIdx]));
+                edits.Add(new EditEntry(DiffOp.Remove, oldIdx, -1, a[oldIdx]));
                 result.Removed++;
             }
 
             for (int j = 0; j < bLen; j++)
             {
                 int newIdx = bStart + j;
-                edits.Add((DiffOp.Add, -1, newIdx, b[newIdx]));
+                edits.Add(new EditEntry(DiffOp.Add, -1, newIdx, b[newIdx]));
                 result.Added++;
             }
         }
@@ -226,12 +240,11 @@ namespace SVN.Core
             string[] a,
             string[] b,
             int prefix,
-            List<(DiffOp op, int oldIdx, int newIdx, string text)> edits,
+            List<EditEntry> edits,
             int contextLines,
             DiffResult result)
         {
-            // Wyznacz zakresy [oldStart..oldEnd] i [newStart..newEnd] dla każdego wpisu edycji
-            // i scalaj te, które są oddalone o <= 2 * contextLines.
+            int mergeGapThreshold = contextLines * 2;
             var ranges = new List<(int oStart, int oEnd, int nStart, int nEnd, int editStart, int editEnd)>();
 
             int i = 0;
@@ -240,19 +253,23 @@ namespace SVN.Core
                 int start = i;
                 int minO = int.MaxValue, maxO = int.MinValue;
                 int minN = int.MaxValue, maxN = int.MinValue;
+                int anchorO = prefix;
+                int anchorN = prefix;
 
                 void Include(int eIdx)
                 {
                     var e = edits[eIdx];
-                    if (e.oldIdx >= 0)
+                    if (e.OldIdx >= 0)
                     {
-                        if (e.oldIdx < minO) minO = e.oldIdx;
-                        if (e.oldIdx > maxO) maxO = e.oldIdx;
+                        if (e.OldIdx < minO) minO = e.OldIdx;
+                        if (e.OldIdx > maxO) maxO = e.OldIdx;
+                        anchorO = e.OldIdx + 1;
                     }
-                    if (e.newIdx >= 0)
+                    if (e.NewIdx >= 0)
                     {
-                        if (e.newIdx < minN) minN = e.newIdx;
-                        if (e.newIdx > maxN) maxN = e.newIdx;
+                        if (e.NewIdx < minN) minN = e.NewIdx;
+                        if (e.NewIdx > maxN) maxN = e.NewIdx;
+                        anchorN = e.NewIdx + 1;
                     }
                 }
 
@@ -261,11 +278,16 @@ namespace SVN.Core
                 while (end + 1 < edits.Count)
                 {
                     var next = edits[end + 1];
-                    int gapO = (next.oldIdx >= 0 && maxO != int.MinValue) ? (next.oldIdx - maxO - 1) : 0;
-                    int gapN = (next.newIdx >= 0 && maxN != int.MinValue) ? (next.newIdx - maxN - 1) : 0;
+                    int nextO = next.OldIdx >= 0 ? next.OldIdx : anchorO;
+                    int nextN = next.NewIdx >= 0 ? next.NewIdx : anchorN;
+                    int curO = maxO != int.MinValue ? maxO + 1 : anchorO;
+                    int curN = maxN != int.MinValue ? maxN + 1 : anchorN;
+
+                    int gapO = Math.Max(0, nextO - curO);
+                    int gapN = Math.Max(0, nextN - curN);
                     int gap = Math.Max(gapO, gapN);
 
-                    if (gap <= contextLines * 2)
+                    if (gap <= mergeGapThreshold)
                     {
                         end++;
                         Include(end);
@@ -276,10 +298,10 @@ namespace SVN.Core
                     }
                 }
 
-                int oStart = (minO == int.MaxValue) ? prefix : Math.Max(0, minO - contextLines);
-                int oEnd = (maxO == int.MinValue) ? prefix - 1 : Math.Min(a.Length - 1, maxO + contextLines);
-                int nStart = (minN == int.MaxValue) ? prefix : Math.Max(0, minN - contextLines);
-                int nEnd = (maxN == int.MinValue) ? prefix - 1 : Math.Min(b.Length - 1, maxN + contextLines);
+                int oStart = minO == int.MaxValue ? Math.Max(0, Math.Min(a.Length, anchorO - contextLines)) : Math.Max(0, minO - contextLines);
+                int oEnd = maxO == int.MinValue ? -1 : Math.Min(a.Length - 1, maxO + contextLines);
+                int nStart = minN == int.MaxValue ? Math.Max(0, Math.Min(b.Length, anchorN - contextLines)) : Math.Max(0, minN - contextLines);
+                int nEnd = maxN == int.MinValue ? -1 : Math.Min(b.Length - 1, maxN + contextLines);
 
                 ranges.Add((oStart, oEnd, nStart, nEnd, start, end));
                 i = end + 1;
@@ -289,8 +311,8 @@ namespace SVN.Core
             {
                 var hunk = new DiffHunk
                 {
-                    OldStart = r.oStart + 1,
-                    NewStart = r.nStart + 1
+                    OldStart = r.oEnd >= r.oStart ? r.oStart + 1 : Math.Min(a.Length, r.oStart) + 1,
+                    NewStart = r.nEnd >= r.nStart ? r.nStart + 1 : Math.Min(b.Length, r.nStart) + 1
                 };
 
                 int oCur = r.oStart;
@@ -300,9 +322,10 @@ namespace SVN.Core
                 while (eCur <= r.editEnd)
                 {
                     var e = edits[eCur];
+                    int targetO = e.OldIdx >= 0 ? e.OldIdx : oCur;
+                    int targetN = e.NewIdx >= 0 ? e.NewIdx : nCur;
 
-                    // Kontekst przed zmianą
-                    while (oCur < e.oldIdx && nCur < e.newIdx && oCur <= r.oEnd && nCur <= r.nEnd)
+                    while (oCur < targetO && nCur < targetN && oCur < a.Length && nCur < b.Length)
                     {
                         hunk.Lines.Add(new DiffLine(DiffOp.Context, oCur + 1, nCur + 1, a[oCur]));
                         hunk.OldCount++;
@@ -311,28 +334,27 @@ namespace SVN.Core
                         nCur++;
                     }
 
-                    // Ciąg usunięć i dodań w tym samym miejscu
-                    while (eCur <= r.editEnd && edits[eCur].op == DiffOp.Remove)
+                    while (eCur <= r.editEnd && edits[eCur].Op == DiffOp.Remove)
                     {
                         var rem = edits[eCur];
-                        hunk.Lines.Add(new DiffLine(DiffOp.Remove, rem.oldIdx + 1, 0, rem.text));
+                        hunk.Lines.Add(new DiffLine(DiffOp.Remove, rem.OldIdx + 1, 0, rem.Text));
                         hunk.OldCount++;
-                        oCur = rem.oldIdx + 1;
+                        if (rem.OldIdx >= 0) oCur = rem.OldIdx + 1;
                         eCur++;
                     }
 
-                    while (eCur <= r.editEnd && edits[eCur].op == DiffOp.Add)
+                    while (eCur <= r.editEnd && edits[eCur].Op == DiffOp.Add)
                     {
                         var add = edits[eCur];
-                        hunk.Lines.Add(new DiffLine(DiffOp.Add, 0, add.newIdx + 1, add.text));
+                        hunk.Lines.Add(new DiffLine(DiffOp.Add, 0, add.NewIdx + 1, add.Text));
                         hunk.NewCount++;
-                        nCur = add.newIdx + 1;
+                        if (add.NewIdx >= 0) nCur = add.NewIdx + 1;
                         eCur++;
                     }
                 }
 
-                // Kontekst po ostatniej zmianie w hunku
-                while (oCur <= r.oEnd && nCur <= r.nEnd)
+                while (oCur <= r.oEnd && nCur < b.Length && oCur < a.Length &&
+                       string.Equals(a[oCur], b[nCur], StringComparison.Ordinal))
                 {
                     hunk.Lines.Add(new DiffLine(DiffOp.Context, oCur + 1, nCur + 1, a[oCur]));
                     hunk.OldCount++;

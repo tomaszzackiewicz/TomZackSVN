@@ -113,8 +113,7 @@ namespace SVN.Core
                 string json = JsonUtility.ToJson(data, true);
                 WriteAndFlush(temporaryPath, new UTF8Encoding(false).GetBytes(json));
 
-                SnapshotData temporaryData;
-                if (!TryReadSnapshot(temporaryPath, out temporaryData) ||
+                if (!TryReadSnapshot(temporaryPath, out SnapshotData temporaryData) ||
                     !SnapshotMatches(temporaryData, data))
                 {
                     throw new IOException("Temporary snapshot failed verification.");
@@ -125,8 +124,7 @@ namespace SVN.Core
                 else
                     File.Move(temporaryPath, path);
 
-                SnapshotData savedData;
-                if (!TryReadSnapshot(path, out savedData) ||
+                if (!TryReadSnapshot(path, out SnapshotData savedData) ||
                     !SnapshotMatches(savedData, data))
                 {
                     throw new IOException("Saved snapshot failed verification.");
@@ -135,13 +133,14 @@ namespace SVN.Core
                 TryDeleteFile(temporaryPath);
 
                 Info(
-                    $"[Snapshot] Saved and verified → {LastMergeSource} | " +
-                    $"r{LastMergeRevisionBefore} → r{LastMergeRevisionAfter}");
+                    $"[Snapshot] Saved and verified -> {LastMergeSource} | " +
+                    $"r{LastMergeRevisionBefore} -> r{LastMergeRevisionAfter}");
 
                 return true;
             }
             catch (Exception ex)
             {
+                TryDeleteFile(temporaryPath);
                 Warn(
                     $"[Snapshot] Save failed. Recovery files were preserved where possible: {ex.Message}");
                 return false;
@@ -208,30 +207,21 @@ namespace SVN.Core
 
             if (File.Exists(path))
             {
-                SnapshotData currentData;
-                bool mainIsValid = TryReadSnapshot(path, out currentData);
-
-                SnapshotData backupData;
-                bool backupIsValid = TryReadSnapshot(backupPath, out backupData);
+                bool mainIsValid = TryReadSnapshot(path, out _);
+                bool backupIsValid = TryReadSnapshot(backupPath, out _);
 
                 if (mainIsValid)
                 {
-                    if (File.Exists(backupPath))
-                        File.Delete(backupPath);
-
+                    TryDeleteFile(backupPath);
                     File.Move(path, backupPath);
                     movedOriginalToBackup = true;
                 }
-                else if (backupIsValid)
-                {
-                    File.Delete(path);
-                }
                 else
                 {
-                    if (File.Exists(backupPath))
-                        File.Delete(backupPath);
+                    if (!backupIsValid)
+                        TryDeleteFile(backupPath);
 
-                    File.Delete(path);
+                    TryDeleteFile(path);
                 }
             }
 
@@ -239,8 +229,7 @@ namespace SVN.Core
             {
                 File.Move(temporaryPath, path);
 
-                SnapshotData replacementData;
-                if (!TryReadSnapshot(path, out replacementData))
+                if (!TryReadSnapshot(path, out _))
                     throw new IOException("Replacement snapshot failed verification.");
             }
             catch
@@ -339,8 +328,8 @@ namespace SVN.Core
 
                 string timestamp = PlayerPrefs.GetString(PrefMergeTimestamp, "unknown");
                 Info(
-                    $"[Snapshot] Migrating legacy PlayerPrefs snapshot → {source} | " +
-                    $"r{revisionBefore} → r{revisionAfter} | Timestamp: {timestamp}");
+                    $"[Snapshot] Migrating legacy PlayerPrefs snapshot -> {source} | " +
+                    $"r{revisionBefore} -> r{revisionAfter} | Timestamp: {timestamp}");
 
                 if (!SaveRollbackSnapshot())
                 {
@@ -413,7 +402,7 @@ namespace SVN.Core
 
                 Info(
                     $"[Snapshot] Loaded from '{loadedPath}': {data.Source} | " +
-                    $"r{data.RevisionBefore} → r{data.RevisionAfter} | " +
+                    $"r{data.RevisionBefore} -> r{data.RevisionAfter} | " +
                     $"Timestamp: {data.Timestamp}");
             }
         }
@@ -490,7 +479,17 @@ namespace SVN.Core
 
             try
             {
-                string json = File.ReadAllText(path, Encoding.UTF8);
+                string json;
+                using (var stream = new FileStream(
+                           path,
+                           FileMode.Open,
+                           FileAccess.Read,
+                           FileShare.ReadWrite))
+                using (var reader = new StreamReader(stream, Encoding.UTF8))
+                {
+                    json = reader.ReadToEnd();
+                }
+
                 SnapshotData candidate = JsonUtility.FromJson<SnapshotData>(json);
 
                 if (!IsValidSnapshot(candidate))
@@ -517,14 +516,11 @@ namespace SVN.Core
                 if (string.IsNullOrWhiteSpace(wcRoot))
                     return null;
 
-                string fullWcRoot = Path.GetFullPath(wcRoot);
+                string fullWcRoot = Path.GetFullPath(wcRoot.Trim());
                 string svnDirectory = Path.Combine(fullWcRoot, ".svn");
 
                 if (!Directory.Exists(svnDirectory))
-                {
-                    Warn($"[Snapshot] Working copy .svn directory not found: {svnDirectory}");
                     return null;
-                }
 
                 return Path.Combine(svnDirectory, SnapshotFileName);
             }

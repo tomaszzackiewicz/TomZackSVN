@@ -15,21 +15,26 @@ namespace SVN.Core
         private readonly SemaphoreSlim _operationLock = new SemaphoreSlim(1, 1);
         private const int BatchSize = 500;
         private int _processingFlag;
+        private int _ownsProcessing;
         private int _disposed;
+        private int _activeOperations;
 
-        // === Double-click confirmation (spójnie z SVNClean/SVNRevert).
-        // Pole klasy zamiast lokalnej — trzyma stan między klikami.
         private float _lastFixMissingClickTime = -10f;
 
         public SVNMissing(SVNUI ui, SVNManager manager) : base(ui, manager)
         {
-            UnityMainThreadDispatcher.EnsureExists();
+            if (!SVNLogBridge.IsShuttingDown)
+                UnityMainThreadDispatcher.EnsureExists();
         }
 
         private void LogToConsole(string msg, bool append = true)
         {
-            if (string.IsNullOrWhiteSpace(msg)) return;
-            PostToMainThread(() => SVNLogBridge.LogLine(msg, append));
+            if (SVNLogBridge.IsShuttingDown || string.IsNullOrWhiteSpace(msg)) return;
+            PostToMainThread(() =>
+            {
+                if (!SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogLine(msg, append);
+            });
         }
 
         public void Cancel()
@@ -39,19 +44,15 @@ namespace SVN.Core
                 var cts = Volatile.Read(ref _cts);
                 if (cts == null || cts.IsCancellationRequested) return;
                 cts.Cancel();
-                LogToConsole("<color=#8B0000>><b>[Missing Files]</b> Cancel requested...</color>");
+                LogToConsole("<color=#8B0000><b>[Missing Files]</b> Cancel requested...</color>");
             }
             catch (ObjectDisposedException) { }
         }
 
         public async void FixMissingFiles()
         {
-            // === FIX 1: guard na disposed — po Dispose nie ma sensu zaczynać
-            // (semaphore już zdisposowany, operationLock rzuci ODE).
-            if (Volatile.Read(ref _disposed) == 1) return;
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
 
-            // === Double-click confirmation (analogicznie do SVNRevert/SVNClean).
-            // Operacja jest destrukcyjna (usuwa ścieżki z indeksu SVN).
             float clickTime = Time.unscaledTime;
             if (!ConfirmFixMissing(clickTime))
                 return;
@@ -62,17 +63,32 @@ namespace SVN.Core
                 return;
             }
 
+            Interlocked.Increment(ref _activeOperations);
             bool hasLock = false;
             CancellationTokenSource localCts = null;
 
             try
             {
-                hasLock = await _operationLock.WaitAsync(0).ConfigureAwait(false);
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown)
+                    return;
+
+                try
+                {
+                    hasLock = await _operationLock.WaitAsync(0).ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+
                 if (!hasLock)
                 {
                     LogToConsole("<color=#FFAA00><b>[Missing Files]</b> Another operation is already in progress.</color>");
                     return;
                 }
+
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown)
+                    return;
 
                 string root = svnManager?.WorkingDir;
                 if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
@@ -81,21 +97,27 @@ namespace SVN.Core
                     return;
                 }
 
+                Interlocked.Exchange(ref _ownsProcessing, 1);
                 IsProcessing = true;
 
                 localCts = new CancellationTokenSource();
-                Volatile.Write(ref _cts, localCts);
+                var previousCts = Interlocked.Exchange(ref _cts, localCts);
+                if (previousCts != null && !ReferenceEquals(previousCts, localCts))
+                    SVNShared.CancelAndDisposeLater(previousCts);
+
                 var token = localCts.Token;
 
                 LogToConsole("<b>[Missing Files]</b> Scanning for items removed from disk...");
 
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+
                 int removedCount = await FixMissingLogicAsync(token).ConfigureAwait(false);
 
                 token.ThrowIfCancellationRequested();
                 await Task.Delay(250, token).ConfigureAwait(false);
 
-                var statusModule = svnManager.GetModule<SVNStatus>();
+                var statusModule = svnManager?.GetModule<SVNStatus>();
                 if (statusModule != null)
                 {
                     LogToConsole("<color=#4FC3F7>Refreshing SVN status...</color>");
@@ -109,24 +131,28 @@ namespace SVN.Core
             }
             catch (OperationCanceledException)
             {
-                LogToConsole("<color=#8B0000>>Fix missing files cancelled.</color>");
+                LogToConsole("<color=#8B0000>Fix missing files cancelled.</color>");
             }
             catch (Exception ex)
             {
+                string safeMsg = EscapeForTMP(ex.Message);
+                string safeFull = EscapeForTMP(ex.ToString());
                 PostToMainThread(() =>
                 {
-                    SVNLogBridge.LogToOutput($"<color=#FFAA00>FixMissing Error:</color> {ex.Message}");
-                    SVNLogBridge.LogErrorToOutput($"[SVN] FixMissing: {ex}");
+                    if (SVNLogBridge.IsShuttingDown) return;
+                    SVNLogBridge.LogToOutput($"<color=#FFAA00>FixMissing Error:</color> {safeMsg}");
+                    SVNLogBridge.LogErrorToOutput($"[SVN] FixMissing: {safeFull}");
                 });
             }
             finally
             {
-                IsProcessing = false;
+                if (Interlocked.Exchange(ref _ownsProcessing, 0) == 1)
+                    IsProcessing = false;
 
                 if (localCts != null)
                 {
                     Interlocked.CompareExchange(ref _cts, null, localCts);
-                    _ = Task.Delay(1000).ContinueWith(_ => { try { localCts.Dispose(); } catch { } });
+                    SVNShared.CancelAndDisposeLater(localCts);
                 }
 
                 if (hasLock)
@@ -137,18 +163,23 @@ namespace SVN.Core
                 }
 
                 Interlocked.Exchange(ref _processingFlag, 0);
+
+                if (Interlocked.Decrement(ref _activeOperations) == 0 && Volatile.Read(ref _disposed) == 1)
+                {
+                    try { _operationLock.Dispose(); } catch { }
+                }
             }
         }
 
-        // === FIX 2: main-thread check — spójnie z SVNClean.ConfirmAction.
-        // ConfirmFixMissing czyta Time.unscaledTime (main-thread only) i loguje
-        // przez UI; z puli wątków to nie ma sensu — jawnie odmawiamy.
         private bool ConfirmFixMissing(float currentTime)
         {
             if (!UnityMainThreadDispatcher.IsMainThread)
             {
-                SVNLogBridge.LogWarning(
-                    "[SVN Missing] Confirmation must be triggered from UI (main thread). Operation denied.");
+                if (!SVNLogBridge.IsShuttingDown)
+                {
+                    SVNLogBridge.LogWarning(
+                        "[SVN Missing] Confirmation must be triggered from UI (main thread). Operation denied.");
+                }
                 return false;
             }
 
@@ -179,8 +210,11 @@ namespace SVN.Core
 
         public async Task<int> FixMissingLogicAsync(CancellationToken token = default)
         {
-            string root = svnManager.WorkingDir;
-            var statusDict = await SvnRunner.GetFullStatusDictionaryAsync(root, false).ConfigureAwait(false);
+            string root = svnManager?.WorkingDir;
+            if (string.IsNullOrWhiteSpace(root))
+                return 0;
+
+            var statusDict = await SvnRunner.GetFullStatusDictionaryAsync(root, false, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
 
             var missingFiles = statusDict
@@ -220,7 +254,15 @@ namespace SVN.Core
             for (int i = 0; i < total; i += BatchSize)
             {
                 token.ThrowIfCancellationRequested();
-                var batch = filteredMissing.Skip(i).Take(BatchSize).ToList();
+                var batch = filteredMissing
+                    .Skip(i)
+                    .Take(BatchSize)
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .ToList();
+
+                if (batch.Count == 0)
+                    continue;
+
                 string tempFile = Path.Combine(Path.GetTempPath(), $"svn_missing_{Guid.NewGuid():N}.txt");
 
                 try
@@ -235,13 +277,14 @@ namespace SVN.Core
                 }
                 catch (Exception ex)
                 {
-                    LogToConsole($"<color=yellow>Batch failed ({ex.Message}). Retrying files individually...</color>");
+                    LogToConsole($"<color=yellow>Batch failed ({EscapeForTMP(ex.Message)}). Retrying files individually...</color>");
 
                     foreach (var singleFile in batch)
                     {
+                        token.ThrowIfCancellationRequested();
                         try
                         {
-                            await SvnRunner.RunAsync($"delete --force \"{singleFile}\"", root, false, token).ConfigureAwait(false);
+                            await SvnRunner.RunAsync($"delete --force \"{SVNShared.EscapeSvnArg(singleFile)}\"", root, false, token).ConfigureAwait(false);
                             processed++;
                         }
                         catch (OperationCanceledException)
@@ -250,10 +293,6 @@ namespace SVN.Core
                         }
                         catch (Exception singleEx)
                         {
-                            // === FIX 3: batch mógł się częściowo powieść — plik
-                            // już usunięty z indeksu. SVN zwraca "is not under
-                            // version control" / "does not exist" / E200009.
-                            // Traktujemy to jako sukces, nie jako błąd.
                             if (IsAlreadyRemovedError(singleEx.Message))
                             {
                                 processed++;
@@ -261,7 +300,7 @@ namespace SVN.Core
                             }
 
                             failed++;
-                            LogToConsole($"<color=#FFAA00>Failed to remove:</color> {singleFile} - {singleEx.Message}");
+                            LogToConsole($"<color=#FFAA00>Failed to remove:</color> {EscapeForTMP(singleFile)} - {EscapeForTMP(singleEx.Message)}");
                         }
                     }
                 }
@@ -273,7 +312,7 @@ namespace SVN.Core
                     }
                 }
 
-                LogToConsole($"  Progress: {processed}/{total} files removed.", false);
+                LogToConsole($"  Progress: {processed}/{total} files removed.", true);
             }
 
             if (failed > 0)
@@ -282,11 +321,6 @@ namespace SVN.Core
             return processed;
         }
 
-        /// <summary>
-        /// Detekcja błędu "plik już nie jest wersjonowany" — objaw częściowego
-        /// sukcesu batcha `svn delete --targets`. Odporny na locale: dopasowanie
-        /// po kodzie SVN (E200009) + angielskie komunikaty.
-        /// </summary>
         private static bool IsAlreadyRemovedError(string message)
         {
             if (string.IsNullOrEmpty(message)) return false;
@@ -297,26 +331,22 @@ namespace SVN.Core
                    message.IndexOf("W155010", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        private static string EscapeForTMP(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            if (s.IndexOf('<') < 0 && s.IndexOf('>') < 0) return s;
+            return s.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
+        }
+
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
 
-            Cancel();
-
             var localCts = Interlocked.Exchange(ref _cts, null);
             if (localCts != null)
-            {
-                // === FIX D2: delayed dispose CTS + opóźniony dispose semafora —
-                // operacja potrzebuje chwili od Cancel do dotarcia do finally,
-                // a Release na zlikwidowanym semaforze to ODE (ratowany catchem,
-                // ale po co).
-                _ = Task.Delay(1500).ContinueWith(_ =>
-                {
-                    try { localCts.Dispose(); } catch { }
-                    try { _operationLock.Dispose(); } catch { }
-                });
-            }
-            else
+                SVNShared.CancelAndDisposeLater(localCts);
+
+            if (Volatile.Read(ref _activeOperations) == 0)
             {
                 try { _operationLock.Dispose(); } catch { }
             }

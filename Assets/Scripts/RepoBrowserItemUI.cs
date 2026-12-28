@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using TMPro;
 using UnityEngine;
@@ -28,11 +31,13 @@ namespace SVN.Core
 
         private RepoNode _node;
         private SVNRepoBrowser _browser;
+        private int _isDestroyed;
 
         private static readonly Color DirNameColor = new(0f, 0.2f, 0.4f);
         private static readonly Color FileNameColor = new(0.7f, 0.85f, 1f);
 
-        private static readonly System.Collections.Generic.Dictionary<int, string> IndentCache = new();
+        private static readonly Dictionary<int, string> IndentCache = new();
+        private static readonly object IndentCacheLock = new();
 
         private UnityAction _onCopyUrlClick;
         private UnityAction _onCopyRelPathClick;
@@ -40,32 +45,60 @@ namespace SVN.Core
         private UnityAction _onExportClick;
         private UnityAction _onBlameClick;
         private UnityAction _onCheckoutFolderClick;
+        private UnityAction _onFoldClick;
 
         public RepoNode Node => _node;
 
         private void Awake()
         {
+            Volatile.Write(ref _isDestroyed, 0);
+
             _onCopyUrlClick = CopyUrlToClipboard;
             _onCopyRelPathClick = CopyRelativePath;
             _onLogClick = ShowLog;
             _onExportClick = OnExportClick;
             _onBlameClick = ShowBlame;
             _onCheckoutFolderClick = CheckoutFolderAction;
+            _onFoldClick = OnFoldClick;
 
-            // Domyślny stan = collapsed (żeby nie migało)
             if (foldArrowText != null)
             {
-                if (HasTriangleGlyph())
-                {
-                    foldArrowText.text = "▼";
-                    foldArrowText.rectTransform.localEulerAngles = new Vector3(0f, 0f, 90f);
-                }
-                else
-                {
-                    foldArrowText.text = ">";
-                    foldArrowText.rectTransform.localEulerAngles = Vector3.zero;
-                }
+                foldArrowText.text = "▼";
+                foldArrowText.rectTransform.localEulerAngles = new Vector3(0f, 0f, 90f);
             }
+        }
+
+        private void OnDisable()
+        {
+            RemoveAllListenersSafe();
+        }
+
+        private void OnDestroy()
+        {
+            Volatile.Write(ref _isDestroyed, 1);
+            RemoveAllListenersSafe();
+            _node = null;
+            _browser = null;
+        }
+
+        private void RemoveAllListenersSafe()
+        {
+            if (foldButton != null && _onFoldClick != null)
+                foldButton.onClick.RemoveListener(_onFoldClick);
+
+            RemoveButtonListener(copyPathBtn, _onCopyUrlClick);
+            RemoveButtonListener(copyRelPathBtn, _onCopyRelPathClick);
+            RemoveButtonListener(logBtn, _onLogClick);
+            RemoveButtonListener(exportBtn, _onExportClick);
+            RemoveButtonListener(checkoutFolderBtn, _onCheckoutFolderClick);
+            RemoveButtonListener(blameBtn, _onBlameClick);
+        }
+
+        private static void RemoveButtonListener(Button btn, UnityAction action)
+        {
+            if (btn == null || action == null) return;
+            try { btn.onClick.RemoveListener(action); }
+            catch { }
         }
 
         private bool HasTriangleGlyph()
@@ -79,6 +112,8 @@ namespace SVN.Core
         /// </summary>
         public void Initialize(RepoNode node, SVNRepoBrowser browser, bool isFiltering = false)
         {
+            if (Volatile.Read(ref _isDestroyed) == 1) return;
+
             _node = node;
             _browser = browser;
 
@@ -96,7 +131,7 @@ namespace SVN.Core
         {
             if (indentText == null || _node == null) return;
 
-            int depth = _node.Depth;
+            int depth = Math.Max(0, _node.Depth);
             float targetWidth = depth <= 0 ? 0f : depth * 30f;
             indentText.rectTransform.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, targetWidth);
 
@@ -106,14 +141,18 @@ namespace SVN.Core
                 return;
             }
 
-            if (!IndentCache.TryGetValue(depth, out string cachedIndent))
+            string cachedIndent;
+            lock (IndentCacheLock)
             {
-                var sb = new System.Text.StringBuilder(depth * 4);
-                for (int i = 0; i < depth; i++)
-                    sb.Append(i == depth - 1 ? "└─ " : " |  ");
+                if (!IndentCache.TryGetValue(depth, out cachedIndent))
+                {
+                    var sb = new StringBuilder(depth * 4);
+                    for (int i = 0; i < depth; i++)
+                        sb.Append(i == depth - 1 ? "└─ " : " |  ");
 
-                cachedIndent = sb.ToString();
-                IndentCache[depth] = cachedIndent;
+                    cachedIndent = sb.ToString();
+                    IndentCache[depth] = cachedIndent;
+                }
             }
 
             indentText.text = cachedIndent;
@@ -123,13 +162,15 @@ namespace SVN.Core
         {
             if (nameText == null || _node == null) return;
 
-            string metaData = "";
+            string safeName = SanitizeRichText(_node.Name);
+            string metaData = string.Empty;
             if (!string.IsNullOrEmpty(_node.LastChangedRev))
             {
-                metaData = $"  <color=#BBBBBB><size=12>[ r{_node.LastChangedRev} - {_node.LastChangedAuthor} ]</size></color>";
+                string safeAuthor = SanitizeRichText(_node.LastChangedAuthor);
+                metaData = $"  <color=#BBBBBB><size=12>[ r{_node.LastChangedRev} - {safeAuthor} ]</size></color>";
             }
 
-            string displayName = _node.Name + (_node.IsDirectory ? "/" : "");
+            string displayName = safeName + (_node.IsDirectory ? "/" : string.Empty);
             nameText.text = displayName + metaData;
 
             nameText.color = _node.IsDirectory ? DirNameColor : FileNameColor;
@@ -148,12 +189,13 @@ namespace SVN.Core
             }
 
             foldButton.gameObject.SetActive(true);
-            foldButton.onClick.RemoveAllListeners();
-            foldButton.onClick.AddListener(OnFoldClick);
+            foldButton.onClick.RemoveListener(_onFoldClick);
+            foldButton.onClick.AddListener(_onFoldClick);
         }
 
         private void OnFoldClick()
         {
+            if (Volatile.Read(ref _isDestroyed) == 1 || SVNLogBridge.IsShuttingDown) return;
             _browser?.ToggleNode(_node);
         }
 
@@ -185,69 +227,89 @@ namespace SVN.Core
 
         private void CopyRelativePath()
         {
+            if (Volatile.Read(ref _isDestroyed) == 1 || SVNLogBridge.IsShuttingDown) return;
             _browser?.CopyRelativePath(_node);
         }
 
         private void CheckoutFolderAction()
         {
+            if (Volatile.Read(ref _isDestroyed) == 1 || SVNLogBridge.IsShuttingDown) return;
             _browser?.CheckoutFolder(_node);
         }
 
-        private void ShowLog() => SVNManager.Instance?.GetModule<SVNLog>()?.ShowLogForPath(_node?.FullUrl);
-        private void ShowBlame() => SVNManager.Instance?.GetModule<SVNBlame>()?.ShowBlameInMainConsole(_node?.FullUrl);
+        private void ShowLog()
+        {
+            if (Volatile.Read(ref _isDestroyed) == 1 || SVNLogBridge.IsShuttingDown) return;
+            SVNManager.Instance?.GetModule<SVNLog>()?.ShowLogForPath(_node?.FullUrl);
+        }
+
+        private void ShowBlame()
+        {
+            if (Volatile.Read(ref _isDestroyed) == 1 || SVNLogBridge.IsShuttingDown) return;
+            SVNManager.Instance?.GetModule<SVNBlame>()?.ShowBlameInMainConsole(_node?.FullUrl);
+        }
 
         private void CopyUrlToClipboard()
         {
-            if (_node == null) return;
-            GUIUtility.systemCopyBuffer = _node.FullUrl;
+            if (Volatile.Read(ref _isDestroyed) == 1 || _node == null) return;
+            GUIUtility.systemCopyBuffer = _node.FullUrl ?? string.Empty;
         }
 
-        private void OnExportClick() => SafeFireAndForget(ExportItemAsync);
+        private void OnExportClick()
+        {
+            if (Volatile.Read(ref _isDestroyed) == 1 || SVNLogBridge.IsShuttingDown) return;
+            SafeFireAndForget(ExportItemAsync);
+        }
 
         private async Task ExportItemAsync()
         {
+            RepoNode targetNode = _node;
+            if (targetNode == null || string.IsNullOrWhiteSpace(targetNode.FullUrl)) return;
+
             try
             {
-                if (_node == null) return;
-
                 string workingDir = SVNManager.Instance?.WorkingDir;
                 if (string.IsNullOrWhiteSpace(workingDir))
                 {
-                    SVNLogBridge.LogError("[RepoBrowser] No working directory — load a project first.");
+                    LogErrorSafe("[RepoBrowser] No working directory — load a project first.");
                     return;
                 }
 
                 string cacheFolder = Path.Combine(SVNPrefs.TemporaryCachePath, "SVN_Exports");
-                if (!Directory.Exists(cacheFolder)) Directory.CreateDirectory(cacheFolder);
+                Directory.CreateDirectory(cacheFolder);
 
-                string safeName = _node.Name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+                string rawName = targetNode.Name ?? "export";
+                string safeName = rawName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
                     ? Guid.NewGuid().ToString("N").Substring(0, 8)
-                    : _node.Name;
+                    : rawName;
 
-                string tempPath = Path.Combine(cacheFolder,
+                string tempPath = Path.Combine(
+                    cacheFolder,
                     $"{safeName}_{DateTime.Now:HHmmss}_{Guid.NewGuid().ToString("N").Substring(0, 4)}");
 
-                string command = $"export \"{_node.FullUrl}\" \"{tempPath}\" --force";
+                string command = $"export \"{targetNode.FullUrl}\" \"{tempPath}\" --force";
 
-                SVNLogBridge.LogLine($"<color=yellow>[RepoBrowser]</color> Exporting {_node.Name}...");
+                LogLineSafe($"<color=yellow>[RepoBrowser]</color> Exporting {safeName}...");
 
-                await SvnRunner.RunAsync(command, workingDir);
+                await SvnRunner.RunAsync(command, workingDir).ConfigureAwait(true);
+
+                if (Volatile.Read(ref _isDestroyed) == 1 || SVNLogBridge.IsShuttingDown) return;
 
                 if (Directory.Exists(tempPath) || File.Exists(tempPath))
                 {
                     SVNManager.Instance?.GetModule<SVNExternal>()?.OpenInExplorerAndSelect(tempPath);
-                    SVNLogBridge.LogLine($"<color=green>[RepoBrowser]</color> Exported successfully to: {tempPath}");
+                    LogLineSafe($"<color=green>[RepoBrowser]</color> Exported successfully to: {tempPath}");
                 }
                 else
                 {
-                    SVNLogBridge.LogError("Failed to export item.");
+                    LogErrorSafe("Failed to export item.");
                 }
 
-                CleanupOldExports(cacheFolder);
+                _ = Task.Run(() => CleanupOldExports(cacheFolder));
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogError($"Export failed: {ex.Message}");
+                LogErrorSafe($"Export failed: {ex.Message}");
             }
         }
 
@@ -256,7 +318,9 @@ namespace SVN.Core
             try
             {
                 if (!Directory.Exists(cacheFolder)) return;
-                foreach (var entry in Directory.GetFileSystemEntries(cacheFolder))
+                DateTime cutoff = DateTime.UtcNow.AddHours(-24);
+
+                foreach (string entry in Directory.GetFileSystemEntries(cacheFolder))
                 {
                     try
                     {
@@ -264,7 +328,7 @@ namespace SVN.Core
                             ? Directory.GetLastWriteTimeUtc(entry)
                             : File.GetLastWriteTimeUtc(entry);
 
-                        if (writeTime < DateTime.UtcNow.AddHours(-24))
+                        if (writeTime < cutoff)
                         {
                             if (Directory.Exists(entry)) Directory.Delete(entry, true);
                             else File.Delete(entry);
@@ -293,12 +357,12 @@ namespace SVN.Core
             }
         }
 
-        private void SafeFireAndForget(Func<Task> operation) { _ = FireAndForget(operation); }
+        private void SafeFireAndForget(Func<Task> operation) => _ = FireAndForget(operation);
 
         private async Task FireAndForget(Func<Task> operation)
         {
-            try { await operation(); }
-            catch (Exception ex) { SVNLogBridge.LogError($"[RepoBrowserItem] {ex.Message}"); }
+            try { await operation().ConfigureAwait(true); }
+            catch (Exception ex) { LogErrorSafe($"[RepoBrowserItem] {ex.Message}"); }
         }
 
         private static void SetButtonActive(Button btn, bool active)
@@ -328,6 +392,24 @@ namespace SVN.Core
             {
                 Debug.LogWarning($"[RepoBrowser] SVNHoverHandler component is missing on button: {btn.name}", btn);
             }
+        }
+
+        private static string SanitizeRichText(string input)
+        {
+            if (string.IsNullOrEmpty(input)) return string.Empty;
+            return input.Replace("<", string.Empty).Replace(">", string.Empty);
+        }
+
+        private static void LogLineSafe(string message)
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
+            try { SVNLogBridge.LogLine(message); } catch { }
+        }
+
+        private static void LogErrorSafe(string message)
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
+            try { SVNLogBridge.LogError(message); } catch { }
         }
     }
 }

@@ -11,91 +11,170 @@ using SFB;
 
 namespace SVN.Core
 {
-    public class SVNDiff : SVNBase, IDisposable
+    public sealed class SVNDiff : SVNBase, IDisposable
     {
         private const int DiffTimeoutSeconds = 120;
         private const int MaxPreviewLines = 2500;
 
-        private static readonly Regex DiffSectionRegex = new Regex(@"@@ -(\d+),?\d* \+(\d+),?\d* @@", RegexOptions.Compiled);
+        // Paleta dobrana pod czytelność na szarym tle (np. #2B2F36 / #3A3F47 / #4A4F57)
+        private const string ColHeader = "#38BDF8";
+        private const string ColNum = "#F8FAFC";
+        private const string ColMutedText = "#E2E8F0";
+        private const string ColLegend = "#CBD5E1";
+        private const string ColSep = "#94A3B8";
+        private const string ColAdd = "#064E3B";
+        private const string ColRem = "#991B1B";
+        private const string ColWarn = "#FACC15";
+        private const string ColErr = "#FB7185";
 
+        private static readonly Regex DiffSectionRegex =
+            new(@"@@ -(\d+),?\d* \+(\d+),?\d* @@", RegexOptions.Compiled);
+
+        private readonly object _contextSync = new();
         private CancellationTokenSource _operationCts;
         private int _disposed;
         private string _lastSnapshotDiffWorkingFilePath;
         private bool _isSnapshotDiffContext;
 
-        public string LastSnapshotDiffWorkingFilePath => _lastSnapshotDiffWorkingFilePath;
-        public bool IsSnapshotDiffContext => _isSnapshotDiffContext;
+        public string LastSnapshotDiffWorkingFilePath
+        {
+            get { lock (_contextSync) { return _lastSnapshotDiffWorkingFilePath; } }
+        }
 
-        public SVNDiff(SVNUI ui, SVNManager manager) : base(ui, manager) { }
+        public bool IsSnapshotDiffContext
+        {
+            get { lock (_contextSync) { return _isSnapshotDiffContext; } }
+        }
+
+        public SVNDiff(SVNUI ui, SVNManager manager) : base(ui, manager)
+        {
+            if (!SVNLogBridge.IsShuttingDown)
+                UnityMainThreadDispatcher.EnsureExists();
+        }
 
         protected override TMP_Text GetConsole() => svnUI?.DiffConsoleText ?? svnUI?.CommitConsoleContent;
+
+        private bool IsInactive() => Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown;
+
+        private void PostToMainThreadSafe(Action action)
+        {
+            if (action == null || IsInactive()) return;
+
+            PostToMainThread(() =>
+            {
+                if (IsInactive()) return;
+                action();
+            });
+        }
+
+        private void ExchangeActiveCts(CancellationTokenSource next)
+        {
+            var prev = Interlocked.Exchange(ref _operationCts, next);
+            if (prev != null && !ReferenceEquals(prev, next))
+                SVNShared.CancelAndDisposeLater(prev);
+        }
+
+        private void ReleaseActiveCts(CancellationTokenSource cts)
+        {
+            if (cts == null) return;
+            if (Interlocked.CompareExchange(ref _operationCts, null, cts) == cts)
+                SVNShared.CancelAndDisposeLater(cts);
+        }
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
             SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _operationCts, null));
+            GC.SuppressFinalize(this);
         }
 
         public void CancelOperation()
         {
+            if (IsInactive()) return;
+
             try { Volatile.Read(ref _operationCts)?.Cancel(); }
             catch (ObjectDisposedException) { }
         }
 
         private bool TryEnterProcessing()
         {
-            if (Volatile.Read(ref _disposed) == 1) return false;
+            if (IsInactive()) return false;
             return TryStart();
         }
 
-        private void ExitProcessing() => End();
+        private void ExitProcessing()
+        {
+            try { End(); }
+            catch (Exception ex)
+            {
+                if (!SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogException(ex);
+            }
+        }
 
         private void LogBoth(string msg)
         {
+            if (SVNLogBridge.IsShuttingDown) return;
+
             SVNLogBridge.LogLine(msg);
             var console = svnUI?.DiffConsoleText ?? svnUI?.CommitConsoleContent;
             if (console != null)
                 SVNLogBridge.UpdateUIField(console, msg, "DIFF", true);
         }
 
-        private void PostLog(string msg) => PostToMainThread(() => LogBoth(msg));
+        private void PostLog(string msg) => PostToMainThreadSafe(() => LogBoth(msg));
 
         private void SafeFireAndForget(Func<Task> operation) => _ = FireAndForget(operation);
 
         private async Task FireAndForget(Func<Task> operation)
         {
+            if (operation == null || IsInactive()) return;
+
             try { await operation().ConfigureAwait(false); }
             catch (OperationCanceledException) { }
-            catch (Exception ex) { PostLog($"<color=#FFAA00>Unhandled:</color> {ex.Message}"); }
+            catch (Exception ex) { PostLog($"<color={ColWarn}>Unhandled:</color> {EscapeForTMP(ex.Message)}"); }
         }
 
         public void SetSnapshotDiffContext(string targetPath)
         {
-            _lastSnapshotDiffWorkingFilePath = targetPath ?? string.Empty;
-            _isSnapshotDiffContext = !string.IsNullOrWhiteSpace(_lastSnapshotDiffWorkingFilePath);
+            if (IsInactive()) return;
 
-            if (_isSnapshotDiffContext)
-                SetDiffTargetPath(_lastSnapshotDiffWorkingFilePath);
+            string normalized = targetPath ?? string.Empty;
+            bool hasContext = !string.IsNullOrWhiteSpace(normalized);
 
-            PostToMainThread(() => DiffPanel.GetOrFind()?.SyncSnapshotButtonState());
+            lock (_contextSync)
+            {
+                _lastSnapshotDiffWorkingFilePath = normalized;
+                _isSnapshotDiffContext = hasContext;
+            }
+
+            if (hasContext)
+                SetDiffTargetPath(normalized);
+
+            PostToMainThreadSafe(() => DiffPanel.GetOrFind()?.SyncSnapshotButtonState());
         }
 
         private void ClearSnapshotDiffContext()
         {
-            _isSnapshotDiffContext = false;
-            PostToMainThread(() => DiffPanel.GetOrFind()?.SyncSnapshotButtonState());
+            lock (_contextSync) { _isSnapshotDiffContext = false; }
+            PostToMainThreadSafe(() => DiffPanel.GetOrFind()?.SyncSnapshotButtonState());
         }
 
         public void ReturnToSnapshotsFromDiff()
         {
-            string targetPath = _lastSnapshotDiffWorkingFilePath;
+            if (IsInactive()) return;
+
+            string targetPath;
+            lock (_contextSync)
+            {
+                targetPath = _lastSnapshotDiffWorkingFilePath;
+                _isSnapshotDiffContext = false;
+            }
 
             if (string.IsNullOrWhiteSpace(targetPath))
                 targetPath = svnManager?.WorkingDir;
 
-            _isSnapshotDiffContext = false;
-
-            PostToMainThread(() =>
+            PostToMainThreadSafe(() =>
             {
                 var panelHandler = svnManager?.PanelHandler;
                 panelHandler?.Button_OpenSnapshot();
@@ -114,13 +193,9 @@ namespace SVN.Core
             });
         }
 
-        // === FIX (clear): czyści dedykowany panel diffa przed nowym runem.
-        // Nie dotyka LogText (główny log) — tylko DiffConsoleText i
-        // CommitConsoleContent, które są zarezerwowane na podgląd diffa.
-        // Bez tego kolejny diff appendował się do poprzedniego raportu.
         private void ClearDiffPanel()
         {
-            PostToMainThread(() =>
+            PostToMainThreadSafe(() =>
             {
                 try
                 {
@@ -136,48 +211,53 @@ namespace SVN.Core
 
         public void ExecuteDiff()
         {
+            if (IsInactive()) return;
             ClearSnapshotDiffContext();
             string relativePath = svnUI?.DiffTargetFileInput?.text?.Trim();
             string uiDiffToolPath = svnUI?.SettingsDiffToolPathInput?.text;
-            SafeFireAndForget(() => RunDiffAsync(relativePath, openExternal: true, uiDiffToolPath));
+            SafeFireAndForget(() => RunDiffAsync(relativePath, openExternal: true, uiDiffToolPath, CancellationToken.None));
         }
 
         public Task ShowDiff(string relativePath, CancellationToken token = default)
         {
+            if (IsInactive()) return Task.CompletedTask;
             ClearSnapshotDiffContext();
             if (!string.IsNullOrWhiteSpace(relativePath))
                 SetDiffTargetPath(relativePath);
 
             string uiDiffToolPath = svnUI?.SettingsDiffToolPathInput?.text;
-            return RunDiffAsync(relativePath, openExternal: true, uiDiffToolPath);
+            return RunDiffAsync(relativePath, openExternal: true, uiDiffToolPath, token);
         }
 
         public Task ShowPreviewInUnity(string relativePath)
         {
+            if (IsInactive()) return Task.CompletedTask;
             ClearSnapshotDiffContext();
-            return RunDiffAsync(relativePath, openExternal: false, uiDiffToolPath: null);
+            return RunDiffAsync(relativePath, openExternal: false, uiDiffToolPath: null, CancellationToken.None);
         }
 
         public void OpenExternalDiff(SvnTreeElement element)
         {
-            if (element == null) return;
+            if (element == null || IsInactive()) return;
             string pathSnapshot = element.FullPath;
             SafeFireAndForget(() => ShowDiff(pathSnapshot));
         }
 
         public void ExecuteDiffForElement(SvnTreeElement element)
         {
-            if (element == null) return;
+            if (element == null || IsInactive()) return;
             string pathSnapshot = element.FullPath;
             SafeFireAndForget(() => ShowPreviewInUnity(pathSnapshot));
         }
 
         public void Button_BrowseDiffFilePath()
         {
+            if (IsInactive()) return;
+
             string root = svnManager?.WorkingDir;
             if (string.IsNullOrEmpty(root))
             {
-                PostLog("<color=#FFAA00>Error:</color> Working Directory is not set!");
+                PostLog($"<color={ColWarn}>Error:</color> Working Directory is not set!");
                 return;
             }
 
@@ -193,98 +273,104 @@ namespace SVN.Core
             if (selectedPath.StartsWith(normalizedRoot + "/", StringComparison.OrdinalIgnoreCase))
                 selectedPath = selectedPath.Substring(normalizedRoot.Length + 1);
             else if (selectedPath.Equals(normalizedRoot, StringComparison.OrdinalIgnoreCase))
-                selectedPath = "";
+                selectedPath = string.Empty;
             else
-                PostLog("<color=yellow>Warning:</color> Selected file is outside of the Working Directory!");
+                PostLog($"<color={ColWarn}>Warning:</color> Selected file is outside of the Working Directory!");
 
-            PostToMainThread(() =>
+            PostToMainThreadSafe(() =>
             {
                 if (svnUI?.DiffTargetFileInput != null)
                 {
                     svnUI.DiffTargetFileInput.text = selectedPath;
-                    LogBoth($"<color=green>Diff:</color> Selected file: {selectedPath}");
+                    LogBoth($"<color={ColAdd}>Diff:</color> Selected file: {EscapeForTMP(selectedPath)}");
                 }
             });
         }
 
-        private async Task RunDiffAsync(string relativePath, bool openExternal, string uiDiffToolPath)
+        private async Task RunDiffAsync(
+            string relativePath,
+            bool openExternal,
+            string uiDiffToolPath,
+            CancellationToken externalToken)
         {
+            if (IsInactive()) return;
+
             if (!TryEnterProcessing())
             {
-                PostLog("<color=yellow>Diff already in progress – cancelling it. Try again in a moment.</color>");
+                PostLog($"<color={ColWarn}>Diff already in progress – cancelling it. Try again in a moment.</color>");
                 CancelOperation();
                 return;
             }
 
             var cts = new CancellationTokenSource(TimeSpan.FromSeconds(DiffTimeoutSeconds));
-            Interlocked.Exchange(ref _operationCts, cts);
+            ExchangeActiveCts(cts);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, externalToken);
 
             try
             {
                 if (string.IsNullOrWhiteSpace(relativePath))
                 {
-                    PostLog("<color=yellow>Please select or enter a file path first.</color>");
+                    PostLog($"<color={ColWarn}>Please select or enter a file path first.</color>");
                     return;
                 }
 
-                if (string.IsNullOrWhiteSpace(svnManager?.WorkingDir))
+                string root = svnManager?.WorkingDir;
+                if (string.IsNullOrWhiteSpace(root))
                 {
-                    PostLog("<color=#FFAA00>Error:</color> Working Directory is not set!");
+                    PostLog($"<color={ColWarn}>Error:</color> Working Directory is not set!");
                     return;
                 }
 
-                if (!SVNShared.TryGetRelativePath(svnManager.WorkingDir, relativePath, out string safePath))
+                if (!SVNShared.TryGetRelativePath(root, relativePath, out string safePath))
                 {
-                    PostLog("<color=#FFAA00>Error:</color> Invalid path or outside working directory.");
+                    PostLog($"<color={ColWarn}>Error:</color> Invalid path or outside working directory.");
                     return;
                 }
 
                 if (string.IsNullOrWhiteSpace(safePath))
                 {
-                    PostLog("<color=yellow>No file selected.</color>");
+                    PostLog($"<color={ColWarn}>No file selected.</color>");
                     return;
                 }
 
-                // === FIX (clear): panel czyszczony PO walidacji ścieżki, ale
-                // PRZED komunikatem "Comparing:". Dzięki temu błędne wywołania
-                // (pusta ścieżka, zła ścieżka) nie kasują poprzedniego raportu.
                 ClearDiffPanel();
 
                 await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
-                await ShowDiffInternal(safePath, openExternal, cts.Token, uiDiffToolPath).ConfigureAwait(false);
+                await ShowDiffInternal(safePath, openExternal, linkedCts.Token, uiDiffToolPath).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                PostLog("<color=#8B0000>Diff operation cancelled or timed out.</color>");
+                PostLog($"<color={ColErr}>Diff operation cancelled or timed out.</color>");
             }
             catch (Exception ex)
             {
-                PostLog($"<color=#FFAA00>Exception:</color> {ex.Message}");
+                PostLog($"<color={ColWarn}>Exception:</color> {EscapeForTMP(ex.Message)}");
             }
             finally
             {
-                Interlocked.CompareExchange(ref _operationCts, null, cts);
-                SVNShared.CancelAndDisposeLater(cts);
+                ReleaseActiveCts(cts);
                 ExitProcessing();
             }
         }
 
         private async Task ShowDiffInternal(
-    string safePath,
-    bool openExternal,
-    CancellationToken token,
-    string uiDiffToolPath)
+            string safePath,
+            bool openExternal,
+            CancellationToken token,
+            string uiDiffToolPath)
         {
-            string root = svnManager.WorkingDir;
+            string root = svnManager?.WorkingDir;
+            if (string.IsNullOrWhiteSpace(root)) return;
+
             string fullPath = Path.Combine(root, safePath);
 
             if (Directory.Exists(fullPath))
             {
-                PostLog("<color=yellow>Preview for directories is not supported. Select a file.</color>");
+                PostLog($"<color={ColWarn}>Preview for directories is not supported. Select a file.</color>");
                 return;
             }
 
-            PostLog($"Comparing: <color=green>{safePath}</color>...");
+            PostLog($"Comparing: <color={ColAdd}>{EscapeForTMP(safePath)}</color>...");
 
             string diffContent;
             try
@@ -302,17 +388,17 @@ namespace SVN.Core
 
             if (string.IsNullOrWhiteSpace(diffContent))
             {
-                PostLog("<color=white>No local changes detected.</color>");
+                PostLog($"<color={ColNum}>No local changes detected.</color>");
                 return;
             }
 
             if (diffContent.Contains("Cannot display: file marked as a binary type"))
             {
-                PostLog("<color=#8B0000>Binary File:</color> Opening Explorer...");
+                PostLog($"<color={ColErr}>Binary File:</color> Opening Explorer...");
                 string explorerPath = fullPath.Replace("/", "\\");
-                PostToMainThread(() => SVNShared.TryStartProcess(
+                PostToMainThreadSafe(() => SVNShared.TryStartProcess(
                     new ProcessStartInfo("explorer.exe", $"/select,\"{explorerPath}\"") { UseShellExecute = true },
-                    ex => LogBoth($"<color=#FFAA00>Explorer failed ({ex.GetType().Name}):</color> {ex.Message}")));
+                    ex => LogBoth($"<color={ColWarn}>Explorer failed ({ex.GetType().Name}):</color> {EscapeForTMP(ex.Message)}")));
                 return;
             }
 
@@ -327,7 +413,7 @@ namespace SVN.Core
             SVNShared.CleanupOldFiles(diffCacheDir, "svn_diff_full_*.diff", TimeSpan.FromHours(72));
 
             bool openedExternal = false;
-            if (openExternal)
+            if (openExternal && !IsInactive())
             {
                 string diffToolPath = ResolveDiffToolPath(uiDiffToolPath);
                 if (diffToolPath.Length > 0 && File.Exists(diffToolPath))
@@ -349,40 +435,41 @@ namespace SVN.Core
                                 : $"\"{tempBasePath}\" \"{workingCopyPath}\"";
 
                             var startedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                            PostToMainThread(() =>
+                            PostToMainThreadSafe(() =>
                             {
                                 bool ok = SVNShared.TryStartProcess(
                                     new ProcessStartInfo(diffToolPath, processArgs) { UseShellExecute = true },
-                                    ex => LogBoth($"<color=#FFAA00>Diff tool failed ({ex.GetType().Name}):</color> {ex.Message}"));
+                                    ex => LogBoth($"<color={ColWarn}>Diff tool failed ({ex.GetType().Name}):</color> {EscapeForTMP(ex.Message)}"));
                                 startedTcs.TrySetResult(ok);
                             });
                             openedExternal = await startedTcs.Task.ConfigureAwait(false);
                         }
                     }
+                    catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
                     {
-                        PostLog($"<color=#FFAA00>External tool error:</color> {ex.Message}");
+                        PostLog($"<color={ColWarn}>External tool error:</color> {EscapeForTMP(ex.Message)}");
                     }
                 }
 
-                if (!openedExternal)
+                if (!openedExternal && !IsInactive())
                 {
-                    PostToMainThread(() =>
+                    PostToMainThreadSafe(() =>
                     {
                         SVNShared.TryStartProcess(
                             new ProcessStartInfo(tempDiffPath) { UseShellExecute = true },
-                            ex => LogBoth($"<color=#8B0000>Could not open .diff file:</color> {ex.Message}"));
+                            ex => LogBoth($"<color={ColErr}>Could not open .diff file:</color> {EscapeForTMP(ex.Message)}"));
                     });
                 }
             }
 
-            string formatted = FormatDiffForUnity(diffContent, lines);
+            string formatted = FormatDiffForUnity(diffContent, lines, "DIFF SUMMARY", "Original file", "Modified file");
             string summaryLog =
-                $"<color=#00D0FF><b>Diff Summary:</b></color> " +
-                $"<color=#6AFF9E>+{added}</color> / <color=#800020>-{removed}</color> " +
-                $"| Full report: {tempDiffPath}";
+                $"<color={ColHeader}><b>Diff Summary:</b></color> " +
+                $"<color={ColAdd}>+{added}</color> / <color={ColRem}>-{removed}</color> " +
+                $"| Full report: {EscapeForTMP(tempDiffPath)}";
 
-            PostToMainThread(() => ApplyDiffTextToConsole(formatted, summaryLog));
+            PostToMainThreadSafe(() => ApplyDiffTextToConsole(formatted, summaryLog));
         }
 
         private string ResolveDiffToolPath(string uiSnapshot)
@@ -391,13 +478,18 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(path) && !string.IsNullOrWhiteSpace(uiSnapshot))
                 path = uiSnapshot;
             if (string.IsNullOrWhiteSpace(path))
-                path = SVNPrefs.GetString(SVNManager.KEY_DIFF_TOOL, "");
+                path = SVNPrefs.GetString(SVNManager.KEY_DIFF_TOOL, string.Empty);
 
             path = path?.Trim().Trim('"');
-            return path ?? "";
+            return path ?? string.Empty;
         }
 
-        private string FormatDiffForUnity(string rawDiff, string[] lines)
+        private string FormatDiffForUnity(
+            string rawDiff,
+            string[] lines,
+            string title = "DIFF SUMMARY",
+            string oldLabel = "Original file",
+            string newLabel = "Modified file")
         {
             var sb = new StringBuilder(Math.Max(512, rawDiff.Length));
             var propLines = new StringBuilder();
@@ -406,10 +498,8 @@ namespace SVN.Core
             bool inPropertyBlock = false;
             int added = 0, removed = 0, unchanged = 0;
             int propAdded = 0, propRemoved = 0;
-            string fileOld = "", fileNew = "";
+            string fileOld = string.Empty, fileNew = string.Empty;
 
-            const string colNum = "#FFFFFF", colRem = "#800020", colAdd = "#6AFF9E",
-                         colInfo = "#FFD800", colLegend = "#7A8A9E", colSep = "#4A5A6E";
             const int wNum = 8;
             const string monoStart = "<mspace=0.6em>", monoEnd = "</mspace>";
             const string sepText = "  │  ";
@@ -417,17 +507,17 @@ namespace SVN.Core
             string BuildPrefix(string oldText, string newText, string opText, string opColor)
             {
                 return monoStart
-                    + "<color=" + colNum + ">" + oldText.PadLeft(wNum) + "</color>"
-                    + "<color=" + colSep + ">" + sepText + "</color>"
-                    + "<color=" + colNum + ">" + newText.PadLeft(wNum) + "</color>"
-                    + "<color=" + colSep + ">" + sepText + "</color>"
+                    + "<color=" + ColNum + ">" + oldText.PadLeft(wNum) + "</color>"
+                    + "<color=" + ColSep + ">" + sepText + "</color>"
+                    + "<color=" + ColNum + ">" + newText.PadLeft(wNum) + "</color>"
+                    + "<color=" + ColSep + ">" + sepText + "</color>"
                     + "<color=" + opColor + ">" + opText.PadRight(3) + "</color>"
-                    + "<color=" + colSep + ">" + sepText + "</color>"
+                    + "<color=" + ColSep + ">" + sepText + "</color>"
                     + monoEnd;
             }
 
-            string columnLegend = BuildPrefix("OLD", "NEW", "OP", colLegend)
-                + $"<color={colLegend}>CONTENT</color>";
+            string columnLegend = BuildPrefix("OLD", "NEW", "OP", ColLegend)
+                + $"<color={ColLegend}>CONTENT</color>";
 
             foreach (string raw in lines)
             {
@@ -438,7 +528,7 @@ namespace SVN.Core
                     if (raw.StartsWith("Property changes on:"))
                     {
                         inPropertyBlock = true;
-                        propLines.AppendLine($"<color={colInfo}>{EscapeForTMP(raw)}</color>");
+                        propLines.AppendLine($"<color={ColWarn}>{EscapeForTMP(raw)}</color>");
                         continue;
                     }
                 }
@@ -453,7 +543,7 @@ namespace SVN.Core
                         newLine = int.Parse(match.Groups[2].Value);
                         hasSection = true;
                     }
-                    sb.AppendLine($"\n<color={colInfo}>──────── SECTION (line {newLine}) ────────</color>");
+                    sb.AppendLine($"\n<color={ColWarn}>──────── SECTION (line {newLine}) ────────</color>");
                     continue;
                 }
 
@@ -462,34 +552,34 @@ namespace SVN.Core
                     if (raw.StartsWith("Deleted: "))
                     {
                         propRemoved++;
-                        propLines.AppendLine($"- <color={colRem}>{EscapeForTMP(raw)}</color>");
+                        propLines.AppendLine($"- <color={ColRem}>{EscapeForTMP(raw)}</color>");
                     }
                     else if (raw.StartsWith("Added: "))
                     {
                         propAdded++;
-                        propLines.AppendLine($"+ <color={colAdd}>{EscapeForTMP(raw)}</color>");
+                        propLines.AppendLine($"+ <color={ColAdd}>{EscapeForTMP(raw)}</color>");
                     }
                     else if (raw.StartsWith("Modified: "))
                     {
                         propAdded++;
                         propRemoved++;
-                        propLines.AppendLine($"~ <color={colInfo}>{EscapeForTMP(raw)}</color>");
+                        propLines.AppendLine($"~ <color={ColWarn}>{EscapeForTMP(raw)}</color>");
                     }
                     else if (raw.StartsWith(@"\ No newline"))
                     {
-                        propLines.AppendLine($"  <color={colLegend}>{EscapeForTMP(raw)}</color>");
+                        propLines.AppendLine($"  <color={ColLegend}>{EscapeForTMP(raw)}</color>");
                     }
                     else if (!string.IsNullOrWhiteSpace(raw) && !raw.StartsWith("___"))
                     {
-                        propLines.AppendLine($"  <color={colLegend}>{EscapeForTMP(raw)}</color>");
+                        propLines.AppendLine($"  <color={ColLegend}>{EscapeForTMP(raw)}</color>");
                     }
                     continue;
                 }
 
                 if (raw.StartsWith("\\"))
                 {
-                    sb.Append(BuildPrefix("", "", "", colInfo))
-                      .Append("<color=").Append(colInfo).Append(">\\ No newline at end of file</color>")
+                    sb.Append(BuildPrefix("", "", "", ColWarn))
+                      .Append("<color=").Append(ColWarn).Append(">\\ No newline at end of file</color>")
                       .AppendLine();
                     continue;
                 }
@@ -501,44 +591,46 @@ namespace SVN.Core
                 if (raw.StartsWith("-"))
                 {
                     removed++;
-                    sb.Append(BuildPrefix(oldLine.ToString(), "", "-", colRem))
-                      .Append("<color=").Append(colRem).Append('>')
-                      .Append(line.Length > 1 ? line.Substring(1) : "")
+                    sb.Append(BuildPrefix(oldLine.ToString(), "", "-", ColRem))
+                      .Append("<color=").Append(ColRem).Append('>')
+                      .Append(line.Length > 1 ? line.Substring(1) : string.Empty)
                       .AppendLine("</color>");
                     oldLine++;
                 }
                 else if (raw.StartsWith("+"))
                 {
                     added++;
-                    sb.Append(BuildPrefix("", newLine.ToString(), "+", colAdd))
-                      .Append("<color=").Append(colAdd).Append('>')
-                      .Append(line.Length > 1 ? line.Substring(1) : "")
+                    sb.Append(BuildPrefix("", newLine.ToString(), "+", ColAdd))
+                      .Append("<color=").Append(ColAdd).Append('>')
+                      .Append(line.Length > 1 ? line.Substring(1) : string.Empty)
                       .AppendLine("</color>");
                     newLine++;
                 }
                 else
                 {
                     unchanged++;
-                    sb.Append(BuildPrefix(oldLine.ToString(), newLine.ToString(), "", colNum))
-                      .AppendLine(line.Length > 1 ? line.Substring(1) : "");
+                    sb.Append(BuildPrefix(oldLine.ToString(), newLine.ToString(), "", ColNum))
+                      .Append("<color=").Append(ColMutedText).Append('>')
+                      .Append(line.Length > 1 ? line.Substring(1) : string.Empty)
+                      .AppendLine("</color>");
                     oldLine++;
                     newLine++;
                 }
             }
 
             var header = new StringBuilder(512);
-            header.AppendLine("<color=#00D0FF><b>DIFF SUMMARY</b></color>")
-                .AppendLine("<color=#DDDDDD>Original file:</color> " + EscapeForTMP(fileOld))
-                .AppendLine("<color=#DDDDDD>Modified file:</color> " + EscapeForTMP(fileNew))
+            header.AppendLine($"<color={ColHeader}><b>{EscapeForTMP(title)}</b></color>")
+                .AppendLine($"<color={ColLegend}>{EscapeForTMP(oldLabel)}:</color> <color={ColNum}>{EscapeForTMP(fileOld)}</color>")
+                .AppendLine($"<color={ColLegend}>{EscapeForTMP(newLabel)}:</color> <color={ColNum}>{EscapeForTMP(fileNew)}</color>")
                 .AppendLine()
-                .AppendLine("<color=#6AFF9E>Added lines:</color> " + added)
-                .AppendLine("<color=#800020>Removed lines:</color> " + removed)
-                .AppendLine("<color=#FFFFFF>Unchanged lines:</color> " + unchanged)
-                .AppendLine("<color=#FFD800>Property changes:</color> +" + propAdded + " / -" + propRemoved)
-                .AppendLine("<color=#FFD800>Total changes:</color> " + (added + removed + propAdded + propRemoved))
-                .AppendLine("\n────────────────────────────────────────")
+                .AppendLine($"<color={ColAdd}>Added lines:</color> <color={ColNum}>{added}</color>")
+                .AppendLine($"<color={ColRem}>Removed lines:</color> <color={ColNum}>{removed}</color>")
+                .AppendLine($"<color={ColMutedText}>Unchanged lines:</color> <color={ColNum}>{unchanged}</color>")
+                .AppendLine($"<color={ColWarn}>Property changes:</color> <color={ColAdd}>+{propAdded}</color> / <color={ColRem}>-{propRemoved}</color>")
+                .AppendLine($"<color={ColWarn}>Total changes:</color> <color={ColNum}>{added + removed + propAdded + propRemoved}</color>")
+                .AppendLine($"<color={ColSep}>────────────────────────────────────────</color>")
                 .AppendLine(columnLegend)
-                .AppendLine("────────────────────────────────────────\n");
+                .AppendLine($"<color={ColSep}>────────────────────────────────────────</color>\n");
 
             string body = propLines.Length > 0
                 ? propLines.ToString() + "\n" + sb.ToString()
@@ -549,9 +641,9 @@ namespace SVN.Core
 
         public void SetDiffTargetPath(string path)
         {
-            if (path == null) return;
+            if (path == null || IsInactive()) return;
 
-            PostToMainThread(() =>
+            PostToMainThreadSafe(() =>
             {
                 try
                 {
@@ -716,7 +808,7 @@ namespace SVN.Core
                     if (raw.StartsWith("Deleted: ")) op = "-";
                     else if (raw.StartsWith("Added: ")) op = "+";
                     else if (raw.StartsWith("Modified: ")) op = "~";
-                    else if (raw.StartsWith("Added: ") || raw.StartsWith("##")) op = "+";
+                    else if (raw.StartsWith("##")) op = "+";
                     else if (raw.StartsWith("# -")) op = "-";
 
                     string pOld = propRow.ToString().PadLeft(7);
@@ -825,26 +917,33 @@ namespace SVN.Core
 
         private static string EscapeForTMP(string s)
         {
-            if (string.IsNullOrEmpty(s)) return s ?? "";
+            if (string.IsNullOrEmpty(s)) return s ?? string.Empty;
             if (s.IndexOf('<') < 0 && s.IndexOf('>') < 0) return s;
             return s.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
         }
 
-        public Task ShowFileDiffAsync(string snapshotPath, string targetPath, string createdAtIso, bool openExternal = true)
+        public Task ShowFileDiffAsync(
+            string snapshotPath,
+            string targetPath,
+            string createdAtIso,
+            bool openExternal = true,
+            CancellationToken cancellationToken = default)
         {
+            if (IsInactive()) return Task.CompletedTask;
             string displayPath = !string.IsNullOrWhiteSpace(targetPath) ? targetPath : snapshotPath;
             if (!string.IsNullOrWhiteSpace(displayPath))
                 SetDiffTargetPath(displayPath);
 
-            return RunFileDiffAsync(snapshotPath, targetPath, createdAtIso, openExternal);
+            return RunFileDiffAsync(snapshotPath, targetPath, createdAtIso, openExternal, cancellationToken);
         }
 
         public Task ShowRevisionRangeDiffAsync(
-    string relativePath,
-    string fromRevision,
-    string toRevision,
-    bool openExternal = false)
+            string relativePath,
+            string fromRevision,
+            string toRevision,
+            bool openExternal = false)
         {
+            if (IsInactive()) return Task.CompletedTask;
             if (!string.IsNullOrWhiteSpace(relativePath))
                 SetDiffTargetPath(relativePath);
 
@@ -853,21 +952,23 @@ namespace SVN.Core
         }
 
         private async Task RunRevisionRangeDiffAsync(
-    string relativePath,
-    string fromRevision,
-    string toRevision,
-    bool openExternal,
-    string uiDiffToolPath)
+            string relativePath,
+            string fromRevision,
+            string toRevision,
+            bool openExternal,
+            string uiDiffToolPath)
         {
+            if (IsInactive()) return;
+
             if (!TryEnterProcessing())
             {
-                PostLog("<color=yellow>Diff already in progress – cancelling it. Try again in a moment.</color>");
+                PostLog($"<color={ColWarn}>Diff already in progress – cancelling it. Try again in a moment.</color>");
                 CancelOperation();
                 return;
             }
 
             var cts = new CancellationTokenSource(TimeSpan.FromSeconds(DiffTimeoutSeconds));
-            Interlocked.Exchange(ref _operationCts, cts);
+            ExchangeActiveCts(cts);
             string revisionRange = BuildRevisionRange(fromRevision, toRevision);
             string safePath = relativePath ?? string.Empty;
 
@@ -876,19 +977,19 @@ namespace SVN.Core
                 string root = svnManager?.WorkingDir;
                 if (string.IsNullOrWhiteSpace(root))
                 {
-                    PostLog("<color=#FFAA00>Error:</color> Working Directory is not set!");
+                    PostLog($"<color={ColWarn}>Error:</color> Working Directory is not set!");
                     return;
                 }
 
                 if (string.IsNullOrWhiteSpace(relativePath))
                 {
-                    PostLog("<color=yellow>Please select or enter a file path first.</color>");
+                    PostLog($"<color={ColWarn}>Please select or enter a file path first.</color>");
                     return;
                 }
 
                 if (!SVNShared.TryGetRelativePath(root, relativePath, out safePath) || string.IsNullOrWhiteSpace(safePath))
                 {
-                    PostLog("<color=#FFAA00>Error:</color> Invalid path or outside working directory.");
+                    PostLog($"<color={ColWarn}>Error:</color> Invalid path or outside working directory.");
                     return;
                 }
 
@@ -910,7 +1011,7 @@ namespace SVN.Core
 
                 if (string.IsNullOrWhiteSpace(diffContent))
                 {
-                    PostLog($"<color=white>No changes in range {EscapeForTMP(revisionRange)} for '{EscapeForTMP(safePath)}'.</color>");
+                    PostLog($"<color={ColNum}>No changes in range {EscapeForTMP(revisionRange)} for '{EscapeForTMP(safePath)}'.</color>");
                     return;
                 }
 
@@ -924,28 +1025,28 @@ namespace SVN.Core
                 await File.WriteAllTextAsync(tempDiffPath, enrichedContent, Encoding.UTF8, cts.Token).ConfigureAwait(false);
                 SVNShared.CleanupOldFiles(diffCacheDir, "svn_diff_rev_*.diff", TimeSpan.FromHours(72));
 
-                if (openExternal)
+                if (openExternal && !IsInactive())
                 {
                     string diffToolPath = ResolveDiffToolPath(uiDiffToolPath);
                     string targetToOpen = diffToolPath.Length > 0 && File.Exists(diffToolPath) ? diffToolPath : tempDiffPath;
                     string args = targetToOpen == diffToolPath ? $"\"{tempDiffPath}\"" : string.Empty;
 
-                    PostToMainThread(() => SVNShared.TryStartProcess(
+                    PostToMainThreadSafe(() => SVNShared.TryStartProcess(
                         new ProcessStartInfo(targetToOpen, args) { UseShellExecute = true },
-                        ex => LogBoth($"<color=#FFAA00>Diff tool failed:</color> {ex.Message}")));
+                        ex => LogBoth($"<color={ColWarn}>Diff tool failed:</color> {EscapeForTMP(ex.Message)}")));
                 }
 
-                string formatted = FormatDiffForUnity(diffContent, lines);
+                string formatted = FormatDiffForUnity(diffContent, lines, $"DIFF RANGE ({revisionRange})", "From rev", "To rev");
                 string summaryLog =
-                    $"<color=#00D0FF><b>Diff Range ({EscapeForTMP(revisionRange)}):</b></color> " +
-                    $"<color=#6AFF9E>+{added}</color> / <color=#800020>-{removed}</color> " +
-                    $"| Full report: {tempDiffPath}";
+                    $"<color={ColHeader}><b>Diff Range ({EscapeForTMP(revisionRange)}):</b></color> " +
+                    $"<color={ColAdd}>+{added}</color> / <color={ColRem}>-{removed}</color> " +
+                    $"| Full report: {EscapeForTMP(tempDiffPath)}";
 
-                PostToMainThread(() => ApplyDiffTextToConsole(formatted, summaryLog));
+                PostToMainThreadSafe(() => ApplyDiffTextToConsole(formatted, summaryLog));
             }
             catch (OperationCanceledException)
             {
-                PostLog("<color=#8B0000>Diff operation cancelled or timed out.</color>");
+                PostLog($"<color={ColErr}>Diff operation cancelled or timed out.</color>");
             }
             catch (Exception ex)
             {
@@ -953,8 +1054,7 @@ namespace SVN.Core
             }
             finally
             {
-                Interlocked.CompareExchange(ref _operationCts, null, cts);
-                SVNShared.CancelAndDisposeLater(cts);
+                ReleaseActiveCts(cts);
                 ExitProcessing();
             }
         }
@@ -973,30 +1073,10 @@ namespace SVN.Core
             return $"{from}:{to}";
         }
 
-        private async Task<long?> TryGetPreviousFileRevisionAsync(
-            string safePath,
-            long targetRev,
-            CancellationToken token)
-        {
-            string escaped = SVNShared.EscapeSvnArg(safePath);
-            string logOut = await SvnRunner.RunAsync(
-                $"log -l 2 -r {targetRev}:1 \"{escaped}\"@{targetRev}",
-                svnManager.WorkingDir,
-                false,
-                token).ConfigureAwait(false);
-
-            if (string.IsNullOrWhiteSpace(logOut))
-                return null;
-
-            var matches = Regex.Matches(logOut, @"(?m)^r(\d+)\s+\|");
-            if (matches.Count >= 2 && long.TryParse(matches[1].Groups[1].Value, out long prev))
-                return prev;
-
-            return null;
-        }
-
         private void OpenDiffPanelAfterSuccess()
         {
+            if (IsInactive()) return;
+
             var handler = svnManager?.PanelHandler ?? SVNManager.Instance?.PanelHandler;
             if (handler != null)
             {
@@ -1010,29 +1090,32 @@ namespace SVN.Core
         }
 
         private async Task RunFileDiffAsync(
-    string baseFilePath,
-    string workingFilePath,
-    string baseLabel,
-    bool openExternal)
+            string baseFilePath,
+            string workingFilePath,
+            string baseLabel,
+            bool openExternal,
+            CancellationToken cancellationToken)
         {
+            if (IsInactive()) return;
+
             if (!string.IsNullOrWhiteSpace(workingFilePath))
                 SetSnapshotDiffContext(workingFilePath);
 
             if (string.IsNullOrWhiteSpace(baseFilePath) || !File.Exists(baseFilePath))
             {
-                PostLog("<color=#FFAA00>Diff error:</color> Snapshot file not found.");
+                PostLog($"<color={ColWarn}>Diff error:</color> Snapshot file not found.");
                 return;
             }
 
             if (string.IsNullOrWhiteSpace(workingFilePath) || !File.Exists(workingFilePath))
             {
-                PostLog("<color=#FFAA00>Diff error:</color> Working file not found.");
+                PostLog($"<color={ColWarn}>Diff error:</color> Working file not found.");
                 return;
             }
 
             if (IsLikelyBinaryFile(baseFilePath) || IsLikelyBinaryFile(workingFilePath))
             {
-                PostLog("<color=#8B0000>Binary File:</color> Snapshot diff is only supported for text files.");
+                PostLog($"<color={ColErr}>Binary File:</color> Snapshot diff is only supported for text files.");
                 return;
             }
 
@@ -1042,11 +1125,17 @@ namespace SVN.Core
             string ext = Path.GetExtension(workingFilePath);
             string diffCacheDir = GetDiffCacheDirectory();
             string tempDir = Path.Combine(diffCacheDir, "SnapshotDiff");
-            Directory.CreateDirectory(tempDir);
-
             string baseNameNoExt = Path.GetFileNameWithoutExtension(fileName);
             string tempBasePath = Path.Combine(tempDir, $"snap_{Guid.NewGuid():N}_{baseNameNoExt}{ext}");
-            File.Copy(baseFilePath, tempBasePath, overwrite: true);
+
+            await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Directory.CreateDirectory(tempDir);
+                File.Copy(baseFilePath, tempBasePath, overwrite: true);
+            }, cancellationToken).ConfigureAwait(false);
+
+            if (IsInactive()) return;
 
             string diffToolPath = ResolveDiffToolPath(svnUI?.SettingsDiffToolPathInput?.text);
 
@@ -1062,7 +1151,7 @@ namespace SVN.Core
 
                 var startedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-                PostToMainThread(() =>
+                PostToMainThreadSafe(() =>
                 {
                     bool ok = SVNShared.TryStartProcess(new ProcessStartInfo
                     {
@@ -1070,10 +1159,10 @@ namespace SVN.Core
                         Arguments = processArgs,
                         UseShellExecute = true
                     },
-                    ex => LogBoth($"<color=#FFAA00>Diff tool failed ({ex.GetType().Name}):</color> {ex.Message}"));
+                    ex => LogBoth($"<color={ColWarn}>Diff tool failed ({ex.GetType().Name}):</color> {EscapeForTMP(ex.Message)}"));
 
                     if (ok)
-                        LogBoth($"<color=green>[Snapshot Diff] Opened in external tool:</color> {fileName}");
+                        LogBoth($"<color={ColAdd}>[Snapshot Diff] Opened in external tool:</color> {EscapeForTMP(fileName)}");
 
                     startedTcs.TrySetResult(ok);
                 });
@@ -1083,18 +1172,18 @@ namespace SVN.Core
 
                 if (started)
                 {
-                    PostToMainThread(OpenDiffPanelAfterSuccess);
+                    PostToMainThreadSafe(OpenDiffPanelAfterSuccess);
                     return;
                 }
             }
 
-            string[] baseLines = await File.ReadAllLinesAsync(tempBasePath, Encoding.UTF8).ConfigureAwait(false);
-            string[] workLines = await File.ReadAllLinesAsync(workingFilePath, Encoding.UTF8).ConfigureAwait(false);
+            string[] baseLines = await File.ReadAllLinesAsync(tempBasePath, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+            string[] workLines = await File.ReadAllLinesAsync(workingFilePath, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
 
             var sb = new StringBuilder(Math.Max(512, (baseLines.Length + workLines.Length) * 32));
-            sb.AppendLine("<color=#00D0FF><b>SNAPSHOT DIFF PREVIEW</b></color>");
-            sb.AppendLine($"<color=#DDDDDD>Snapshot ({EscapeForTMP(baseLabel)}):</color> {baseLines.Length} lines");
-            sb.AppendLine($"<color=#DDDDDD>Working file:</color> {workLines.Length} lines");
+            sb.AppendLine($"<color={ColHeader}><b>SNAPSHOT DIFF PREVIEW</b></color>");
+            sb.AppendLine($"<color={ColLegend}>Snapshot ({EscapeForTMP(baseLabel)}):</color> <color={ColNum}>{baseLines.Length} lines</color>");
+            sb.AppendLine($"<color={ColLegend}>Working file:</color> <color={ColNum}>{workLines.Length} lines</color>");
             sb.AppendLine();
 
             int maxLines = Math.Max(baseLines.Length, workLines.Length);
@@ -1108,39 +1197,39 @@ namespace SVN.Core
 
                 if (b == w)
                 {
-                    sb.AppendLine($"  {EscapeForTMP(w ?? string.Empty)}");
+                    sb.AppendLine($"  <color={ColMutedText}>{EscapeForTMP(w ?? string.Empty)}</color>");
                 }
                 else
                 {
                     if (b != null)
                     {
                         removed++;
-                        sb.AppendLine($"<color=#800020>- {EscapeForTMP(b)}</color>");
+                        sb.AppendLine($"<color={ColRem}>- {EscapeForTMP(b)}</color>");
                     }
                     if (w != null)
                     {
                         added++;
-                        sb.AppendLine($"<color=#6AFF9E>+ {EscapeForTMP(w)}</color>");
+                        sb.AppendLine($"<color={ColAdd}>+ {EscapeForTMP(w)}</color>");
                     }
                 }
             }
 
             if (maxLines > previewLimit)
-                sb.AppendLine($"\n<color=#FFD800>... truncated after {previewLimit} lines (total {maxLines}) ...</color>");
+                sb.AppendLine($"\n<color={ColWarn}>... truncated after {previewLimit} lines (total {maxLines}) ...</color>");
 
             string formatted = sb.ToString();
             string summaryLog =
-                $"<color=#00D0FF><b>Snapshot Diff:</b></color> " +
-                $"<color=#6AFF9E>+{added}</color> / <color=#800020>-{removed}</color> | {fileName}";
+                $"<color={ColHeader}><b>Snapshot Diff:</b></color> " +
+                $"<color={ColAdd}>+{added}</color> / <color={ColRem}>-{removed}</color> | {EscapeForTMP(fileName)}";
 
-            PostToMainThread(() => ApplyDiffTextToConsole(formatted, summaryLog));
+            PostToMainThreadSafe(() => ApplyDiffTextToConsole(formatted, summaryLog));
         }
 
         private static bool IsLikelyBinaryFile(string path)
         {
             try
             {
-                using var fs = File.OpenRead(path);
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                 int toRead = (int)Math.Min(fs.Length, 4096);
                 byte[] buf = new byte[toRead];
                 int read = fs.Read(buf, 0, toRead);
@@ -1166,38 +1255,38 @@ namespace SVN.Core
             {
                 string revPart = string.IsNullOrWhiteSpace(revisionHint) ? "the requested revision" : $"revision {revisionHint}";
                 string filePart = string.IsNullOrWhiteSpace(filePath) ? "this file" : $"'{filePath}'";
-                return $"<color=#FFAA00>Revision mismatch:</color> {filePart} did not exist in {revPart} (check SVN Log for when it was added or moved).";
+                return $"<color={ColWarn}>Revision mismatch:</color> {EscapeForTMP(filePart)} did not exist in {EscapeForTMP(revPart)} (check SVN Log for when it was added or moved).";
             }
 
             if (msg.IndexOf("E170000", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 msg.IndexOf("does not exist", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 string filePart = string.IsNullOrWhiteSpace(filePath) ? "Path" : $"'{filePath}'";
-                return $"<color=#FFAA00>Path not found:</color> {filePart} does not exist at this URL or revision.";
+                return $"<color={ColWarn}>Path not found:</color> {EscapeForTMP(filePart)} does not exist at this URL or revision.";
             }
 
             if (msg.IndexOf("E210002", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 msg.IndexOf("Unable to connect", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 msg.IndexOf("Network is unreachable", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                return "<color=#FF4444>Connection error:</color> Could not reach the SVN server. Check SSH/VPN and repository URL.";
+                return $"<color={ColErr}>Connection error:</color> Could not reach the SVN server. Check SSH/VPN and repository URL.";
             }
 
             if (msg.IndexOf("Permission denied", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 msg.IndexOf("authorization failed", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 msg.IndexOf("E170001", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                return "<color=#FF4444>Auth error:</color> SVN rejected credentials or SSH key.";
+                return $"<color={ColErr}>Auth error:</color> SVN rejected credentials or SSH key.";
             }
 
-            return $"<color=#FF4444>SVN Error:</color> {EscapeForTMP(msg)}";
+            return $"<color={ColErr}>SVN Error:</color> {EscapeForTMP(msg)}";
         }
 
         private void ReportDiffError(string rawMessage, string filePath, string revisionHint = null)
         {
             string friendly = FormatFriendlySvnError(rawMessage, filePath, revisionHint);
 
-            PostToMainThread(() =>
+            PostToMainThreadSafe(() =>
             {
                 LogBoth(friendly);
 
@@ -1234,6 +1323,8 @@ namespace SVN.Core
 
         private void ApplyDiffTextToConsole(string formatted, string summaryLogLine)
         {
+            if (IsInactive()) return;
+
             var targetField = svnUI?.DiffConsoleText ?? svnUI?.CommitConsoleContent ?? svnUI?.LogText;
             if (targetField != null)
             {
@@ -1256,10 +1347,145 @@ namespace SVN.Core
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(summaryLogLine))
+            if (!string.IsNullOrWhiteSpace(summaryLogLine) && !SVNLogBridge.IsShuttingDown)
                 SVNLogBridge.LogLine(summaryLogLine);
 
             OpenDiffPanelAfterSuccess();
+        }
+
+        public async Task ShowDiffAgainstHeadAsync(
+            string relativePath,
+            CancellationToken cancellationToken = default)
+        {
+            if (IsInactive()) return;
+
+            if (!TryEnterProcessing())
+            {
+                PostLog($"<color={ColWarn}>Diff already in progress – cancelling it. Try again in a moment.</color>");
+                CancelOperation();
+                return;
+            }
+
+            var cts = new CancellationTokenSource(TimeSpan.FromSeconds(DiffTimeoutSeconds));
+            ExchangeActiveCts(cts);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, cancellationToken);
+
+            try
+            {
+                string root = svnManager?.WorkingDir;
+                if (string.IsNullOrWhiteSpace(root))
+                {
+                    PostLog($"<color={ColWarn}>[Diff HEAD] Working Directory is not set!</color>");
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(relativePath) ||
+                    !SVNShared.TryGetRelativePath(root, relativePath, out string safePath) ||
+                    string.IsNullOrWhiteSpace(safePath))
+                {
+                    PostLog($"<color={ColWarn}>[Diff HEAD] Invalid path or outside working directory.</color>");
+                    return;
+                }
+
+                ClearSnapshotDiffContext();
+                SetDiffTargetPath(safePath);
+                ClearDiffPanel();
+
+                string loadingText = $"<color={ColHeader}>Loading SVN diff vs HEAD...</color> <color={ColNum}>{EscapeForTMP(safePath)}</color>";
+                PostToMainThreadSafe(() =>
+                {
+                    var diffConsole = svnUI?.DiffConsoleText;
+                    if (diffConsole != null)
+                    {
+                        if (diffConsole is TextMeshProUGUI tmpUGUI)
+                            SVNLogBridge.UpdateUIField(tmpUGUI, loadingText, "DIFF_HEAD", false);
+                        else
+                            diffConsole.text = loadingText;
+
+                        diffConsole.ForceMeshUpdate(true, true);
+                    }
+                    OpenDiffPanelAfterSuccess();
+                });
+
+                string escaped = SVNShared.EscapeSvnArg(safePath);
+
+                string diffOutput;
+                try
+                {
+                    diffOutput = await SvnRunner.RunAsync(
+                        $"diff -r HEAD \"{escaped}\"", root, false, linkedCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    string msg = ex.Message ?? string.Empty;
+                    bool unversioned =
+                        msg.IndexOf("is not under version control", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        msg.IndexOf("W155010", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        msg.IndexOf("W200005", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                    if (unversioned)
+                        PostToMainThreadSafe(() => WriteDiffConsoleWarning(safePath, "Not under version control (unversioned file)."));
+                    else
+                        ReportDiffError(msg, safePath, "HEAD");
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(diffOutput))
+                {
+                    string emptyReport =
+                        $"<color={ColHeader}><b>DIFF vs HEAD</b></color>\n" +
+                        $"<color={ColLegend}>File:</color> <color={ColNum}>{EscapeForTMP(safePath)}</color>\n\n" +
+                        $"<color={ColLegend}>No differences against HEAD (or binary file without unified diff).</color>";
+
+                    string summaryEmpty = $"<color={ColHeader}><b>Diff vs HEAD:</b></color> no changes for {EscapeForTMP(safePath)}";
+                    PostToMainThreadSafe(() => ApplyDiffTextToConsole(emptyReport, summaryEmpty));
+                    return;
+                }
+
+                if (diffOutput.Contains("Cannot display: file marked as a binary type"))
+                {
+                    string binReport =
+                        $"<color={ColHeader}><b>DIFF vs HEAD</b></color>\n" +
+                        $"<color={ColLegend}>File:</color> <color={ColNum}>{EscapeForTMP(safePath)}</color>\n\n" +
+                        $"<color={ColErr}>Binary File:</color> <color={ColMutedText}>Unified text diff is not available.</color>";
+
+                    PostToMainThreadSafe(() => ApplyDiffTextToConsole(binReport, null));
+                    return;
+                }
+
+                string[] lines = SplitLines(diffOutput);
+                (int added, int removed) = CountDiffStats(lines);
+
+                string formatted = FormatDiffForUnity(diffOutput, lines, "DIFF vs HEAD", "HEAD revision", "Working copy");
+                string summaryLog =
+                    $"<color={ColHeader}><b>Diff vs HEAD:</b></color> " +
+                    $"<color={ColAdd}>+{added}</color> / <color={ColRem}>-{removed}</color> | {EscapeForTMP(safePath)}";
+
+                PostToMainThreadSafe(() => ApplyDiffTextToConsole(formatted, summaryLog));
+            }
+            catch (OperationCanceledException)
+            {
+                PostToMainThreadSafe(() => WriteDiffConsoleWarning(relativePath ?? string.Empty, "Operation cancelled or timed out."));
+            }
+            catch (Exception ex)
+            {
+                ReportDiffError(ex.Message, relativePath ?? string.Empty, "HEAD");
+            }
+            finally
+            {
+                ReleaseActiveCts(cts);
+                ExitProcessing();
+            }
+        }
+
+        private void WriteDiffConsoleWarning(string safePath, string message)
+        {
+            string text =
+                $"<color={ColHeader}><b>SVN DIFF vs HEAD:</b></color> <color={ColNum}>{EscapeForTMP(safePath)}</color>\n" +
+                $"<color={ColWarn}>{EscapeForTMP(message)}</color>";
+
+            PostToMainThreadSafe(() => ApplyDiffTextToConsole(text, null));
         }
     }
 }

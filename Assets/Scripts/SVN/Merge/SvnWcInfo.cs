@@ -15,8 +15,19 @@ namespace SVN.Core
             string xml = await SvnRunner.RunAsync("info --xml --non-interactive", dir, false, ct)
                                         .ConfigureAwait(false);
 
-            var doc = new XmlDocument();
-            doc.LoadXml(xml);
+            if (string.IsNullOrWhiteSpace(xml))
+                throw new SvnPathException("Empty output from 'svn info'.");
+
+            XmlDocument doc;
+            try
+            {
+                doc = new XmlDocument { XmlResolver = null };
+                doc.LoadXml(xml);
+            }
+            catch (XmlException ex)
+            {
+                throw new SvnPathException($"Invalid XML from 'svn info': {ex.Message}");
+            }
 
             XmlNode e = doc.SelectSingleNode("info/entry")
                         ?? throw new SvnPathException("Failed to read 'svn info'.");

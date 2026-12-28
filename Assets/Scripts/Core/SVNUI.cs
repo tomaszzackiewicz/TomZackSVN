@@ -1,3 +1,4 @@
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using TMPro;
@@ -62,7 +63,7 @@ namespace SVN.Core
         [SerializeField] private TextMeshProUGUI commitTreeDisplay;
         [SerializeField] private TextMeshProUGUI commitStatsText;
         [SerializeField] private TextMeshProUGUI commitConsoleContent;
-        [SerializeField] private UnityEngine.UI.Slider operationProgressBar;
+        [SerializeField] private Slider operationProgressBar;
         [SerializeField] private TextMeshProUGUI commitCurrentFileText;
         [SerializeField] private Toggle showUnversionedToggle;
         [Header("Loading Indicator")]
@@ -137,6 +138,8 @@ namespace SVN.Core
         [SerializeField] private Button mergeOpenPathSettingsButton;
 
         private Coroutine _notificationCoroutine;
+        private bool _isDestroyed;
+        private bool _toggleListenerAttached;
 
         public TextMeshProUGUI TooltipText => tooltipText;
         public TextMeshProUGUI LogText => logText;
@@ -181,7 +184,6 @@ namespace SVN.Core
             get => treeDisplay;
             set => treeDisplay = value;
         }
-
         public TextMeshProUGUI CommitTreeDisplay
         {
             get => commitTreeDisplay;
@@ -191,7 +193,7 @@ namespace SVN.Core
         public TextMeshProUGUI CommitStatsText => commitStatsText;
         public TextMeshProUGUI CommitConsoleContent => commitConsoleContent;
         public TextMeshProUGUI OutputText => outputText;
-        public UnityEngine.UI.Slider OperationProgressBar => operationProgressBar;
+        public Slider OperationProgressBar => operationProgressBar;
         public TextMeshProUGUI CommitCurrentFileText => commitCurrentFileText;
         public Toggle ShowUnversionedToggle => showUnversionedToggle;
         public GameObject ConflictGroup => conflictGroup;
@@ -244,85 +246,173 @@ namespace SVN.Core
         public Button BranchOpenPathSettingsButton => branchOpenPathSettingsButton;
         public Button MergeOpenPathSettingsButton => mergeOpenPathSettingsButton;
 
+        private SVNManager ResolveManager() => SvnManager != null ? SvnManager : (SvnManager = SVNManager.Instance);
+
         private void Awake()
         {
+            _isDestroyed = false;
+
             if (Instance != null && Instance != this)
             {
-                Destroy(gameObject); return;
+                Destroy(this);
+                return;
             }
+
             Instance = this;
+        }
+
+        private void OnEnable()
+        {
+            _isDestroyed = false;
+            AttachToggleListener();
+        }
+
+        private void OnDisable()
+        {
+            StopNotificationCoroutine();
+            DetachToggleListener();
         }
 
         private void Start()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
+
+            AttachToggleListener();
+
             if (ShowUnversionedToggle != null)
             {
-                var statusModule = SvnManager?.GetModule<SVNStatus>();
+                SVNStatus statusModule = ResolveManager()?.GetModule<SVNStatus>();
                 if (statusModule != null)
-                {
                     ShowUnversionedToggle.SetIsOnWithoutNotify(statusModule.ShowUnversionedFiles);
-                }
-
-                ShowUnversionedToggle.onValueChanged.AddListener(OnToggleUnversioned);
             }
         }
 
-        // === FIX K1-minor: nie odpalaj odświeżania, gdy projekt jeszcze niezaładowany
-        // (pierwszy klik toggle'a przed load = "Błąd podczas odświeżania"-klasy logów).
         private void OnToggleUnversioned(bool show)
         {
-            var statusModule = SvnManager?.GetModule<SVNStatus>();
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
+
+            SVNManager manager = ResolveManager();
+            SVNStatus statusModule = manager?.GetModule<SVNStatus>();
             if (statusModule != null)
             {
                 statusModule.ShowUnversionedFiles = show;
 
-                if (!string.IsNullOrEmpty(SvnManager?.WorkingDir))
-                    statusModule.ShowOnlyModified();
+                if (!string.IsNullOrEmpty(manager?.WorkingDir))
+                {
+                    try { statusModule.ShowOnlyModified(); }
+                    catch (Exception ex) { LogExceptionSafe(ex); }
+                }
             }
 
-            SVNLogBridge.LogLine(show
-                ? "<color=yellow>Unversioned files visible.</color>"
-                : "<color=yellow>Unversioned files hidden (folders only).</color>");
+            if (!SVNLogBridge.IsShuttingDown)
+            {
+                try
+                {
+                    SVNLogBridge.LogLine(show
+                        ? $"<color={SVNColors.Warning}>Unversioned files visible.</color>"
+                        : $"<color={SVNColors.Warning}>Unversioned files hidden (folders only).</color>");
+                }
+                catch { }
+            }
         }
 
         private void OnDestroy()
         {
-            if (ShowUnversionedToggle != null)
-                ShowUnversionedToggle.onValueChanged.RemoveListener(OnToggleUnversioned);
+            _isDestroyed = true;
+            StopNotificationCoroutine();
+            DetachToggleListener();
 
-            // === FIX: czyszczenie singletonu (po zniszczeniu jedynego SVNUI
-            // Instance wisiło jako "fake null"; Unity == ratuje, ale czyściej).
             if (Instance == this)
                 Instance = null;
         }
 
         public void ShowNotificationWithTimer(string message, float delay = 5f)
         {
-            if (notificationPanel == null || notificationText == null) return;   // === FIX: null-check Text
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
 
-            notificationText.text = message;
-            notificationPanel.SetActive(true);
+            if (notificationPanel == null || notificationText == null)
+                return;
 
-            if (_notificationCoroutine != null) StopCoroutine(_notificationCoroutine);
+            notificationText.text = message ?? string.Empty;
+            if (!notificationPanel.activeSelf)
+                notificationPanel.SetActive(true);
 
-            _notificationCoroutine = StartCoroutine(HideNotificationAfterDelay(delay));
+            StopNotificationCoroutine();
+
+            if (!isActiveAndEnabled)
+                return;
+
+            float safeDelay = delay > 0f ? delay : 0f;
+            _notificationCoroutine = StartCoroutine(HideNotificationAfterDelay(safeDelay));
         }
 
         private IEnumerator HideNotificationAfterDelay(float delay)
         {
-            yield return new WaitForSeconds(delay);
-            if (notificationPanel != null)   // === FIX: obiekt mógł zostać zniszczony
+            if (delay > 0f)
+                yield return new WaitForSeconds(delay);
+
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown && notificationPanel != null && notificationPanel.activeSelf)
                 notificationPanel.SetActive(false);
+
             _notificationCoroutine = null;
+        }
+
+        private void StopNotificationCoroutine()
+        {
+            if (_notificationCoroutine == null)
+                return;
+
+            try { StopCoroutine(_notificationCoroutine); }
+            catch { }
+            finally { _notificationCoroutine = null; }
+        }
+
+        private void AttachToggleListener()
+        {
+            if (_toggleListenerAttached || ShowUnversionedToggle == null)
+                return;
+
+            ShowUnversionedToggle.onValueChanged.AddListener(OnToggleUnversioned);
+            _toggleListenerAttached = true;
+        }
+
+        private void DetachToggleListener()
+        {
+            if (!_toggleListenerAttached)
+                return;
+
+            if (ShowUnversionedToggle != null)
+            {
+                try { ShowUnversionedToggle.onValueChanged.RemoveListener(OnToggleUnversioned); }
+                catch { }
+            }
+
+            _toggleListenerAttached = false;
         }
 
         public void OnTreeViewFilterChanged(string value)
         {
-            var treeView = SvnTreeView;
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
+
+            SvnTreeView treeView = SvnTreeView;
             if (treeView != null)
             {
-                treeView.FilterTree(value);
+                try { treeView.FilterTree(value); }
+                catch (Exception ex) { LogExceptionSafe(ex); }
             }
+        }
+
+        private static void LogExceptionSafe(Exception ex)
+        {
+            if (SVNLogBridge.IsShuttingDown || ex == null)
+                return;
+
+            try { SVNLogBridge.LogException(ex); }
+            catch { }
         }
     }
 }

@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -57,18 +56,30 @@ namespace SVN.Core
             if (layout.Length > 0)
             {
                 if (!SvnLayoutResolver.TryNormalizeRepoPath(layout, out string norm, out string err))
-                { error = $"Layout root: {err}"; return false; }
+                {
+                    error = $"Layout root: {err}";
+                    return false;
+                }
                 layout = norm;
             }
 
             if (!SvnLayoutResolver.TryNormalizeRepoPath(trunk, out string trunkNorm, out string trunkErr))
-            { error = $"Trunk path: {trunkErr}"; return false; }
+            {
+                error = $"Trunk path: {trunkErr}";
+                return false;
+            }
 
             if (!SvnLayoutResolver.TryNormalizeRepoPath(branches, out string branchesNorm, out string branchesErr))
-            { error = $"Branches path: {branchesErr}"; return false; }
+            {
+                error = $"Branches path: {branchesErr}";
+                return false;
+            }
 
             if (!SvnLayoutResolver.TryNormalizeRepoPath(tags, out string tagsNorm, out string tagsErr))
-            { error = $"Tags path: {tagsErr}"; return false; }
+            {
+                error = $"Tags path: {tagsErr}";
+                return false;
+            }
 
             if (anchor.Length > 0 && anchor.Replace('\\', '/').Split('/').Any(seg => seg == "." || seg == ".."))
             {
@@ -89,6 +100,8 @@ namespace SVN.Core
         public static void SaveFromUi(SVNUI ui, string workingDir)
         {
             SvnPathSettings s = SvnPathSettings.LoadFor(workingDir);
+            if (s == null)
+                throw new SvnPathException("Failed to load path settings.");
 
             if (!TryPullFromUi(ui, s, out string error))
                 throw new SvnPathException(error);
@@ -98,8 +111,6 @@ namespace SVN.Core
 
             s.SaveFor(workingDir);
             SvnPathSettings.InvalidateCache();
-
-            //SVNLogBridge.LogLine("<color=green>[Paths]</color> Path settings saved to project.");
         }
 
         public static async Task<SvnPathDetectResult> DetectAsync(
@@ -107,6 +118,8 @@ namespace SVN.Core
             SvnPathSettings s,
             CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
+
             var result = new SvnPathDetectResult();
 
             if (manager == null || string.IsNullOrWhiteSpace(manager.WorkingDir))
@@ -116,11 +129,12 @@ namespace SVN.Core
             }
 
             SvnWcInfo wc = await SvnWcInfo.ReadAsync(manager.WorkingDir, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
 
-            result.RepoRoot = wc.RepoRoot;
-            result.RelativeUrl = wc.RelativeUrl;
-            result.Revision = wc.Revision;
-            result.IsContainerCheckout = wc.IsContainerCheckout(s);
+            result.RepoRoot = wc?.RepoRoot;
+            result.RelativeUrl = wc?.RelativeUrl;
+            result.Revision = wc?.Revision ?? 0;
+            result.IsContainerCheckout = wc?.IsContainerCheckout(s) ?? false;
 
             if (string.IsNullOrWhiteSpace(result.RepoRoot))
             {
@@ -128,10 +142,13 @@ namespace SVN.Core
                 return result;
             }
 
+            string trunkPath = s?.TrunkPath ?? "trunk";
+            string trunkRepoPath = s?.TrunkRepoPath ?? trunkPath;
+
             result.Ok = true;
             result.Message = result.IsContainerCheckout
                 ? $"WC is at '{wc.RelativeUrl}' (root/container). " +
-                  $"Set WC anchor = '{s.TrunkPath}' or checkout ^/{s.TrunkRepoPath}."
+                  $"Set WC anchor = '{trunkPath}' or checkout ^/{trunkRepoPath}."
                 : $"OK: {wc.RelativeUrl} @ r{wc.Revision}. Anchor is correct.";
 
             return result;
@@ -143,60 +160,95 @@ namespace SVN.Core
             string sourceInput,
             CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
+
             if (manager == null || string.IsNullOrWhiteSpace(manager.WorkingDir))
                 throw new SvnPathException("Load a project first (WorkingDir is empty).");
+
+            if (s == null)
+                throw new SvnPathException("Path settings not available.");
 
             if (string.IsNullOrWhiteSpace(sourceInput))
                 throw new SvnPathException("Enter source in Merge > Source (e.g. 'trunk' or 'branches/New').");
 
             string opDir = s.GetOperationDir(manager.WorkingDir);
 
-            if (string.IsNullOrWhiteSpace(s.RepoRootUrl))
+            string effectiveRepoRoot = s.RepoRootUrl;
+            if (string.IsNullOrWhiteSpace(effectiveRepoRoot))
             {
                 SvnWcInfo wc = await SvnWcInfo.ReadAsync(opDir, token).ConfigureAwait(false);
-                s.RepoRootUrl = wc.RepoRoot;
+                token.ThrowIfCancellationRequested();
+                effectiveRepoRoot = wc?.RepoRoot;
             }
 
-            string repoPath = SvnLayoutResolver.ResolveSourceRepoPath(sourceInput, s);
+            SvnPathSettings effectiveSettings = CloneWithRepoRoot(s, effectiveRepoRoot);
+            string repoPath = SvnLayoutResolver.ResolveSourceRepoPath(sourceInput, effectiveSettings);
 
-            return await SvnAncestryGate.ValidateAsync(opDir, s, repoPath, token).ConfigureAwait(false);
+            return await SvnAncestryGate.ValidateAsync(opDir, effectiveSettings, repoPath, token).ConfigureAwait(false);
+        }
+
+        private static SvnPathSettings CloneWithRepoRoot(SvnPathSettings source, string repoRoot)
+        {
+            return new SvnPathSettings
+            {
+                RepoRootUrl = !string.IsNullOrWhiteSpace(repoRoot) ? repoRoot : source.RepoRootUrl,
+                LayoutRoot = source.LayoutRoot,
+                WcAnchorLocalPath = source.WcAnchorLocalPath,
+                TrunkPath = source.TrunkPath,
+                BranchesPath = source.BranchesPath,
+                TagsPath = source.TagsPath
+            };
         }
 
         public static void LogReport(SvnAncestryReport report, Action<string> logger = null)
         {
             if (report == null) return;
 
-            logger ??= msg => SVNLogBridge.LogLine(msg);
+            logger ??= msg =>
+            {
+                if (!SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogLine(msg);
+            };
 
-            foreach (string i in report.Info)
-                logger($"[Ancestry] {i}");
+            if (report.Info != null)
+            {
+                foreach (string i in report.Info)
+                    logger($"[Ancestry] {EscapeForTMP(i)}");
+            }
 
-            foreach (string w in report.Warnings)
-                logger($"<color=#FFAA00>[Ancestry]</color> {w}");
+            if (report.Warnings != null)
+            {
+                foreach (string w in report.Warnings)
+                    logger($"<color=#FFAA00>[Ancestry]</color> {EscapeForTMP(w)}");
+            }
 
-            foreach (string e in report.Errors)
-                logger($"<color=#FF5555>[Ancestry]</color> {e}");
+            if (report.Errors != null)
+            {
+                foreach (string e in report.Errors)
+                    logger($"<color=#FF5555>[Ancestry]</color> {EscapeForTMP(e)}");
+            }
         }
 
-        static string Read(TMP_InputField f) => f?.text?.Trim() ?? string.Empty;
+        private static string Read(TMP_InputField f) => f?.text?.Trim() ?? string.Empty;
 
-        static string Def(string v, string fallback) =>
+        private static string Def(string v, string fallback) =>
             string.IsNullOrWhiteSpace(v) ? fallback : v.Trim().Trim('/');
 
-        static bool IsSupportedRepoRoot(string url)
+        private static bool IsSupportedRepoRoot(string url)
         {
-            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri uri)) return false;
+            if (string.IsNullOrWhiteSpace(url)) return false;
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out Uri uri)) return false;
 
-            return uri.Scheme == Uri.UriSchemeHttp ||
-                   uri.Scheme == Uri.UriSchemeHttps ||
-                   uri.Scheme == "svn" ||
-                   uri.Scheme == "svn+ssh" ||
-                   uri.Scheme == "file";
+            return uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+                   uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                   uri.Scheme.Equals("svn", StringComparison.OrdinalIgnoreCase) ||
+                   uri.Scheme.Equals("svn+ssh", StringComparison.OrdinalIgnoreCase) ||
+                   uri.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase);
         }
 
         public static string GetCompactStatus(SvnPathSettings s)
         {
-            if (string.IsNullOrWhiteSpace(s.RepoRootUrl))
+            if (s == null || string.IsNullOrWhiteSpace(s.RepoRootUrl))
                 return "<color=#FF5555>Not configured</color>";
 
             string root = s.RepoRootUrl.Length > 40
@@ -205,9 +257,10 @@ namespace SVN.Core
 
             string anchor = string.IsNullOrWhiteSpace(s.WcAnchorLocalPath)
                 ? "<color=#FFAA00>none</color>"
-                : s.WcAnchorLocalPath;
+                : EscapeForTMP(s.WcAnchorLocalPath);
 
-            return $"Root: {root} | Anchor: {anchor} | Trunk: {s.TrunkPath}";
+            string trunk = EscapeForTMP(Def(s.TrunkPath, "trunk"));
+            return $"Root: {EscapeForTMP(root)} | Anchor: {anchor} | Trunk: {trunk}";
         }
 
         public static void RefreshPathStatus(SVNUI ui)
@@ -222,6 +275,13 @@ namespace SVN.Core
 
             if (ui.MergePathStatusText != null)
                 ui.MergePathStatusText.text = status;
+        }
+
+        private static string EscapeForTMP(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            if (s.IndexOf('<') < 0 && s.IndexOf('>') < 0) return s;
+            return s.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
         }
     }
 }

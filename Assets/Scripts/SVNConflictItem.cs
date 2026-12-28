@@ -1,3 +1,6 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -26,44 +29,70 @@ public class SVNConflictItem : MonoBehaviour
     [SerializeField] private Button treeBaseButton;
     [SerializeField] private Button treeDeleteButton;
 
-    private string _path;
+    private string _path = string.Empty;
+    private int _actionInProgress;
+    private bool _isDestroyed;
 
     public enum ConflictType { Text, Manual, Tree, Binary }
 
+    private void Awake()
+    {
+        _isDestroyed = false;
+    }
+
+    private void OnDisable()
+    {
+        ClearAllListeners();
+        Interlocked.Exchange(ref _actionInProgress, 0);
+    }
+
+    private void OnDestroy()
+    {
+        _isDestroyed = true;
+        ClearAllListeners();
+        Interlocked.Exchange(ref _actionInProgress, 0);
+        _path = string.Empty;
+    }
+
     public void Setup(string path, ConflictType type, bool hasMarkers, string treeReason = null)
     {
-        _path = path;
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
+
+        _path = path ?? string.Empty;
+        Interlocked.Exchange(ref _actionInProgress, 0);
 
         if (conflictTypeText != null)
         {
-            string typeText = type switch
+            string rawTypeText = type switch
             {
                 ConflictType.Text => "Text conflict",
                 ConflictType.Manual => "Manual conflict",
-                ConflictType.Tree => string.IsNullOrEmpty(treeReason)
-                                        ? "Tree conflict"
-                                        : $"Tree: {treeReason}",
+                ConflictType.Tree => string.IsNullOrWhiteSpace(treeReason)
+                    ? "Tree conflict"
+                    : $"Tree: {treeReason.Trim()}",
                 ConflictType.Binary => "Binary conflict (no text merge)",
                 _ => "Unknown"
             };
 
-            if (typeText.Length > 60)
-                typeText = typeText.Substring(0, 57) + "...";
+            string safeTypeText = SanitizeRichText(rawTypeText);
+            if (safeTypeText.Length > 60)
+                safeTypeText = safeTypeText.Substring(0, 57) + "...";
 
-            conflictTypeText.text = typeText;
+            conflictTypeText.text = safeTypeText;
         }
 
         if (fileNameText != null)
-            fileNameText.text = path;
+            fileNameText.text = SanitizeRichText(_path);
 
-        ClearAndHide(mineButton);
-        ClearAndHide(theirsButton);
-        ClearAndHide(resolvedButton);
-        ClearAndHide(openButton);
-        ClearAndHide(treeMineButton);
-        ClearAndHide(treeTheirsButton);
-        ClearAndHide(treeBaseButton);
-        ClearAndHide(treeDeleteButton);
+        ClearAllListeners();
+        Hide(mineButton);
+        Hide(theirsButton);
+        Hide(resolvedButton);
+        Hide(openButton);
+        Hide(treeMineButton);
+        Hide(treeTheirsButton);
+        Hide(treeBaseButton);
+        Hide(treeDeleteButton);
 
         if (type == ConflictType.Text)
         {
@@ -84,23 +113,9 @@ public class SVNConflictItem : MonoBehaviour
                 "Uses 3-way merge tool if configured,\n" +
                 "otherwise opens in a text editor with conflict markers.");
 
-            mineButton.onClick.AddListener(async () =>
-            {
-                try { await SVNManager.Instance.GetModule<SVNResolve>().ResolveSingleMine(_path); }
-                catch (System.Exception ex) { SVNLogBridge.LogException(ex); }
-            });
-
-            theirsButton.onClick.AddListener(async () =>
-            {
-                try { await SVNManager.Instance.GetModule<SVNResolve>().ResolveSingleTheirs(_path); }
-                catch (System.Exception ex) { SVNLogBridge.LogException(ex); }
-            });
-
-            openButton.onClick.AddListener(async () =>
-            {
-                try { await SVNManager.Instance.GetModule<SVNResolve>().OpenSingle(_path); }
-                catch (System.Exception ex) { SVNLogBridge.LogException(ex); }
-            });
+            BindAsync(mineButton, r => r.ResolveSingleMine(_path));
+            BindAsync(theirsButton, r => r.ResolveSingleTheirs(_path));
+            BindAsync(openButton, r => r.OpenSingle(_path));
         }
         else if (type == ConflictType.Manual)
         {
@@ -119,18 +134,12 @@ public class SVNConflictItem : MonoBehaviour
                 "Use this AFTER manually resolving markers in your editor.\n" +
                 "Disabled while conflict markers are still present.");
 
-            openButton.onClick.AddListener(async () =>
-            {
-                try { await SVNManager.Instance.GetModule<SVNResolve>().OpenSingle(_path); }
-                catch (System.Exception ex) { SVNLogBridge.LogException(ex); }
-            });
+            BindAsync(openButton, r => r.OpenSingle(_path));
 
-            resolvedButton.interactable = !hasMarkers;
-            resolvedButton.onClick.AddListener(async () =>
-            {
-                try { await SVNManager.Instance.GetModule<SVNResolve>().MarkSingleResolved(_path); }
-                catch (System.Exception ex) { SVNLogBridge.LogException(ex); }
-            });
+            if (resolvedButton != null)
+                resolvedButton.interactable = !hasMarkers;
+
+            BindAsync(resolvedButton, r => r.MarkSingleResolved(_path));
         }
         else if (type == ConflictType.Binary)
         {
@@ -156,30 +165,16 @@ public class SVNConflictItem : MonoBehaviour
                 "over the working file (from a backup, branch, or build).\n" +
                 "SVN will mark the conflict resolved without touching the file.");
 
-            mineButton.onClick.AddListener(async () =>
-            {
-                try { await SVNManager.Instance.GetModule<SVNResolve>().ResolveSingleMine(_path); }
-                catch (System.Exception ex) { SVNLogBridge.LogException(ex); }
-            });
+            BindAsync(mineButton, r => r.ResolveSingleMine(_path));
+            BindAsync(theirsButton, r => r.ResolveSingleTheirs(_path));
 
-            theirsButton.onClick.AddListener(async () =>
-            {
-                try { await SVNManager.Instance.GetModule<SVNResolve>().ResolveSingleTheirs(_path); }
-                catch (System.Exception ex) { SVNLogBridge.LogException(ex); }
-            });
+            if (resolvedButton != null)
+                resolvedButton.interactable = true;
 
-            resolvedButton.interactable = true;
-            resolvedButton.onClick.AddListener(async () =>
-            {
-                try { await SVNManager.Instance.GetModule<SVNResolve>().MarkSingleResolved(_path); }
-                catch (System.Exception ex) { SVNLogBridge.LogException(ex); }
-            });
+            BindAsync(resolvedButton, r => r.MarkSingleResolved(_path));
         }
         else if (type == ConflictType.Tree)
         {
-            // Tree conflicts resolve via the unified force-core path, which runs
-            // Phase 1 (standard resolve) then Phase 3 (structural fix if needed).
-            // No "FORCE" variants are exposed — the same button always works.
             Show(treeMineButton);
             Show(treeTheirsButton);
             Show(treeBaseButton);
@@ -206,30 +201,75 @@ public class SVNConflictItem : MonoBehaviour
                 "Backs up first, then schedules for deletion.\n" +
                 "Use when local files block SVN operations.");
 
-            treeMineButton.onClick.AddListener(async () =>
-            {
-                try { await SVNManager.Instance.GetModule<SVNResolve>().ResolveTreeMine(_path); }
-                catch (System.Exception ex) { SVNLogBridge.LogException(ex); }
-            });
-
-            treeTheirsButton.onClick.AddListener(async () =>
-            {
-                try { await SVNManager.Instance.GetModule<SVNResolve>().ResolveTreeTheirs(_path); }
-                catch (System.Exception ex) { SVNLogBridge.LogException(ex); }
-            });
-
-            treeBaseButton.onClick.AddListener(async () =>
-            {
-                try { await SVNManager.Instance.GetModule<SVNResolve>().ResolveTreeBase(_path); }
-                catch (System.Exception ex) { SVNLogBridge.LogException(ex); }
-            });
-
-            treeDeleteButton.onClick.AddListener(async () =>
-            {
-                try { await SVNManager.Instance.GetModule<SVNResolve>().DeleteObstruction(_path); }
-                catch (System.Exception ex) { SVNLogBridge.LogException(ex); }
-            });
+            BindAsync(treeMineButton, r => r.ResolveTreeMine(_path));
+            BindAsync(treeTheirsButton, r => r.ResolveTreeTheirs(_path));
+            BindAsync(treeBaseButton, r => r.ResolveTreeBase(_path));
+            BindAsync(treeDeleteButton, r => r.DeleteObstruction(_path));
         }
+    }
+
+    private void BindAsync(Button button, Func<SVNResolve, Task> operation)
+    {
+        if (button == null || operation == null) return;
+
+        string capturedPath = _path;
+        button.onClick.AddListener(() => ExecuteLockedAsync(capturedPath, operation));
+    }
+
+    private async void ExecuteLockedAsync(string targetPath, Func<SVNResolve, Task> operation)
+    {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown || string.IsNullOrEmpty(targetPath))
+            return;
+
+        if (Interlocked.CompareExchange(ref _actionInProgress, 1, 0) != 0)
+            return;
+
+        SetAllButtonsInteractable(false);
+
+        try
+        {
+            SVNResolve resolveModule = SVNManager.Instance?.GetModule<SVNResolve>();
+            if (resolveModule == null)
+            {
+                LogErrorSafe("[SVNConflictItem] SVNResolve module is not available.");
+                return;
+            }
+
+            await operation(resolveModule).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            LogExceptionSafe(ex);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _actionInProgress, 0);
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                RefreshInteractableStates();
+        }
+    }
+
+    private void RefreshInteractableStates()
+    {
+        SetAllButtonsInteractable(true);
+    }
+
+    private void SetAllButtonsInteractable(bool interactable)
+    {
+        SetInteractable(mineButton, interactable);
+        SetInteractable(theirsButton, interactable);
+        SetInteractable(resolvedButton, interactable);
+        SetInteractable(openButton, interactable);
+        SetInteractable(treeMineButton, interactable);
+        SetInteractable(treeTheirsButton, interactable);
+        SetInteractable(treeBaseButton, interactable);
+        SetInteractable(treeDeleteButton, interactable);
+    }
+
+    private static void SetInteractable(Button button, bool interactable)
+    {
+        if (button != null)
+            button.interactable = interactable;
     }
 
     private void SetResolvedButtonLabel(string label)
@@ -242,23 +282,61 @@ public class SVNConflictItem : MonoBehaviour
     {
         if (btn == null) return;
 
-        var handler = btn.GetComponent<SVNHoverHandler>();
+        SVNHoverHandler handler = btn.GetComponent<SVNHoverHandler>();
         if (handler == null)
             handler = btn.gameObject.AddComponent<SVNHoverHandler>();
 
         handler.TooltipText = tooltip;
     }
 
-    private void ClearAndHide(Button button)
+    private void ClearAllListeners()
+    {
+        ClearListeners(mineButton);
+        ClearListeners(theirsButton);
+        ClearListeners(resolvedButton);
+        ClearListeners(openButton);
+        ClearListeners(treeMineButton);
+        ClearListeners(treeTheirsButton);
+        ClearListeners(treeBaseButton);
+        ClearListeners(treeDeleteButton);
+    }
+
+    private static void ClearListeners(Button button)
     {
         if (button == null) return;
-        button.onClick.RemoveAllListeners();
+        try { button.onClick.RemoveAllListeners(); }
+        catch { }
+    }
+
+    private static void Hide(Button button)
+    {
+        if (button == null) return;
         button.gameObject.SetActive(false);
     }
 
-    private void Show(Button button)
+    private static void Show(Button button)
     {
         if (button == null) return;
         button.gameObject.SetActive(true);
+    }
+
+    private static string SanitizeRichText(string input)
+    {
+        if (string.IsNullOrEmpty(input)) return string.Empty;
+        return input.Replace("<", string.Empty).Replace(">", string.Empty);
+    }
+
+    private static void LogErrorSafe(string message)
+    {
+        if (SVNLogBridge.IsShuttingDown) return;
+        try { SVNLogBridge.LogError(message); }
+        catch { }
+    }
+
+    private static void LogExceptionSafe(Exception ex)
+    {
+        if (SVNLogBridge.IsShuttingDown) return;
+        try { SVNLogBridge.LogException(ex); }
+        catch { }
     }
 }

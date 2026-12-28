@@ -20,7 +20,10 @@ public class MergeFileItem : MonoBehaviour
         if (info == null)
         {
             if (filePathText != null)
+            {
                 filePathText.text = string.Empty;
+                filePathText.color = Color.white;
+            }
 
             if (stateText != null)
             {
@@ -43,6 +46,7 @@ public class MergeFileItem : MonoBehaviour
         char state = char.ToUpperInvariant(info.State);
 
         filePathText.text = info.Path ?? string.Empty;
+        filePathText.color = Color.white;
         stateText.text = GetStateText(state);
         stateText.color = GetStateColor(state);
     }

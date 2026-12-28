@@ -1,10 +1,10 @@
-using SVN.Core;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using SVN.Core;
 using TMPro;
 using UnityEngine;
 using UnityEngine.Events;
@@ -38,21 +38,34 @@ public class ProjectSelectionPanel : MonoBehaviour
     private SVNProject _projectToRelocate;
     private SVNProject _projectToRename;
 
-    private int _isRelocating = 0;
-    private int _isRenaming = 0;
+    private int _isRelocating;
+    private int _isRenaming;
+    private int _sessionVersion;
 
     private List<SVNProject> _allProjects = new List<SVNProject>();
-    private bool _dataDirty = true;
+    private volatile bool _dataDirty = true;
+    private bool _isDestroyed;
+    private bool _eventsSubscribed;
+    private bool _addPanelListenersAttached;
 
     private string _renderFingerprint;
+    private CancellationTokenSource _postLoadCts;
 
     private UnityAction<string> _onSearchChanged;
     private UnityAction<int> _onSortChanged;
 
+    private void Awake()
+    {
+        _isDestroyed = false;
+        EnsureBound();
+    }
+
     private void Start()
     {
-        svnManager = SVNManager.Instance;
-        svnUI = SVNUI.Instance;
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        EnsureBound();
 
         if (sortDropdown != null && sortDropdown.options.Count == 0)
         {
@@ -64,13 +77,7 @@ public class ProjectSelectionPanel : MonoBehaviour
         _onSearchChanged = _ => RenderList();
         _onSortChanged = _ => RenderList();
 
-        if (searchInput != null)
-            searchInput.onValueChanged.AddListener(_onSearchChanged);
-        if (sortDropdown != null)
-            sortDropdown.onValueChanged.AddListener(_onSortChanged);
-
-        if (svnManager != null)
-            svnManager.OnProjectChanged += OnProjectLoaded;
+        SubscribePanelEvents();
 
         if (_dataDirty)
         {
@@ -81,8 +88,14 @@ public class ProjectSelectionPanel : MonoBehaviour
 
     private void OnEnable()
     {
-        if (svnManager == null) svnManager = SVNManager.Instance;
-        if (svnUI == null) svnUI = SVNUI.Instance;
+        _isDestroyed = false;
+        Interlocked.Increment(ref _sessionVersion);
+
+        if (SVNLogBridge.IsShuttingDown)
+            return;
+
+        EnsureBound();
+        SubscribePanelEvents();
 
         if (_dataDirty)
             ReloadData();
@@ -90,46 +103,166 @@ public class ProjectSelectionPanel : MonoBehaviour
         RenderList();
     }
 
+    private void OnDisable()
+    {
+        Interlocked.Increment(ref _sessionVersion);
+        CancelPostLoadRefresh();
+        DetachAddProjectListeners();
+        UnsubscribePanelEvents();
+    }
+
     private void OnProjectLoaded(SVNProject project)
     {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        int version = _sessionVersion;
         UnityMainThreadDispatcher.Enqueue(() =>
         {
-            if (this != null)
-                RefreshList();
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown || version != _sessionVersion)
+                return;
+
+            RefreshList();
         });
     }
 
     private void OnDestroy()
     {
-        if (svnUI?.AddProjectRepoUrlInput != null)
-            svnUI.AddProjectRepoUrlInput.onEndEdit.RemoveListener(OnUrlInputEndEdit);
+        _isDestroyed = true;
+        Interlocked.Increment(ref _sessionVersion);
+        CancelPostLoadRefresh();
+        DetachAddProjectListeners();
+        UnsubscribePanelEvents();
 
-        if (svnUI?.AddProjectKeyPathInput != null)
-            svnUI.AddProjectKeyPathInput.onEndEdit.RemoveListener(OnAddProjectKeyEndEdit);
+        _projectToRelocate = null;
+        _projectToRename = null;
+        svnUI = null;
+        svnManager = null;
+    }
+
+    private bool EnsureBound()
+    {
+        if (svnManager == null)
+            svnManager = SVNManager.Instance;
+
+        if (svnUI == null)
+            svnUI = SVNUI.Instance;
+
+        return svnManager != null;
+    }
+
+    private void SubscribePanelEvents()
+    {
+        if (_eventsSubscribed)
+            return;
 
         if (searchInput != null && _onSearchChanged != null)
-            searchInput.onValueChanged.RemoveListener(_onSearchChanged);
+            searchInput.onValueChanged.AddListener(_onSearchChanged);
+
         if (sortDropdown != null && _onSortChanged != null)
-            sortDropdown.onValueChanged.RemoveListener(_onSortChanged);
+            sortDropdown.onValueChanged.AddListener(_onSortChanged);
 
         if (svnManager != null)
-            svnManager.OnProjectChanged -= OnProjectLoaded;
+            svnManager.OnProjectChanged += OnProjectLoaded;
+
+        _eventsSubscribed = true;
     }
+
+    private void UnsubscribePanelEvents()
+    {
+        if (!_eventsSubscribed)
+            return;
+
+        if (searchInput != null && _onSearchChanged != null)
+        {
+            try { searchInput.onValueChanged.RemoveListener(_onSearchChanged); }
+            catch { }
+        }
+
+        if (sortDropdown != null && _onSortChanged != null)
+        {
+            try { sortDropdown.onValueChanged.RemoveListener(_onSortChanged); }
+            catch { }
+        }
+
+        if (svnManager != null)
+        {
+            try { svnManager.OnProjectChanged -= OnProjectLoaded; }
+            catch { }
+        }
+
+        _eventsSubscribed = false;
+    }
+
+    private void AttachAddProjectListeners(SVNUI ui)
+    {
+        DetachAddProjectListeners();
+        if (ui == null)
+            return;
+
+        if (ui.AddProjectRepoUrlInput != null)
+            ui.AddProjectRepoUrlInput.onEndEdit.AddListener(OnUrlInputEndEdit);
+
+        if (ui.AddProjectKeyPathInput != null)
+            ui.AddProjectKeyPathInput.onEndEdit.AddListener(OnAddProjectKeyEndEdit);
+
+        if (ui.AddProjectFolderPathInput != null)
+            ui.AddProjectFolderPathInput.onEndEdit.AddListener(OnAddProjectFolderEndEdit);
+
+        _addPanelListenersAttached = true;
+    }
+
+    private void DetachAddProjectListeners()
+    {
+        if (!_addPanelListenersAttached)
+            return;
+
+        SVNUI ui = svnUI != null ? svnUI : SVNUI.Instance;
+        if (ui != null)
+        {
+            if (ui.AddProjectRepoUrlInput != null)
+            {
+                try { ui.AddProjectRepoUrlInput.onEndEdit.RemoveListener(OnUrlInputEndEdit); }
+                catch { }
+            }
+
+            if (ui.AddProjectKeyPathInput != null)
+            {
+                try { ui.AddProjectKeyPathInput.onEndEdit.RemoveListener(OnAddProjectKeyEndEdit); }
+                catch { }
+            }
+
+            if (ui.AddProjectFolderPathInput != null)
+            {
+                try { ui.AddProjectFolderPathInput.onEndEdit.RemoveListener(OnAddProjectFolderEndEdit); }
+                catch { }
+            }
+        }
+
+        _addPanelListenersAttached = false;
+    }
+
+    private static string NormalizePath(string path)
+        => (path ?? string.Empty).Replace('\\', '/').TrimEnd('/');
 
     private void ReloadData()
     {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
         if (!isActiveAndEnabled)
         {
             _dataDirty = true;
             return;
         }
 
-        var allProjects = ProjectSettings.LoadProjects();
+        List<SVNProject> allProjects = ProjectSettings.LoadProjects() ?? new List<SVNProject>();
 
         bool needsMigrationSave = false;
         int i = 0;
-        foreach (var p in allProjects)
+        foreach (SVNProject p in allProjects)
         {
+            if (p == null) continue;
             if (p.lastOpened == default(DateTime) || p.lastOpened.Year < 2000)
             {
                 p.lastOpened = DateTime.UtcNow.AddSeconds(-i);
@@ -150,64 +283,93 @@ public class ProjectSelectionPanel : MonoBehaviour
 
     private void RenderList()
     {
-        if (container == null) return;
-        if (!isActiveAndEnabled) return;
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        if (container == null || !isActiveAndEnabled)
+            return;
 
         bool sortByDate = sortDropdown != null && sortDropdown.value == 1;
 
-        IEnumerable<SVNProject> source = _allProjects;
+        IEnumerable<SVNProject> source = _allProjects.Where(p => p != null);
         source = sortByDate
             ? source.OrderByDescending(p => p.lastOpened)
-            : source.OrderBy(p => p.projectName);
+            : source.OrderBy(p => p.projectName ?? string.Empty, StringComparer.OrdinalIgnoreCase);
 
-        string filter = searchInput?.text?.Trim() ?? "";
+        string filter = searchInput?.text?.Trim() ?? string.Empty;
         if (!string.IsNullOrEmpty(filter))
-            source = source.Where(p => p.projectName.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0);
+            source = source.Where(p => (p.projectName ?? string.Empty).IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0);
 
         projects = source.ToList();
 
         string fingerprint = string.Join("|",
-            projects.Select(p => $"{p.projectName}|{p.lastOpened.Ticks}"));
+            projects.Select(p => $"{p.projectName}|{NormalizePath(p.workingDir)}|{p.lastOpened.Ticks}"));
 
-        if (fingerprint == _renderFingerprint && container.childCount > 0)
+        if (string.Equals(fingerprint, _renderFingerprint, StringComparison.Ordinal) && container.childCount > 0)
             return;
 
         _renderFingerprint = fingerprint;
 
         var toDestroy = new List<GameObject>(container.childCount);
         foreach (Transform child in container)
-            toDestroy.Add(child.gameObject);
-        foreach (var go in toDestroy)
+        {
+            if (child != null)
+                toDestroy.Add(child.gameObject);
+        }
+
+        foreach (GameObject go in toDestroy)
             Destroy(go);
 
-        if (projectButtonPrefab == null) return;
+        if (projectButtonPrefab == null)
+            return;
 
-        foreach (var project in projects)
+        foreach (SVNProject project in projects)
         {
             GameObject itemObj = Instantiate(projectButtonPrefab, container);
             ProjectUIItem uiItem = itemObj.GetComponent<ProjectUIItem>();
+            if (uiItem == null)
+                continue;
 
-            if (uiItem != null)
+            SVNProject captured = project;
+
+            if (uiItem.projectNameText != null)
+                uiItem.projectNameText.text = captured.projectName ?? string.Empty;
+
+            if (uiItem.dateText != null)
+                uiItem.dateText.text = captured.lastOpened.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+
+            if (uiItem.selectButton != null)
             {
-                uiItem.projectNameText.text = project.projectName;
+                uiItem.selectButton.onClick.RemoveAllListeners();
+                uiItem.selectButton.onClick.AddListener(() => OnProjectSelected(captured));
+            }
 
-                if (uiItem.dateText != null)
-                    uiItem.dateText.text = project.lastOpened.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+            if (uiItem.deleteButton != null)
+            {
+                uiItem.deleteButton.onClick.RemoveAllListeners();
+                uiItem.deleteButton.onClick.AddListener(() => Button_DeleteProject(captured));
+            }
 
-                uiItem.selectButton.onClick.AddListener(() => OnProjectSelected(project));
-                uiItem.deleteButton.onClick.AddListener(() => Button_DeleteProject(project));
+            if (uiItem.relocateButton != null)
+            {
+                uiItem.relocateButton.onClick.RemoveAllListeners();
+                uiItem.relocateButton.onClick.AddListener(() => Button_OpenRelocatePanel(captured));
+            }
 
-                if (uiItem.relocateButton != null)
-                    uiItem.relocateButton.onClick.AddListener(() => Button_OpenRelocatePanel(project));
-
-                if (uiItem.renameButton != null)
-                    uiItem.renameButton.onClick.AddListener(() => Button_OpenRenamePanel(project));
+            if (uiItem.renameButton != null)
+            {
+                uiItem.renameButton.onClick.RemoveAllListeners();
+                uiItem.renameButton.onClick.AddListener(() => Button_OpenRenamePanel(captured));
             }
         }
     }
 
     public void RefreshList()
     {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        _dataDirty = true;
         ReloadData();
         RenderList();
     }
@@ -216,44 +378,43 @@ public class ProjectSelectionPanel : MonoBehaviour
 
     public void Button_OpenRenamePanel(SVNProject project)
     {
-        if (project == null) return;
+        if (project == null || _isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
         _projectToRename = project;
 
         if (renameNewNameInput != null)
-            renameNewNameInput.text = project.projectName;
+            renameNewNameInput.text = project.projectName ?? string.Empty;
 
         UpdateRenameAutoHint(project);
 
-        if (renameProjectSubPanel != null)
+        if (renameProjectSubPanel != null && !renameProjectSubPanel.activeSelf)
             renameProjectSubPanel.SetActive(true);
     }
 
-    /// <summary>
-    /// Resetuje pole do auto-nazwy generowanej z URL + folder roboczy.
-    /// Podepnij pod przycisk "Reset" w dialogu Rename (opcjonalnie).
-    /// </summary>
     public void Button_ResetRenameToAuto()
     {
-        if (_projectToRename == null) return;
-        if (renameNewNameInput == null) return;
+        if (_projectToRename == null || renameNewNameInput == null)
+            return;
 
         string auto = SVNProjectNaming.BuildDisplayName(
             _projectToRename.repoUrl,
             _projectToRename.workingDir);
 
         if (string.IsNullOrWhiteSpace(auto))
-            auto = _projectToRename.projectName ?? "";
+            auto = _projectToRename.projectName ?? string.Empty;
 
         renameNewNameInput.text = auto;
     }
 
     public void Button_ConfirmRename()
     {
-        if (_projectToRename == null) return;
+        if (_projectToRename == null || _isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
 
         if (Interlocked.CompareExchange(ref _isRenaming, 1, 0) == 1)
         {
-            SVNLogBridge.LogLine("<color=#8B0000>>Rename already in progress...</color>");
+            SVNLogBridge.LogLine($"<color={SVNColors.StatusDeleted}>>Rename already in progress...</color>");
             return;
         }
 
@@ -265,16 +426,14 @@ public class ProjectSelectionPanel : MonoBehaviour
             return;
         }
 
-        var projectToRename = _projectToRename;
+        SVNProject projectToRename = _projectToRename;
 
-        // Ostrzeżenie o duplikacie nazwy — nie blokujemy, tylko informujemy.
         try
         {
+            string targetDir = NormalizePath(projectToRename.workingDir);
             bool duplicate = _allProjects.Any(p =>
-                !string.Equals(
-                    (p.workingDir ?? "").Replace('\\', '/').TrimEnd('/'),
-                    (projectToRename.workingDir ?? "").Replace('\\', '/').TrimEnd('/'),
-                    StringComparison.OrdinalIgnoreCase) &&
+                p != null &&
+                !string.Equals(NormalizePath(p.workingDir), targetDir, StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(p.projectName, newName, StringComparison.OrdinalIgnoreCase));
 
             if (duplicate)
@@ -283,7 +442,7 @@ public class ProjectSelectionPanel : MonoBehaviour
                     projectToRename.repoUrl, projectToRename.workingDir);
 
                 SVNLogBridge.LogLine(
-                    $"<color=#FFA500>[Rename]</color> Inny projekt ma już nazwę '{newName}'. " +
+                    $"<color={SVNColors.Warning}>[Rename]</color> Inny projekt ma już nazwę '{newName}'. " +
                     $"Rozważ wyróżnik (np. „{auto}”), żeby łatwiej je rozróżnić w tabeli.");
             }
         }
@@ -294,9 +453,12 @@ public class ProjectSelectionPanel : MonoBehaviour
             Interlocked.Exchange(ref _isRenaming, 0);
             if (t.IsFaulted && t.Exception?.InnerException is not OperationCanceledException)
             {
-                var msg = t.Exception.InnerException?.Message ?? "Unknown error";
+                string msg = t.Exception.InnerException?.Message ?? "Unknown error";
                 UnityMainThreadDispatcher.Enqueue(() =>
-                    SVNLogBridge.LogError($"[Rename] Failed: {msg}"));
+                {
+                    if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogError($"[Rename] Failed: {msg}");
+                });
             }
         }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
 
@@ -306,24 +468,17 @@ public class ProjectSelectionPanel : MonoBehaviour
     public void Button_CancelRename()
     {
         _projectToRename = null;
-        if (renameProjectSubPanel != null) renameProjectSubPanel.SetActive(false);
+        if (renameProjectSubPanel != null && renameProjectSubPanel.activeSelf)
+            renameProjectSubPanel.SetActive(false);
     }
 
     private void UpdateRenameAutoHint(SVNProject project)
     {
-        if (renameAutoNameHintLabel == null) return;
-
-        string auto = SVNProjectNaming.BuildDisplayName(
-            project?.repoUrl,
-            project?.workingDir);
-
-        if (string.IsNullOrWhiteSpace(auto))
-        {
-            renameAutoNameHintLabel.text = "";
+        if (renameAutoNameHintLabel == null)
             return;
-        }
 
-        renameAutoNameHintLabel.text = $"Auto: {auto}";
+        string auto = SVNProjectNaming.BuildDisplayName(project?.repoUrl, project?.workingDir);
+        renameAutoNameHintLabel.text = string.IsNullOrWhiteSpace(auto) ? string.Empty : $"Auto: {auto}";
     }
 
     private async Task ExecuteRenameAsync(SVNProject project, string newName)
@@ -332,29 +487,21 @@ public class ProjectSelectionPanel : MonoBehaviour
         {
             await Task.Run(() =>
             {
-                // Atomowy UpdateProject — ProjectSettings trzyma lock przez cały
-                // read-modify-write. Folder na dysku, URL i klucz SSH bez zmian —
-                // Rename zmienia TYLKO etykietę w JSON.
+                if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                    return;
+
                 bool updated = ProjectSettings.UpdateProject(project.workingDir, p => p.projectName = newName);
 
                 if (updated)
                 {
-                    SVNLogBridge.LogLine($"<color=green>Project renamed to:</color> {newName}");
+                    SVNLogBridge.LogLine($"<color={SVNColors.StatusAdded}>Project renamed to:</color> {newName}");
 
-                    if (svnManager != null && svnManager.CurrentProject != null)
+                    SVNManager manager = svnManager != null ? svnManager : SVNManager.Instance;
+                    if (manager?.CurrentProject != null &&
+                        string.Equals(NormalizePath(manager.CurrentProject.workingDir), NormalizePath(project.workingDir), StringComparison.OrdinalIgnoreCase))
                     {
-                        string a = (svnManager.CurrentProject.workingDir ?? "").Replace("\\", "/").TrimEnd('/');
-                        string b = (project.workingDir ?? "").Replace("\\", "/").TrimEnd('/');
-                        if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase))
-                        {
-                            svnManager.CurrentProject.projectName = newName;
-
-                            // === FIX (spójność UI): powiadom subskrybentów
-                            // OnProjectChanged (SVNBar, ewentualne labele) —
-                            // bez tego nazwa w dolnym pasku zostaje STARA
-                            // do następnego LoadProject.
-                            svnManager.RaiseProjectChanged(svnManager.CurrentProject);
-                        }
+                        manager.CurrentProject.projectName = newName;
+                        manager.RaiseProjectChanged(manager.CurrentProject);
                     }
                 }
                 else
@@ -365,15 +512,17 @@ public class ProjectSelectionPanel : MonoBehaviour
         }
         catch (Exception ex)
         {
-            SVNLogBridge.LogError($"Rename failed: {ex.Message}");
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                SVNLogBridge.LogError($"Rename failed: {ex.Message}");
         }
         finally
         {
             _dataDirty = true;
 
+            int version = _sessionVersion;
             UnityMainThreadDispatcher.Enqueue(() =>
             {
-                if (this != null)
+                if (!_isDestroyed && !SVNLogBridge.IsShuttingDown && version == _sessionVersion)
                     RefreshList();
             });
         }
@@ -385,23 +534,25 @@ public class ProjectSelectionPanel : MonoBehaviour
 
     public void Button_OpenRelocatePanel(SVNProject project)
     {
-        if (project == null || string.IsNullOrEmpty(project.workingDir)) return;
+        if (project == null || string.IsNullOrEmpty(project.workingDir) || _isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
 
         _projectToRelocate = project;
         if (relocateNewUrlInput != null)
-            relocateNewUrlInput.text = project.repoUrl;
+            relocateNewUrlInput.text = project.repoUrl ?? string.Empty;
 
-        if (relocateProjectSubPanel != null)
+        if (relocateProjectSubPanel != null && !relocateProjectSubPanel.activeSelf)
             relocateProjectSubPanel.SetActive(true);
     }
 
     public void Button_ConfirmRelocate()
     {
-        if (_projectToRelocate == null) return;
+        if (_projectToRelocate == null || _isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
 
         if (Interlocked.CompareExchange(ref _isRelocating, 1, 0) == 1)
         {
-            SVNLogBridge.LogLine("<color=#8B0000>>Relocate already in progress...</color>");
+            SVNLogBridge.LogLine($"<color={SVNColors.StatusDeleted}>>Relocate already in progress...</color>");
             return;
         }
 
@@ -414,23 +565,26 @@ public class ProjectSelectionPanel : MonoBehaviour
             return;
         }
 
-        if (newUrl == _projectToRelocate.repoUrl)
+        if (string.Equals(newUrl, _projectToRelocate.repoUrl, StringComparison.Ordinal))
         {
-            SVNLogBridge.LogLine("<color=#8B0000>>New URL is the same as current. No changes made.</color>");
+            SVNLogBridge.LogLine($"<color={SVNColors.StatusDeleted}>>New URL is the same as current. No changes made.</color>");
             Interlocked.Exchange(ref _isRelocating, 0);
             Button_CancelRelocate();
             return;
         }
 
-        var projectToRelocate = _projectToRelocate;
+        SVNProject projectToRelocate = _projectToRelocate;
         _ = ExecuteRelocateAsync(projectToRelocate, newUrl).ContinueWith(t =>
         {
             Interlocked.Exchange(ref _isRelocating, 0);
             if (t.IsFaulted && t.Exception?.InnerException is not OperationCanceledException)
             {
-                var msg = t.Exception.InnerException?.Message ?? "Unknown error";
+                string msg = t.Exception.InnerException?.Message ?? "Unknown error";
                 UnityMainThreadDispatcher.Enqueue(() =>
-                    SVNLogBridge.LogError($"[Relocate] Failed: {msg}"));
+                {
+                    if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogError($"[Relocate] Failed: {msg}");
+                });
             }
         }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
 
@@ -440,13 +594,17 @@ public class ProjectSelectionPanel : MonoBehaviour
     public void Button_CancelRelocate()
     {
         _projectToRelocate = null;
-        if (relocateProjectSubPanel != null) relocateProjectSubPanel.SetActive(false);
+        if (relocateProjectSubPanel != null && relocateProjectSubPanel.activeSelf)
+            relocateProjectSubPanel.SetActive(false);
     }
 
     private async Task ExecuteRelocateAsync(SVNProject project, string newUrl)
     {
         try
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
+
             if (!Directory.Exists(project.workingDir))
             {
                 SVNLogBridge.LogError($"Working directory not found: {project.workingDir}");
@@ -459,41 +617,46 @@ public class ProjectSelectionPanel : MonoBehaviour
                 return;
             }
 
-            if (newUrl.Contains("\""))
+            if (newUrl.IndexOf('"') >= 0)
             {
                 SVNLogBridge.LogError("Repository URL contains invalid characters.");
                 return;
             }
 
             await SvnRunner.RunAsync($"relocate \"{newUrl}\"", project.workingDir).ConfigureAwait(false);
-            SVNLogBridge.LogLine($"<color=green>Relocated successfully to {newUrl}</color>");
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
+
+            SVNLogBridge.LogLine($"<color={SVNColors.StatusAdded}>Relocated successfully to {newUrl}</color>");
 
             ProjectSettings.UpdateProject(project.workingDir, p => p.repoUrl = newUrl);
 
-            if (svnManager != null &&
-                svnManager.CurrentProject != null &&
-                string.Equals(
-                    (svnManager.CurrentProject.workingDir ?? "").Replace("\\", "/").TrimEnd('/'),
-                    (project.workingDir ?? "").Replace("\\", "/").TrimEnd('/'),
-                    StringComparison.OrdinalIgnoreCase))
+            SVNManager manager = svnManager != null ? svnManager : SVNManager.Instance;
+            if (manager?.CurrentProject != null &&
+                string.Equals(NormalizePath(manager.CurrentProject.workingDir), NormalizePath(project.workingDir), StringComparison.OrdinalIgnoreCase))
             {
-                svnManager.CurrentProject.repoUrl = newUrl;
+                manager.CurrentProject.repoUrl = newUrl;
 
                 UnityMainThreadDispatcher.Enqueue(() =>
-                    svnManager.SynchronizeConnectionSettings(SVNManager.SettingsSource.None, url: newUrl));
+                {
+                    if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                        manager.SynchronizeConnectionSettings(SVNManager.SettingsSource.None, url: newUrl);
+                });
             }
 
             _dataDirty = true;
 
+            int version = _sessionVersion;
             UnityMainThreadDispatcher.Enqueue(() =>
             {
-                if (this != null)
+                if (!_isDestroyed && !SVNLogBridge.IsShuttingDown && version == _sessionVersion)
                     RefreshList();
             });
         }
         catch (Exception ex)
         {
-            SVNLogBridge.LogError($"Relocate failed: {ex.Message}");
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                SVNLogBridge.LogError($"Relocate failed: {ex.Message}");
         }
     }
 
@@ -503,10 +666,15 @@ public class ProjectSelectionPanel : MonoBehaviour
 
     private void OnProjectSelected(SVNProject project)
     {
-        if (project == null || svnManager == null || !svnManager.isActiveAndEnabled) return;
+        if (project == null || _isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        if (!EnsureBound() || !svnManager.isActiveAndEnabled)
+            return;
+
         if (svnManager.IsProcessing)
         {
-            SVNLogBridge.LogLine("<color=#8B0000>>Another operation is running. Please wait.</color>");
+            SVNLogBridge.LogLine($"<color={SVNColors.StatusDeleted}>>Another operation is running. Please wait.</color>");
             return;
         }
 
@@ -514,34 +682,48 @@ public class ProjectSelectionPanel : MonoBehaviour
         {
             if (t.IsFaulted && t.Exception?.InnerException is not OperationCanceledException)
             {
-                var msg = t.Exception.InnerException?.Message ?? "Unknown error";
+                string msg = t.Exception.InnerException?.Message ?? "Unknown error";
                 UnityMainThreadDispatcher.Enqueue(() =>
-                    SVNLogBridge.LogError($"[ProjectSelection] OnProjectSelected failed: {msg}"));
+                {
+                    if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogError($"[ProjectSelection] OnProjectSelected failed: {msg}");
+                });
             }
         }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
     }
 
     private async Task OnProjectSelectedAsync(SVNProject project)
     {
-        await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
-        svnManager.CurrentSnapshot = null;
-        svnManager.IsUpdateRunning = false;
+        SVNManager manager = svnManager != null ? svnManager : SVNManager.Instance;
+        if (manager == null)
+            return;
+
+        await manager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        manager.CurrentSnapshot = null;
+        manager.IsUpdateRunning = false;
 
         UnityMainThreadDispatcher.Enqueue(() =>
         {
-            if (svnUI == null) return;
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
 
-            SVNLogBridge.LogLine("", append: false);
+            SVNUI ui = svnUI != null ? svnUI : SVNUI.Instance;
+            if (ui == null)
+                return;
 
-            var graphModule = svnManager?.GetModule<SVNRevGraph>();
-            graphModule?.ClearGraph();
+            SVNLogBridge.LogLine(string.Empty, append: false);
 
-            var statusModule = svnManager?.GetModule<SVNStatus>();
+            manager.GetModule<SVNRevGraph>()?.ClearGraph();
+
+            SVNStatus statusModule = manager.GetModule<SVNStatus>();
             statusModule?.ClearCurrentData();
             statusModule?.ClearSVNTreeView();
 
-            if (svnUI.TreeDisplay != null)
-                SVNLogBridge.UpdateUIField(svnUI.TreeDisplay, "<i>Loading changes...</i>", "TREE", append: false);
+            if (ui.TreeDisplay != null)
+                SVNLogBridge.UpdateUIField(ui.TreeDisplay, "<i>Loading changes...</i>", "TREE", append: false);
         });
 
         ProjectSettings.UpdateProject(project.workingDir, p => p.lastOpened = DateTime.UtcNow);
@@ -549,49 +731,81 @@ public class ProjectSelectionPanel : MonoBehaviour
 
         try
         {
-            var settingsModule = svnManager.GetModule<SVNSettings>();
+            SVNSettings settingsModule = manager.GetModule<SVNSettings>();
 
-            bool loaded = await svnManager.LoadProject(project).ConfigureAwait(false);
+            bool loaded = await manager.LoadProject(project).ConfigureAwait(false);
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
+
             if (!loaded)
             {
                 SVNLogBridge.LogError(
                     $"[ProjectSelection] '{project.projectName}' could not be loaded — working copy missing/invalid at: {project.workingDir}");
 
+                int version = _sessionVersion;
                 UnityMainThreadDispatcher.Enqueue(() =>
                 {
-                    if (this != null)
+                    if (!_isDestroyed && !SVNLogBridge.IsShuttingDown && version == _sessionVersion)
                         RefreshList();
                 });
                 return;
             }
 
-            svnManager.RaiseProjectChanged(project);
+            manager.RaiseProjectChanged(project);
 
             UnityMainThreadDispatcher.Enqueue(() =>
             {
-                if (this != null)
+                if (!_isDestroyed && !SVNLogBridge.IsShuttingDown && gameObject.activeSelf)
                     gameObject.SetActive(false);
             });
 
             settingsModule?.UpdateUIFromManager();
 
+            CancelPostLoadRefresh();
+            CancellationTokenSource cts = new CancellationTokenSource();
+            _postLoadCts = cts;
+            CancellationToken token = cts.Token;
+
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(250).ConfigureAwait(false);
-                    await svnManager.RefreshStatus(force: true).ConfigureAwait(false);
+                    await Task.Delay(250, token).ConfigureAwait(false);
+                    if (token.IsCancellationRequested || _isDestroyed || SVNLogBridge.IsShuttingDown)
+                        return;
+
+                    await manager.RefreshStatus(force: true).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Anulowane.
                 }
                 catch (Exception refreshEx)
                 {
-                    SVNLogBridge.LogError($"[ProjectSelection] Post-load refresh failed: {refreshEx.Message}");
+                    if (!token.IsCancellationRequested && !_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogError($"[ProjectSelection] Post-load refresh failed: {refreshEx.Message}");
                 }
-            });
+            }, token);
         }
         catch (Exception ex)
         {
-            SVNLogBridge.LogError($"[ProjectSelection] OnProjectSelected failed: {ex}");
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                SVNLogBridge.LogError($"[ProjectSelection] OnProjectSelected failed: {ex}");
         }
+    }
+
+    private void CancelPostLoadRefresh()
+    {
+        if (_postLoadCts == null)
+            return;
+
+        try { _postLoadCts.Cancel(); }
+        catch { }
+
+        try { _postLoadCts.Dispose(); }
+        catch { }
+
+        _postLoadCts = null;
     }
 
     #endregion
@@ -600,52 +814,81 @@ public class ProjectSelectionPanel : MonoBehaviour
 
     public void Button_OpenAddProjectPanel()
     {
-        if (addProjectSubPanel != null)
-        {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        EnsureBound();
+
+        if (addProjectSubPanel == null)
+            return;
+
+        if (!addProjectSubPanel.activeSelf)
             addProjectSubPanel.SetActive(true);
-            var ui = SVNUI.Instance;
-            if (ui == null) return;
 
-            string currentUrl = svnManager?.RepositoryUrl ?? "";
-            string currentKey = svnManager?.CurrentKey ?? "";
+        SVNUI ui = svnUI != null ? svnUI : SVNUI.Instance;
+        if (ui == null)
+            return;
 
-            ui.AddProjectNameInput.SetTextWithoutNotify("");
-            ui.AddProjectRepoUrlInput.SetTextWithoutNotify(currentUrl);
-            ui.AddProjectFolderPathInput.SetTextWithoutNotify("");
-            ui.AddProjectKeyPathInput.SetTextWithoutNotify(currentKey);
+        string currentUrl = svnManager?.RepositoryUrl ?? string.Empty;
+        string currentKey = svnManager?.CurrentKey ?? string.Empty;
 
-            ui.AddProjectRepoUrlInput.onEndEdit.RemoveListener(OnUrlInputEndEdit);
-            ui.AddProjectRepoUrlInput.onEndEdit.AddListener(OnUrlInputEndEdit);
+        ui.AddProjectNameInput?.SetTextWithoutNotify(string.Empty);
+        ui.AddProjectRepoUrlInput?.SetTextWithoutNotify(currentUrl);
+        ui.AddProjectFolderPathInput?.SetTextWithoutNotify(string.Empty);
+        ui.AddProjectKeyPathInput?.SetTextWithoutNotify(currentKey);
 
-            ui.AddProjectKeyPathInput.onEndEdit.RemoveListener(OnAddProjectKeyEndEdit);
-            ui.AddProjectKeyPathInput.onEndEdit.AddListener(OnAddProjectKeyEndEdit);
-        }
+        AttachAddProjectListeners(ui);
     }
 
     private void OnAddProjectKeyEndEdit(string key)
     {
-        if (string.IsNullOrWhiteSpace(key)) return;
-        if (svnManager == null) return;
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown || string.IsNullOrWhiteSpace(key))
+            return;
+
+        if (!EnsureBound())
+            return;
 
         svnManager.SynchronizeConnectionSettings(SVNManager.SettingsSource.None, key: key);
     }
 
-    public void Button_BrowseDestFolder() => svnManager.GetModule<SVNExternal>()?.BrowseDestinationFolderPathAdd();
-    public void Button_BrowsePrivateKey() => svnManager.GetModule<SVNExternal>()?.BrowsePrivateKeyPathAdd();
+    public void Button_BrowseDestFolder()
+    {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown || !EnsureBound())
+            return;
+
+        svnManager.GetModule<SVNExternal>()?.BrowseDestinationFolderPathAdd();
+    }
+
+    public void Button_BrowsePrivateKey()
+    {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown || !EnsureBound())
+            return;
+
+        svnManager.GetModule<SVNExternal>()?.BrowsePrivateKeyPathAdd();
+    }
 
     public void Button_CloseAddProjectPanel()
     {
-        if (addProjectSubPanel != null) addProjectSubPanel.SetActive(false);
+        DetachAddProjectListeners();
+        if (addProjectSubPanel != null && addProjectSubPanel.activeSelf)
+            addProjectSubPanel.SetActive(false);
     }
 
     public void Button_SaveNewProject()
     {
-        string name = svnUI.AddProjectNameInput.text;
-        string url = svnUI.AddProjectRepoUrlInput.text;
-        string path = svnUI.AddProjectFolderPathInput.text;
-        string key = svnUI.AddProjectKeyPathInput.text;
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
 
-        // === Auto-nazwa gdy Name puste (klasyczna ścieżka: URL + folder):
+        EnsureBound();
+        SVNUI ui = svnUI != null ? svnUI : SVNUI.Instance;
+        if (ui == null)
+            return;
+
+        string name = ui.AddProjectNameInput?.text ?? string.Empty;
+        string url = ui.AddProjectRepoUrlInput?.text ?? string.Empty;
+        string path = ui.AddProjectFolderPathInput?.text ?? string.Empty;
+        string key = ui.AddProjectKeyPathInput?.text ?? string.Empty;
+
         if (string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(path))
         {
             string auto = SVNProjectNaming.BuildDisplayName(url, path);
@@ -654,19 +897,17 @@ public class ProjectSelectionPanel : MonoBehaviour
 
             name = auto;
         }
-        // === Ręczna nazwa usera: dołącz " (folder)". Zdejmowany jest stary
-        // trailing " (...)", więc bez dublowania typu "MyRepo (trunk) (trunk)".
         else if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(path))
         {
             string before = name;
             name = SVNProjectNaming.EnsureFolderSuffix(name, path);
 
             if (!string.Equals(before, name, StringComparison.Ordinal))
-                SVNLogBridge.LogLine($"<color=#88CCFF>[AddProject]</color> Auto-suffix: \"{before}\" → \"{name}\"");
+                SVNLogBridge.LogLine($"<color={SVNColors.Info}>[AddProject]</color> Auto-suffix: \"{before}\" -> \"{name}\"");
         }
 
-        if (!string.IsNullOrWhiteSpace(name))
-            svnUI.AddProjectNameInput.text = name;
+        if (!string.IsNullOrWhiteSpace(name) && ui.AddProjectNameInput != null)
+            ui.AddProjectNameInput.text = name;
 
         if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(path))
         {
@@ -685,31 +926,34 @@ public class ProjectSelectionPanel : MonoBehaviour
 
     public void OnUrlInputEndEdit(string url)
     {
-        // Auto-nazwa TYLKO gdy Name puste (live-preview). Ręczna nazwa usera
-        // nie jest ruszana w locie — suffix z folderu dołączany jest przy Save.
-        if (!string.IsNullOrWhiteSpace(svnUI.AddProjectNameInput.text))
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
             return;
 
-        string path = svnUI.AddProjectFolderPathInput?.text ?? "";
+        SVNUI ui = svnUI != null ? svnUI : SVNUI.Instance;
+        if (ui?.AddProjectNameInput == null)
+            return;
 
+        if (!string.IsNullOrWhiteSpace(ui.AddProjectNameInput.text))
+            return;
+
+        string path = ui.AddProjectFolderPathInput?.text ?? string.Empty;
         string auto = SVNProjectNaming.BuildDisplayName(url, path);
         if (string.IsNullOrWhiteSpace(auto))
             auto = GetProjectNameFromUrl(url);
 
         if (!string.IsNullOrWhiteSpace(auto))
-            svnUI.AddProjectNameInput.text = auto;
+            ui.AddProjectNameInput.text = auto;
     }
 
     private string GetProjectNameFromUrl(string url)
     {
-        // Wrapper na wspólny helper — jedno źródło logiki parsowania URL.
         string name = SVNProjectNaming.FromUrl(url);
         return string.IsNullOrWhiteSpace(name) ? "New Project" : name;
     }
 
     private void AddNewProject(string name, string url, string path, string key)
     {
-        string normalizedPath = path.Replace("\\", "/").TrimEnd('/');
+        string normalizedPath = NormalizePath(path);
 
         ProjectSettings.AddOrUpdateProject(normalizedPath, (p, created) =>
         {
@@ -736,17 +980,23 @@ public class ProjectSelectionPanel : MonoBehaviour
 
     private void OnAddProjectFolderEndEdit(string path)
     {
-        if (string.IsNullOrWhiteSpace(path)) return;
-        if (!string.IsNullOrWhiteSpace(svnUI.AddProjectNameInput.text)) return;
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown || string.IsNullOrWhiteSpace(path))
+            return;
 
-        string url = svnUI.AddProjectRepoUrlInput?.text ?? "";
+        SVNUI ui = svnUI != null ? svnUI : SVNUI.Instance;
+        if (ui?.AddProjectNameInput == null)
+            return;
 
+        if (!string.IsNullOrWhiteSpace(ui.AddProjectNameInput.text))
+            return;
+
+        string url = ui.AddProjectRepoUrlInput?.text ?? string.Empty;
         string auto = SVNProjectNaming.BuildDisplayName(url, path);
         if (string.IsNullOrWhiteSpace(auto))
             auto = GetProjectNameFromUrl(url);
 
         if (!string.IsNullOrWhiteSpace(auto))
-            svnUI.AddProjectNameInput.text = auto;
+            ui.AddProjectNameInput.text = auto;
     }
 
     #endregion
@@ -755,10 +1005,14 @@ public class ProjectSelectionPanel : MonoBehaviour
 
     public void Button_DeleteProject(SVNProject project)
     {
-        if (project == null) return;
+        if (project == null || _isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
 
+        string normalizedDir = NormalizePath(project.workingDir);
         ProjectSettings.DeleteProject(project.workingDir);
-        if (PlayerPrefs.GetString("SVN_LastOpenedProjectPath") == project.workingDir)
+
+        string lastOpened = PlayerPrefs.GetString("SVN_LastOpenedProjectPath", string.Empty);
+        if (string.Equals(NormalizePath(lastOpened), normalizedDir, StringComparison.OrdinalIgnoreCase))
             PlayerPrefs.DeleteKey("SVN_LastOpenedProjectPath");
 
         _dataDirty = true;

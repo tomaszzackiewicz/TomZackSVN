@@ -1,159 +1,289 @@
-using SVN.Core;
-using UnityEngine;
 using System;
 using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
+using SVN.Core;
+using TMPro;
+using UnityEngine;
+using UnityEngine.UI;
 
 public class ResolvePanel : MonoBehaviour
 {
+    private const int MaxWaitForWorkingDirMs = 10000;
+    private const int WorkingDirPollStepMs = 100;
+    private const float PurgeConfirmWindowSeconds = 5f;
+    private const int BackupRetentionMaxDays = 3650;
+    private const double BackupCapMaxGB = 1024;
+
     private SVNManager _svnManager;
     private SVNResolve _resolveModule;
     private SVNExternal _externalModule;
 
     private volatile bool _isRefreshing;
+    private bool _isDestroyed;
+    private bool _backupControlsWired;
+    private int _sessionVersion;
     private CancellationTokenSource _panelLifecycleCts;
 
     private void Awake()
     {
+        _isDestroyed = false;
         ResolveReferences();
         WireBackupControls();
     }
 
-    private async void OnEnable()
+    private void OnEnable()
     {
+        _isDestroyed = false;
+        int version = Interlocked.Increment(ref _sessionVersion);
+
+        if (SVNLogBridge.IsShuttingDown)
+            return;
+
         if (_svnManager == null || _resolveModule == null)
             ResolveReferences();
+        else
+            SyncBackupControls();
 
-        var oldCts = _panelLifecycleCts;
-        _panelLifecycleCts = new CancellationTokenSource();
-        if (oldCts != null)
-        {
-            try { oldCts.Cancel(); } catch (ObjectDisposedException) { }
-            _ = Task.Delay(1000).ContinueWith(_ => { try { oldCts.Dispose(); } catch { } });
-        }
+        WireBackupControls();
 
+        CancellationTokenSource previousCts = ReplaceLifecycleCts();
+        ScheduleSafeDispose(previousCts, delayMs: 1000);
+
+        CancellationToken token = _panelLifecycleCts.Token;
+        _ = OnEnableAsync(version, token);
+    }
+
+    private async Task OnEnableAsync(int version, CancellationToken token)
+    {
         try
         {
-            await WaitForWorkingDirIfNeeded(_panelLifecycleCts.Token);
+            await WaitForWorkingDirIfNeeded(version, token).ConfigureAwait(false);
 
-            if (this != null && !string.IsNullOrEmpty(_svnManager?.WorkingDir))
-                TriggerSafeRefresh(_panelLifecycleCts.Token);
+            if (!IsSessionActive(version, token))
+                return;
+
+            if (!string.IsNullOrEmpty(_svnManager?.WorkingDir))
+            {
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    if (IsSessionActive(version, token))
+                        TriggerSafeRefresh(version, token);
+                });
+            }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException)
+        {
+            // Anulowanie przy wyłączeniu panelu lub shutdownie.
+        }
+        catch (Exception ex)
+        {
+            LogExceptionSafe(ex);
+        }
     }
 
     private void OnDisable()
     {
-        var cts = _panelLifecycleCts;
+        Interlocked.Increment(ref _sessionVersion);
+        _purgeArmedUntil = -1f;
+
+        CancellationTokenSource cts = _panelLifecycleCts;
+        _panelLifecycleCts = null;
+
+        if (cts != null)
+        {
+            CancelTokenSourceSafe(cts);
+            ScheduleSafeDispose(cts, delayMs: 1000);
+        }
+    }
+
+    private void OnDestroy()
+    {
+        _isDestroyed = true;
+        Interlocked.Increment(ref _sessionVersion);
+        _purgeArmedUntil = -1f;
+
+        CancellationTokenSource cts = _panelLifecycleCts;
         _panelLifecycleCts = null;
         if (cts != null)
         {
-            try { cts.Cancel(); } catch (ObjectDisposedException) { }
-            _ = Task.Delay(1000).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
+            CancelTokenSourceSafe(cts);
+            DisposeTokenSourceSafe(cts);
         }
+
+        UnwireBackupControls();
+
+        _svnManager = null;
+        _resolveModule = null;
+        _externalModule = null;
     }
 
-    private async Task WaitForWorkingDirIfNeeded(CancellationToken token)
+    private async Task WaitForWorkingDirIfNeeded(int version, CancellationToken token)
     {
-        if (_svnManager == null) return;
+        if (_svnManager == null)
+            return;
 
-        const int maxWaitMs = 10000;
         int waitedMs = 0;
 
-        while (this != null
-               && gameObject.activeInHierarchy
+        while (IsSessionActive(version, token)
                && string.IsNullOrEmpty(_svnManager.WorkingDir)
                && _svnManager.IsProcessing
-               && waitedMs < maxWaitMs)
+               && waitedMs < MaxWaitForWorkingDirMs)
         {
-            token.ThrowIfCancellationRequested();
-            await Task.Delay(100, token);
-            waitedMs += 100;
+            await Task.Delay(WorkingDirPollStepMs, token).ConfigureAwait(false);
+            waitedMs += WorkingDirPollStepMs;
         }
     }
 
-    private async void TriggerSafeRefresh(CancellationToken token)
+    private void TriggerSafeRefresh(int version, CancellationToken token)
     {
-        if (_isRefreshing || _resolveModule == null) return;
+        if (!IsSessionActive(version, token) || _isRefreshing)
+            return;
+
+        if (_resolveModule == null)
+        {
+            ResolveReferences();
+            if (_resolveModule == null)
+                return;
+        }
+
+        _ = RefreshConflictListAsync(version, token);
+    }
+
+    private async Task RefreshConflictListAsync(int version, CancellationToken token)
+    {
+        if (_isRefreshing || _resolveModule == null)
+            return;
 
         _isRefreshing = true;
         try
         {
-            await _resolveModule.AutoRefreshConflictListAsync(token);
+            await _resolveModule.AutoRefreshConflictListAsync(token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException)
+        {
+            // Anulowanie jest oczekiwane.
+        }
         catch (Exception ex)
         {
-            if (this != null)
-                SVNLogBridge.LogLine($"<color=#FFAA00>[ResolvePanel] Refresh failed: {ex.Message}</color>");
+            if (IsSessionActive(version, token))
+            {
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    if (IsSessionActive(version, token))
+                        SVNLogBridge.LogLine($"<color={SVNColors.Warning}>[ResolvePanel] Refresh failed: {ex.Message}</color>");
+                });
+            }
         }
         finally
         {
-            if (this != null) _isRefreshing = false;
+            _isRefreshing = false;
         }
     }
 
     private void ResolveReferences()
     {
-        _svnManager = SVNManager.Instance;
-        if (_svnManager == null) return;
-        _resolveModule = _svnManager.GetModule<SVNResolve>();
-        _externalModule = _svnManager.GetModule<SVNExternal>();
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        if (_svnManager == null)
+            _svnManager = SVNManager.Instance;
+
+        if (_svnManager == null)
+            return;
+
+        if (_resolveModule == null)
+            _resolveModule = _svnManager.GetModule<SVNResolve>();
+
+        if (_externalModule == null)
+            _externalModule = _svnManager.GetModule<SVNExternal>();
 
         SyncBackupControls();
     }
 
     private bool CanExecute()
     {
-        if (_resolveModule == null) ResolveReferences();
-        if (_resolveModule == null) return false;
+        if (_isDestroyed || !isActiveAndEnabled || SVNLogBridge.IsShuttingDown)
+            return false;
+
+        if (_resolveModule == null)
+            ResolveReferences();
+
+        if (_resolveModule == null)
+            return false;
 
         return !_resolveModule.IsResolveBusy && !_isRefreshing;
     }
 
     public void Button_RefreshConflicts()
     {
-        if (CanExecute() && _panelLifecycleCts != null)
-            TriggerSafeRefresh(_panelLifecycleCts.Token);
+        if (!CanExecute() || _panelLifecycleCts == null)
+            return;
+
+        TriggerSafeRefresh(_sessionVersion, _panelLifecycleCts.Token);
     }
 
-    public void Button_OpenInEditor() { if (CanExecute()) _resolveModule.OpenInEditor(); }
-    public void Button_MarkAsResolved() { if (CanExecute()) _resolveModule.MarkAsResolved(); }
-    public void Button_ResolveTheirs() { if (CanExecute()) _resolveModule.ResolveTheirs(); }
-    public void Button_ResolveMine() { if (CanExecute()) _resolveModule.ResolveMine(); }
-    public void Button_DeleteAllObstructions() { if (CanExecute()) _resolveModule.DeleteAllObstructions(); }
-    public void Button_ResolveAllTheirs() { if (CanExecute()) _resolveModule.ResolveAllTheirs(); }
-    public void Button_ResolveAllMine() { if (CanExecute()) _resolveModule.ResolveAllMine(); }
+    public void Button_OpenInEditor() { if (CanExecute()) InvokeResolve(m => m.OpenInEditor()); }
+    public void Button_MarkAsResolved() { if (CanExecute()) InvokeResolve(m => m.MarkAsResolved()); }
+    public void Button_ResolveTheirs() { if (CanExecute()) InvokeResolve(m => m.ResolveTheirs()); }
+    public void Button_ResolveMine() { if (CanExecute()) InvokeResolve(m => m.ResolveMine()); }
+    public void Button_DeleteAllObstructions() { if (CanExecute()) InvokeResolve(m => m.DeleteAllObstructions()); }
+    public void Button_ResolveAllTheirs() { if (CanExecute()) InvokeResolve(m => m.ResolveAllTheirs()); }
+    public void Button_ResolveAllMine() { if (CanExecute()) InvokeResolve(m => m.ResolveAllMine()); }
 
     public void Button_ResolveFilePath()
     {
-        if (_externalModule == null) ResolveReferences();
-        _externalModule?.BrowseResolveFilePath();
+        if (_isDestroyed || !isActiveAndEnabled || SVNLogBridge.IsShuttingDown)
+            return;
+
+        if (_externalModule == null)
+            ResolveReferences();
+
+        try { _externalModule?.BrowseResolveFilePath(); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
     }
 
     // Tree — single reliable action per strategy. Under the hood each of these
     // delegates to the force core (Phase 1: standard resolve, Phase 3: structural
-    // fallback). There is no separate "Force" variant — the old non-force path
-    // silently failed on W195024 tree conflicts, so both have been unified here.
-    public void Button_ResolveAllTreeMine() { if (CanExecute()) _resolveModule.ResolveAllTreeMine(); }
-    public void Button_ResolveAllTreeTheirs() { if (CanExecute()) _resolveModule.ResolveAllTreeTheirs(); }
-    public void Button_ResolveAllTreeBase() { if (CanExecute()) _resolveModule.ResolveAllTreeBase(); }
-    public void Button_CancelResolve() { _resolveModule?.CancelResolve(); }
+    // fallback).
+    public void Button_ResolveAllTreeMine() { if (CanExecute()) InvokeResolve(m => m.ResolveAllTreeMine()); }
+    public void Button_ResolveAllTreeTheirs() { if (CanExecute()) InvokeResolve(m => m.ResolveAllTreeTheirs()); }
+    public void Button_ResolveAllTreeBase() { if (CanExecute()) InvokeResolve(m => m.ResolveAllTreeBase()); }
+
+    public void Button_CancelResolve()
+    {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        if (_resolveModule == null)
+            ResolveReferences();
+
+        try { _resolveModule?.CancelResolve(); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
+    }
+
+    private void InvokeResolve(Action<SVNResolve> action)
+    {
+        if (action == null || _resolveModule == null)
+            return;
+
+        try { action(_resolveModule); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
+    }
 
     #region Backup controls
 
-    [SerializeField] private UnityEngine.UI.Toggle BackupEnabledToggle;
-    [SerializeField] private TMPro.TMP_InputField BackupRetentionInput;
-    [SerializeField] private TMPro.TMP_InputField BackupCapInput;
-
-    private const int BackupRetentionMaxDays = 3650;
-    private const double BackupCapMaxGB = 1024;
+    [SerializeField] private Toggle BackupEnabledToggle;
+    [SerializeField] private TMP_InputField BackupRetentionInput;
+    [SerializeField] private TMP_InputField BackupCapInput;
 
     private float _purgeArmedUntil = -1f;
 
     private void WireBackupControls()
     {
+        if (_backupControlsWired)
+            return;
+
         if (BackupEnabledToggle != null)
         {
             BackupEnabledToggle.onValueChanged.RemoveListener(Toggle_BackupEnabled);
@@ -169,53 +299,113 @@ public class ResolvePanel : MonoBehaviour
             BackupCapInput.onEndEdit.RemoveListener(Input_BackupCapEndEdit);
             BackupCapInput.onEndEdit.AddListener(Input_BackupCapEndEdit);
         }
+
+        _backupControlsWired = true;
+    }
+
+    private void UnwireBackupControls()
+    {
+        if (!_backupControlsWired)
+            return;
+
+        if (BackupEnabledToggle != null)
+        {
+            try { BackupEnabledToggle.onValueChanged.RemoveListener(Toggle_BackupEnabled); }
+            catch { }
+        }
+        if (BackupRetentionInput != null)
+        {
+            try { BackupRetentionInput.onEndEdit.RemoveListener(Input_BackupRetentionEndEdit); }
+            catch { }
+        }
+        if (BackupCapInput != null)
+        {
+            try { BackupCapInput.onEndEdit.RemoveListener(Input_BackupCapEndEdit); }
+            catch { }
+        }
+
+        _backupControlsWired = false;
     }
 
     public void Button_BackupInfo()
     {
-        if (_resolveModule == null) ResolveReferences();
-        _resolveModule?.ShowBackupInfo();
+        if (_isDestroyed || !isActiveAndEnabled || SVNLogBridge.IsShuttingDown)
+            return;
+
+        if (_resolveModule == null)
+            ResolveReferences();
+
+        InvokeResolve(m => m.ShowBackupInfo());
     }
 
     public void Button_CleanBackups()
     {
-        if (_resolveModule == null) ResolveReferences();
-        _resolveModule?.CleanBackups();
+        if (_isDestroyed || !isActiveAndEnabled || SVNLogBridge.IsShuttingDown)
+            return;
+
+        if (_resolveModule == null)
+            ResolveReferences();
+
+        InvokeResolve(m => m.CleanBackups());
     }
 
     public void Button_OpenBackupFolder()
     {
-        if (_resolveModule == null) ResolveReferences();
-        _resolveModule?.OpenBackupFolder();
+        if (_isDestroyed || !isActiveAndEnabled || SVNLogBridge.IsShuttingDown)
+            return;
+
+        if (_resolveModule == null)
+            ResolveReferences();
+
+        InvokeResolve(m => m.OpenBackupFolder());
     }
 
     public void Button_PurgeAllBackups()
     {
-        if (!CanExecute()) return;
-        if (_resolveModule == null) { ResolveReferences(); if (_resolveModule == null) return; }
+        if (!CanExecute())
+            return;
 
         if (Time.unscaledTime < _purgeArmedUntil)
         {
             _purgeArmedUntil = -1f;
-            _resolveModule.PurgeAllBackups();
+            InvokeResolve(m => m.PurgeAllBackups());
         }
         else
         {
-            _purgeArmedUntil = Time.unscaledTime + 5f;
-            SVNLogBridge.LogLine("<color=#FF4444><b>[Backup] PURGE ALL?</b> Click again within 5s to confirm — " +
-                                 "deletes ALL backups permanently. Source files in the working copy are NOT touched.</color>");
+            _purgeArmedUntil = Time.unscaledTime + PurgeConfirmWindowSeconds;
+            SVNLogBridge.LogLine(
+                $"<color={SVNColors.StatusDeleted}><b>[Backup] PURGE ALL?</b> Click again within 5s to confirm — " +
+                "deletes ALL backups permanently. Source files in the working copy are NOT touched.</color>");
         }
     }
 
     public void Toggle_BackupEnabled(bool enabled)
     {
-        if (_resolveModule == null) { ResolveReferences(); if (_resolveModule == null) return; }
-        _resolveModule.SetBackupEnabled(enabled);
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        if (_resolveModule == null)
+        {
+            ResolveReferences();
+            if (_resolveModule == null)
+                return;
+        }
+
+        try { _resolveModule.SetBackupEnabled(enabled); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
     }
 
     public void Input_BackupRetentionEndEdit(string raw)
     {
-        if (_resolveModule == null) { ResolveReferences(); if (_resolveModule == null) return; }
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        if (_resolveModule == null)
+        {
+            ResolveReferences();
+            if (_resolveModule == null)
+                return;
+        }
 
         string text = raw?.Trim();
 
@@ -235,7 +425,7 @@ public class ResolvePanel : MonoBehaviour
 
         if (!TryParseFlexible(text, out double days))
         {
-            SVNLogBridge.LogLine("<color=#FFAA00>[Backup] Invalid retention — enter days (e.g. 14) or 0 = off.</color>");
+            SVNLogBridge.LogLine($"<color={SVNColors.Warning}>[Backup] Invalid retention — enter days (e.g. 14) or 0 = off.</color>");
             SyncBackupControls();
             return;
         }
@@ -249,7 +439,15 @@ public class ResolvePanel : MonoBehaviour
 
     public void Input_BackupCapEndEdit(string raw)
     {
-        if (_resolveModule == null) { ResolveReferences(); if (_resolveModule == null) return; }
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        if (_resolveModule == null)
+        {
+            ResolveReferences();
+            if (_resolveModule == null)
+                return;
+        }
 
         string text = raw?.Trim();
 
@@ -269,7 +467,7 @@ public class ResolvePanel : MonoBehaviour
 
         if (!TryParseFlexible(text, out double gb))
         {
-            SVNLogBridge.LogLine("<color=#FFAA00>[Backup] Invalid cap — enter GB (e.g. 10) or 0 = no cap.</color>");
+            SVNLogBridge.LogLine($"<color={SVNColors.Warning}>[Backup] Invalid cap — enter GB (e.g. 10) or 0 = no cap.</color>");
             SyncBackupControls();
             return;
         }
@@ -290,7 +488,8 @@ public class ResolvePanel : MonoBehaviour
 
     private void SyncBackupControls()
     {
-        if (_resolveModule == null) return;
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown || _resolveModule == null)
+            return;
 
         if (BackupEnabledToggle != null)
             BackupEnabledToggle.SetIsOnWithoutNotify(_resolveModule.IsBackupEnabled);
@@ -308,4 +507,62 @@ public class ResolvePanel : MonoBehaviour
     }
 
     #endregion
+
+    private CancellationTokenSource ReplaceLifecycleCts()
+    {
+        CancellationTokenSource oldCts = _panelLifecycleCts;
+        _panelLifecycleCts = new CancellationTokenSource();
+        return oldCts;
+    }
+
+    private bool IsSessionActive(int version, CancellationToken token)
+    {
+        return !_isDestroyed &&
+               !SVNLogBridge.IsShuttingDown &&
+               !token.IsCancellationRequested &&
+               this != null &&
+               gameObject.activeInHierarchy &&
+               version == _sessionVersion;
+    }
+
+    private static void CancelTokenSourceSafe(CancellationTokenSource cts)
+    {
+        if (cts == null)
+            return;
+
+        try { cts.Cancel(); }
+        catch (ObjectDisposedException) { }
+        catch { }
+    }
+
+    private static void DisposeTokenSourceSafe(CancellationTokenSource cts)
+    {
+        if (cts == null)
+            return;
+
+        try { cts.Dispose(); }
+        catch { }
+    }
+
+    private static void ScheduleSafeDispose(CancellationTokenSource cts, int delayMs)
+    {
+        if (cts == null)
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            try { await Task.Delay(delayMs).ConfigureAwait(false); }
+            catch { }
+            finally { DisposeTokenSourceSafe(cts); }
+        });
+    }
+
+    private static void LogExceptionSafe(Exception ex)
+    {
+        if (SVNLogBridge.IsShuttingDown || ex == null)
+            return;
+
+        try { SVNLogBridge.LogException(ex); }
+        catch { }
+    }
 }

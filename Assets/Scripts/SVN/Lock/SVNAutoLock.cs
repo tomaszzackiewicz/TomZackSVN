@@ -9,28 +9,8 @@ using UnityEngine;
 
 namespace SVN.Core
 {
-    /// <summary>
-    /// MODUŁ: AutoLock — automatyczne lockowanie zapisanych plików.
-    ///
-    /// === FIX P2 (timeout): RunWithTimeoutAsync przyjmuje Func<CancellationToken, Task<T>>.
-    /// Linked CTS (outer + 60s) przekazywany do SVN. Timeout NAPRAWDĘ anuluje
-    /// svn.exe (przez SvnRunner.RunAsync(token) → Kill na cancel). Poprzednio
-    /// Task.WhenAny tylko przestawał czekać, SVN leciał dalej.
-    ///
-    /// === FIX P2 (token propagation): każdy svn call dostaje token pętli:
-    ///   - status → SvnRunner.RunAsync z token
-    ///   - lock   → SvnRunner.RunAsync z token
-    ///
-    /// === FIX P2 (stale lock cache): przed decyzją "cudzy lock" → jeśli cache
-    /// nieważny, RefreshLockCacheAsync(true). Fail refresh → skip poll,
-    /// retry następny cykl. Nie decydujemy o cudzych lockach na starych danych.
-    ///
-    /// === FIX P2 (race project switch): capture expectedRoot, sprawdzenie
-    /// przed lock — jeśli WorkingDir się zmienił, abort iteration.
-    /// </summary>
     public class SVNAutoLock : SVNBase, IDisposable
     {
-        // ================== KONFIGURACJA ==================
         private const int FlagCheckMs = 500;
         private const int FastTriggerCooldownMs = 5000;
         private const int FallbackIntervalMs = 15000;
@@ -41,6 +21,7 @@ namespace SVN.Core
         private int _enabledFlag;
         private int _loopRunning;
         private CancellationTokenSource _loopCts;
+        private readonly object _loopGate = new object();
         private int _disposed;
 
         private DateTime _lastPollUtc = DateTime.MinValue;
@@ -55,13 +36,16 @@ namespace SVN.Core
 
         private void OnProjectChangedHandler(SVNProject project)
         {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             if (project == null || string.IsNullOrEmpty(project.workingDir)) return;
 
             string dir = project.workingDir;
-            UnityMainThreadDispatcher.Enqueue(() =>
+            EnqueueOnMainThread(() =>
             {
-                string current = svnManager?.WorkingDir?.Replace('\\', '/').TrimEnd('/');
-                string target = dir.Replace('\\', '/').TrimEnd('/');
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+
+                string current = NormalizeRoot(svnManager?.WorkingDir);
+                string target = NormalizeRoot(dir);
                 if (!string.Equals(current, target, StringComparison.OrdinalIgnoreCase))
                     return;
 
@@ -69,8 +53,7 @@ namespace SVN.Core
                     SVNLogBridge.UpdateUIField(svnUI.LockDisplayArea, "", append: false);
 
                 bool persisted = LoadPersisted(dir);
-                if (Enabled != persisted)
-                    Enabled = persisted;
+                SetEnabledInternal(persisted, persist: false);
 
                 if (persisted)
                     LogToLockPanel("<color=#00E5FF>[AutoLock]</color> Enabled (remembered for this project).");
@@ -82,20 +65,27 @@ namespace SVN.Core
         public bool Enabled
         {
             get => Interlocked.CompareExchange(ref _enabledFlag, 0, 0) == 1;
-            set
-            {
-                Interlocked.Exchange(ref _enabledFlag, value ? 1 : 0);
-                if (value) StartLoop();
-                else SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _loopCts, null));
+            set => SetEnabledInternal(value, persist: true);
+        }
 
+        private void SetEnabledInternal(bool value, bool persist)
+        {
+            if (Volatile.Read(ref _disposed) == 1 && value) return;
+
+            Interlocked.Exchange(ref _enabledFlag, value ? 1 : 0);
+            if (value)
+                StartLoop();
+            else
+                StopLoop();
+
+            if (persist)
                 Persist(value);
-            }
         }
 
         // ================== PERSYSTENCJA ==================
 
         private static string PrefsKey(string workingDir) =>
-            "SVN_AutoLock_" + (workingDir ?? "").Replace('\\', '/').TrimEnd('/').ToUpperInvariant();
+            "SVN_AutoLock_" + NormalizeRoot(workingDir).ToUpperInvariant();
 
         private static bool LoadPersisted(string workingDir)
         {
@@ -117,15 +107,13 @@ namespace SVN.Core
                 if (UnityMainThreadDispatcher.IsMainThread)
                 {
                     PlayerPrefs.SetInt(PrefsKey(dir), value ? 1 : 0);
-                    PlayerPrefs.Save();
                 }
                 else
                 {
                     string snapshot = dir;
-                    UnityMainThreadDispatcher.Enqueue(() =>
+                    EnqueueOnMainThread(() =>
                     {
                         PlayerPrefs.SetInt(PrefsKey(snapshot), value ? 1 : 0);
-                        PlayerPrefs.Save();
                     });
                 }
             }
@@ -139,15 +127,29 @@ namespace SVN.Core
 
         private void StartLoop()
         {
-            if (Interlocked.Exchange(ref _loopRunning, 1) == 1) return;
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
 
-            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _loopCts, null));
+            CancellationToken token;
+            lock (_loopGate)
+            {
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+                if (Interlocked.Exchange(ref _loopRunning, 1) == 1) return;
 
-            var newCts = new CancellationTokenSource();
-            _loopCts = newCts;
-            var token = newCts.Token;
+                SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _loopCts, null));
+                var newCts = new CancellationTokenSource();
+                _loopCts = newCts;
+                token = newCts.Token;
+            }
 
             _ = Task.Run(() => LoopAsync(token));
+        }
+
+        private void StopLoop()
+        {
+            lock (_loopGate)
+            {
+                SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _loopCts, null));
+            }
         }
 
         private async Task LoopAsync(CancellationToken token)
@@ -156,16 +158,23 @@ namespace SVN.Core
 
             try
             {
-                while (Enabled && !token.IsCancellationRequested)
+                while (Enabled &&
+                       !token.IsCancellationRequested &&
+                       Volatile.Read(ref _disposed) == 0 &&
+                       !SVNLogBridge.IsShuttingDown)
                 {
-                    bool diskActivity = svnManager.DiskChangesDetected;
-                    bool fallbackDue = (DateTime.UtcNow - lastFallbackUtc).TotalMilliseconds >= FallbackIntervalMs;
-
-                    if ((diskActivity || fallbackDue) && CooldownPassed())
+                    var manager = svnManager;
+                    if (manager != null)
                     {
-                        bool ran = await TryPollAsync(token).ConfigureAwait(false);
-                        if (ran)
-                            lastFallbackUtc = DateTime.UtcNow;
+                        bool diskActivity = manager.DiskChangesDetected;
+                        bool fallbackDue = (DateTime.UtcNow - lastFallbackUtc).TotalMilliseconds >= FallbackIntervalMs;
+
+                        if ((diskActivity || fallbackDue) && CooldownPassed())
+                        {
+                            bool ran = await TryPollAsync(manager, token).ConfigureAwait(false);
+                            if (ran)
+                                lastFallbackUtc = DateTime.UtcNow;
+                        }
                     }
 
                     try { await Task.Delay(FlagCheckMs, token).ConfigureAwait(false); }
@@ -174,32 +183,41 @@ namespace SVN.Core
             }
             finally
             {
-                Interlocked.Exchange(ref _loopRunning, 0);
-                if (Enabled) StartLoop();
+                bool shouldRestart = false;
+                lock (_loopGate)
+                {
+                    Interlocked.Exchange(ref _loopRunning, 0);
+                    shouldRestart = Enabled &&
+                                    Volatile.Read(ref _disposed) == 0 &&
+                                    !SVNLogBridge.IsShuttingDown;
+                }
+
+                if (shouldRestart)
+                    StartLoop();
             }
         }
 
         private bool CooldownPassed() =>
             (DateTime.UtcNow - _lastPollUtc).TotalMilliseconds >= FastTriggerCooldownMs;
 
-        private async Task<bool> TryPollAsync(CancellationToken token)
+        private async Task<bool> TryPollAsync(SVNManager manager, CancellationToken token)
         {
             int waited = 0;
-            while ((svnManager.IsProcessing || svnManager.IsUpdateRunning) && waited < BusyWaitMaxMs)
+            while ((manager.IsProcessing || manager.IsUpdateRunning) && waited < BusyWaitMaxMs)
             {
                 try { await Task.Delay(500, token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return false; }
                 waited += 500;
             }
 
-            if (svnManager.IsProcessing || svnManager.IsUpdateRunning)
+            if (manager.IsProcessing || manager.IsUpdateRunning)
                 return false;
 
             _lastPollUtc = DateTime.UtcNow;
 
             try
             {
-                await PollOnceAsync(token).ConfigureAwait(false);
+                await PollOnceAsync(manager, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { return false; }
             catch (TimeoutException)
@@ -210,7 +228,7 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                LogThrottled(ref _lastErrorLogUtc, $"<color=#8B0000>>[AutoLock] {ex.Message}</color>");
+                LogThrottled(ref _lastErrorLogUtc, $"<color=#8B0000>>[AutoLock] {EscapeForTMP(ex.Message)}</color>");
             }
 
             return true;
@@ -218,16 +236,22 @@ namespace SVN.Core
 
         // ================== POLL ==================
 
-        private async Task PollOnceAsync(CancellationToken token)
+        private async Task PollOnceAsync(SVNManager manager, CancellationToken token)
         {
-            // === FIX P2 (race project switch): capture root; abort jeśli się zmieni.
-            string expectedRoot = SvnRunner.ForceCleanPath(svnManager.WorkingDir);
-            if (string.IsNullOrEmpty(expectedRoot) || !Directory.Exists(expectedRoot)) return;
+            string expectedRoot = SvnRunner.ForceCleanPath(manager.WorkingDir);
+            if (string.IsNullOrEmpty(expectedRoot)) return;
 
-            // === FIX P2 (token): RunAsync z token → SVN anulowalne przez timeout.
-            // Poprzednio GetFullStatusDictionaryAsync (bez token) — SVN leciał dalej.
+            try
+            {
+                if (!Directory.Exists(expectedRoot)) return;
+            }
+            catch
+            {
+                return;
+            }
+
             string statusOutput = await RunWithTimeoutAsync(
-                async ct => await SvnRunner.RunAsync("status --no-ignore", expectedRoot, token: ct).ConfigureAwait(false),
+                ct => SvnRunner.RunAsync("status --no-ignore", expectedRoot, token: ct),
                 token).ConfigureAwait(false);
 
             if (string.IsNullOrEmpty(statusOutput)) return;
@@ -235,10 +259,9 @@ namespace SVN.Core
             var modified = ParseModifiedFiles(statusOutput);
             if (modified.Count == 0) return;
 
-            // === FIX P2 (stale cache): odśwież cache locków PRZED decyzją "cudzy".
-            // Fail refresh → skip poll (nie decydujemy na starych danych).
-            var lockModule = svnManager.GetModule<SVNLock>();
-            if (lockModule != null && !svnManager.LockCache.IsValid())
+            var lockModule = manager.GetModule<SVNLock>();
+            var lockCache = manager.LockCache;
+            if (lockModule != null && lockCache != null && !lockCache.IsValid())
             {
                 try
                 {
@@ -254,24 +277,29 @@ namespace SVN.Core
                 catch (Exception ex)
                 {
                     LogThrottled(ref _lastErrorLogUtc,
-                        $"<color=#8B0000>>[AutoLock] Lock cache refresh failed — skipping poll: {ex.Message}</color>");
+                        $"<color=#8B0000>>[AutoLock] Lock cache refresh failed — skipping poll: {EscapeForTMP(ex.Message)}</color>");
                     return;
                 }
             }
 
-            string me = (svnManager.CurrentUserName ?? "").Trim();
+            string me = (manager.CurrentUserName ?? "").Trim();
             var toLock = new List<string>();
             int foreign = 0;
 
+            IDictionary<string, SVNLockDetails> locksDict = lockCache?.Locks;
+
             foreach (var p in modified)
             {
-                if (svnManager.LockCache.Locks.TryGetValue(NormalizePath(p), out var info))
+                if (locksDict != null && locksDict.TryGetValue(NormalizePath(p, expectedRoot), out var info))
                 {
-                    string owner = (info.Owner ?? "").Trim();
-                    if (owner.Equals(me, StringComparison.OrdinalIgnoreCase))
+                    string owner = (info?.Owner ?? "").Trim();
+                    if (!string.IsNullOrEmpty(owner) && owner.Equals(me, StringComparison.OrdinalIgnoreCase))
                         continue;
-                    foreign++;
-                    continue;
+                    if (!string.IsNullOrEmpty(owner))
+                    {
+                        foreign++;
+                        continue;
+                    }
                 }
                 toLock.Add(p);
             }
@@ -285,8 +313,7 @@ namespace SVN.Core
                 return;
             }
 
-            // === FIX P2 (race project switch): sprawdź root przed lock.
-            string currentRoot = SvnRunner.ForceCleanPath(svnManager.WorkingDir);
+            string currentRoot = SvnRunner.ForceCleanPath(manager.WorkingDir);
             if (!string.Equals(expectedRoot, currentRoot, StringComparison.OrdinalIgnoreCase))
             {
                 LogThrottled(ref _lastErrorLogUtc,
@@ -295,20 +322,27 @@ namespace SVN.Core
             }
 
             string targetsFile = Path.Combine(Path.GetTempPath(), $"svn_lock_{Guid.NewGuid():N}.txt");
-            await File.WriteAllLinesAsync(targetsFile, toLock, new UTF8Encoding(false), token).ConfigureAwait(false);
             try
             {
-                // === FIX P2 (token): lock też z tokenem — anulowalny.
+                await File.WriteAllLinesAsync(targetsFile, toLock, new UTF8Encoding(false), token).ConfigureAwait(false);
+
                 await RunWithTimeoutAsync(
-                    async ct => await SvnRunner.RunAsync($"lock --targets \"{targetsFile}\"", expectedRoot, token: ct).ConfigureAwait(false),
+                    ct => SvnRunner.RunAsync($"lock --targets \"{targetsFile}\"", expectedRoot, token: ct),
                     token).ConfigureAwait(false);
 
-                LogToLockPanel($"<color=green>[AutoLock] Locked {toLock.Count} file(s): " +
-                               $"{string.Join(", ", toLock.Select(Path.GetFileName))}</color>");
+                string names = string.Join(", ", toLock.Select(p => EscapeForTMP(Path.GetFileName(p))));
+                LogToLockPanel($"<color=green>[AutoLock] Locked {toLock.Count} file(s): {names}</color>");
 
                 SVNStatus.ClearLockCache();
-                _ = svnManager.GetModule<SVNLock>()?.RefreshLockCacheAsync(true);
-                PostToMainThread(() => svnManager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                var freshLockModule = manager.GetModule<SVNLock>();
+                if (freshLockModule != null)
+                {
+                    try { await freshLockModule.RefreshLockCacheAsync(true, token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { throw; }
+                    catch { }
+                }
+
+                EnqueueOnMainThread(() => manager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
             }
             finally
             {
@@ -318,10 +352,6 @@ namespace SVN.Core
 
         // ================== POMOCNICZE ==================
 
-        /// <summary>
-        /// === FIX P2: inline parse zamiast GetFullStatusDictionaryAsync
-        /// (metoda nie przyjmuje tokenu). Wyciągamy tylko M-files.
-        /// </summary>
         private static List<string> ParseModifiedFiles(string statusOutput)
         {
             var modified = new List<string>();
@@ -333,16 +363,11 @@ namespace SVN.Core
                 if (line.Length < 9) continue;
 
                 char contentStatus = line[0];
-                char propertyStatus = line[1];
-
-                // 'M' w kolumnie treści = real modified content.
-                // Property-only mod ( ' M') NIE lockujemy — AutoLock to content-trigger.
                 if (contentStatus != 'M') continue;
 
                 string p = line.Substring(8).Trim();
                 if (string.IsNullOrWhiteSpace(p)) continue;
 
-                // Pomiń znaki kontrolne (sporadyczne w svn output).
                 p = new string(p.Where(c => !char.IsControl(c) && c != '\u00A0').ToArray()).Trim();
                 if (string.IsNullOrWhiteSpace(p)) continue;
 
@@ -352,12 +377,6 @@ namespace SVN.Core
             return modified;
         }
 
-        /// <summary>
-        /// === FIX P2: Func<CancellationToken, Task<T>>. Linked CTS (outer + 60s)
-        /// przekazywany do op. Timeout NAPRAWDĘ anuluje SVN (przez SvnRunner token).
-        /// Brak Task.WhenAny → brak leaked delay task. Brak race "op się kończy
-        /// w trakcie delay".
-        /// </summary>
         private static async Task<T> RunWithTimeoutAsync<T>(
             Func<CancellationToken, Task<T>> op,
             CancellationToken outerToken)
@@ -371,7 +390,6 @@ namespace SVN.Core
             }
             catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !outerToken.IsCancellationRequested)
             {
-                // Timeout (a nie outer cancel) → TimeoutException dla logu.
                 throw new TimeoutException();
             }
         }
@@ -383,12 +401,15 @@ namespace SVN.Core
             LogToLockPanel(message);
         }
 
-        private string NormalizePath(string path)
+        private static string NormalizeRoot(string path) =>
+            (path ?? "").Replace('\\', '/').Trim().TrimEnd('/');
+
+        private static string NormalizePath(string path, string workingDir)
         {
             if (string.IsNullOrEmpty(path)) return "";
 
-            string root = svnManager.WorkingDir?.Replace("\\", "/").TrimEnd('/') ?? "";
-            path = path.Replace("\\", "/");
+            string root = NormalizeRoot(workingDir);
+            path = path.Replace('\\', '/');
 
             if (!string.IsNullOrEmpty(root) &&
                 path.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase))
@@ -398,9 +419,31 @@ namespace SVN.Core
             return path.TrimStart('/');
         }
 
+        private static string EscapeForTMP(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            if (s.IndexOf('<') < 0 && s.IndexOf('>') < 0) return s;
+            return s.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
+        }
+
+        private void EnqueueOnMainThread(Action action)
+        {
+            if (action == null || Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+            if (UnityMainThreadDispatcher.IsMainThread)
+            {
+                action();
+                return;
+            }
+            UnityMainThreadDispatcher.Enqueue(() =>
+            {
+                if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
+                    action();
+            });
+        }
+
         private void LogToLockPanel(string message, bool append = true)
         {
-            UnityMainThreadDispatcher.Enqueue(() =>
+            EnqueueOnMainThread(() =>
             {
                 if (svnUI?.LockDisplayArea != null)
                     SVNLogBridge.UpdateUIField(svnUI.LockDisplayArea, message, append: append);
@@ -416,10 +459,12 @@ namespace SVN.Core
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
 
             Interlocked.Exchange(ref _enabledFlag, 0);
-            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _loopCts, null));
+            StopLoop();
 
             if (svnManager != null)
                 svnManager.OnProjectChanged -= OnProjectChangedHandler;
+
+            GC.SuppressFinalize(this);
         }
     }
 }

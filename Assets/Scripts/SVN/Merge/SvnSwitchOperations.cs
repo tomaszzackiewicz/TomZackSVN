@@ -49,8 +49,9 @@ namespace SVN.Core
 
                 SvnWcInfo wc = await SvnWcInfo.ReadAsync(opDir, token).ConfigureAwait(false);
 
-                if (string.IsNullOrWhiteSpace(paths.RepoRootUrl))
-                    paths.RepoRootUrl = wc.RepoRoot;
+                string repoRoot = string.IsNullOrWhiteSpace(paths.RepoRootUrl)
+                    ? wc.RepoRoot
+                    : paths.RepoRootUrl;
 
                 plan.OpDir = opDir;
                 plan.CurrentUrl = wc.Url;
@@ -59,7 +60,7 @@ namespace SVN.Core
                 string repoPath = await ResolveSwitchTargetAsync(
                     opDir, paths, targetName, isTag, token).ConfigureAwait(false);
 
-                string targetUrl = SvnLayoutResolver.BuildUrl(paths.RepoRootUrl, repoPath);
+                string targetUrl = SvnLayoutResolver.BuildUrl(repoRoot, repoPath);
 
                 plan.TargetRepoPath = repoPath;
                 plan.TargetUrl = targetUrl;
@@ -80,6 +81,10 @@ namespace SVN.Core
 
                 return plan;
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (SvnPathException ex)
             {
                 plan.Message = ex.Message;
@@ -88,10 +93,10 @@ namespace SVN.Core
         }
 
         public static async Task<bool> ExecuteSwitchAsync(
-    SVNManager manager,
-    SvnSwitchPlan plan,
-    CancellationToken token,
-    Action<string> log)
+            SVNManager manager,
+            SvnSwitchPlan plan,
+            CancellationToken token,
+            Action<string> log)
         {
             log ??= _ => { };
 
@@ -122,16 +127,13 @@ namespace SVN.Core
 
                 log($"[Switch] {output}");
 
-                // 1. Aktualizujemy pliki w nowym katalogu
                 await SvnRunner.RunAsync("update", plan.OpDir, true, token).ConfigureAwait(false);
 
-                // === WYMUSZENIE AKTUALIZACJI PASKA STATUSU (SVNBar) ===
                 var bar = manager.GetModule<SVNBar>();
                 if (bar != null && manager.CurrentProject != null)
                 {
                     try
                     {
-                        // A. Budujemy świeży snapshot dla przełączonego katalogu (plan.OpDir)
                         var newSnapshot = await bar.BuildSnapshotAsync(
                             manager.CurrentProject,
                             plan.OpDir,
@@ -142,24 +144,21 @@ namespace SVN.Core
                         {
                             manager.CurrentSnapshot = newSnapshot;
 
-                            // B. Bezpiecznie resetujemy wewnętrzny stan paska na Idle, 
-                            // aby odblokować metodę renderującą (która normalnie by to zablokowała)
-                            var stateField = typeof(SVNBar).GetField("_state", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                            stateField?.SetValue(bar, BarState.Idle);
+                            var stateField = typeof(SVNBar).GetField(
+                                "_state",
+                                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                            if (stateField != null)
+                                stateField.SetValue(bar, BarState.Idle);
 
-                            // C. Renderujemy zaktualizowany snapshot na ekranie
                             bar.RenderFromSnapshot(newSnapshot);
                         }
                     }
                     catch (Exception ex)
                     {
-                        // W razie problemów z aktualizacją paska, nie przerywamy całej operacji switcha
                         log($"[Switch] Warning: Failed to auto-update status bar: {ex.Message}");
                     }
                 }
-                // ========================================================
 
-                // 2. Odświeżamy drzewo plików i statusy w głównym panelu
                 await manager.RefreshStatus().ConfigureAwait(false);
 
                 log($"[Switch] Switched to '{plan.TargetRepoPath}'.");
@@ -172,9 +171,13 @@ namespace SVN.Core
             }
             catch (Exception ex) when (IsAncestryError(ex))
             {
+                string anchor = string.Empty;
+                try { anchor = SvnPathSettings.LoadFor(manager.WorkingDir).WcAnchorLocalPath; }
+                catch { }
+
                 log($"[Switch] E195012: {ex.Message}");
                 log("[Switch] This is a path configuration error, not something to bypass:");
-                log($"[Switch]  - WC anchor: '{SvnPathSettings.LoadFor(manager.WorkingDir).WcAnchorLocalPath}'");
+                log($"[Switch]  - WC anchor: '{anchor}'");
                 log("[Switch]  - Target must share history with WC (svn copy, not svn add)");
                 log("[Switch]  - Check Settings > Path Settings and Validate ancestry");
                 return false;
@@ -214,21 +217,20 @@ namespace SVN.Core
         }
 
         static async Task<string> ResolveSwitchTargetAsync(
-    string opDir,
-    SvnPathSettings paths,
-    string name,
-    bool isTag,
-    CancellationToken token)
+            string opDir,
+            SvnPathSettings paths,
+            string name,
+            bool isTag,
+            CancellationToken token)
         {
             if (!SvnLayoutResolver.TryNormalizeRepoPath(name, out string p, out string err))
                 throw new SvnPathException(err);
 
-            // If it's a full path (e.g., "branches/New"), use it directly
             if (p.Contains("/"))
                 return SvnLayoutResolver.ResolveSourceRepoPath(p, paths);
 
-            List<string> candidates = new List<string>();
-            List<string> checkedUrls = new List<string>();
+            var candidates = new List<string>();
+            var checkedUrls = new List<string>();
 
             if (isTag)
             {
@@ -243,17 +245,17 @@ namespace SVN.Core
                 candidates.Add($"{paths.TagsRepoPath}/{p}");
             }
 
-            List<string> existing = new List<string>();
+            var existing = new List<string>();
 
             foreach (string candidate in candidates)
             {
+                token.ThrowIfCancellationRequested();
+
                 string url = SvnLayoutResolver.BuildUrl(paths.RepoRootUrl, candidate);
                 checkedUrls.Add($"  - {candidate}");
 
                 if (await RemotePathExistsAsync(url, opDir, token).ConfigureAwait(false))
-                {
                     existing.Add(candidate);
-                }
             }
 
             if (existing.Count == 1)
@@ -264,7 +266,6 @@ namespace SVN.Core
                     $"Name '{name}' is ambiguous. Found in:\n" +
                     string.Join("\n", existing.Select(x => "  " + x)));
 
-            // === CLEAR, ACTIONABLE ERROR MESSAGE ===
             string triedList = string.Join("\n", checkedUrls);
             throw new SvnPathException(
                 $"Could not find '{name}' in the repository.\n\n" +
@@ -288,14 +289,16 @@ namespace SVN.Core
                 if (string.IsNullOrWhiteSpace(output) || IsSvnErrorOutput(output))
                     return false;
 
-                XmlDocument doc = new XmlDocument();
+                var doc = new XmlDocument { XmlResolver = null };
                 doc.LoadXml(output);
                 return doc.SelectSingleNode("info/entry") != null;
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch
             {
-                // If svn info throws an exception (e.g., path doesn't exist, network issue), 
-                // it simply means the path is not valid. Return false safely.
                 return false;
             }
         }
@@ -310,7 +313,7 @@ namespace SVN.Core
 
             try
             {
-                XmlDocument doc = new XmlDocument();
+                XmlDocument doc = new XmlDocument { XmlResolver = null };
                 doc.LoadXml(output);
 
                 XmlNodeList entries = doc.SelectNodes("status/target/entry");

@@ -6,125 +6,206 @@ namespace SVN.Core
 {
     public class AsyncReaderWriterLock : IDisposable
     {
-        private readonly SemaphoreSlim _writeSemaphore = new(1, 1);
-        private readonly SemaphoreSlim _readSemaphore = new(1, 1);
+        private readonly object _syncRoot = new();
+        private SemaphoreSlim _writeSemaphore = new(1, 1);
+        private SemaphoreSlim _readSemaphore = new(1, 1);
         private int _readers;
-        private bool _disposed;
+        private int _disposed;
 
         public async Task EnterReadAsync(CancellationToken token = default)
         {
             ThrowIfDisposed();
 
-            await _readSemaphore.WaitAsync(token).ConfigureAwait(false);
+            SemaphoreSlim readSem;
+            SemaphoreSlim writeSem;
+            lock (_syncRoot)
+            {
+                ThrowIfDisposed();
+                readSem = _readSemaphore;
+                writeSem = _writeSemaphore;
+            }
 
+            await readSem.WaitAsync(token).ConfigureAwait(false);
+
+            bool enteredWriteForFirstReader = false;
             try
             {
-                _readers++;
+                int currentReaders = Volatile.Read(ref _readers) + 1;
+                Volatile.Write(ref _readers, currentReaders);
 
-                try
+                if (currentReaders == 1)
                 {
-                    if (_readers == 1)
-                        await _writeSemaphore.WaitAsync(token).ConfigureAwait(false);
+                    await writeSem.WaitAsync(token).ConfigureAwait(false);
+                    enteredWriteForFirstReader = true;
                 }
-                catch
+            }
+            catch
+            {
+                int decremented = Volatile.Read(ref _readers) - 1;
+                if (decremented < 0) decremented = 0;
+                Volatile.Write(ref _readers, decremented);
+
+                if (enteredWriteForFirstReader)
                 {
-                    _readers--;
-                    throw;
+                    try { writeSem.Release(); }
+                    catch (SemaphoreFullException) { }
+                    catch (ObjectDisposedException) { }
                 }
+                throw;
             }
             finally
             {
-                _readSemaphore.Release();
+                try { readSem.Release(); }
+                catch (SemaphoreFullException) { }
+                catch (ObjectDisposedException) { }
             }
         }
 
         public void ExitRead()
         {
-            ThrowIfDisposed();
-            _readSemaphore.Wait();
+            if (Volatile.Read(ref _disposed) == 1) return;
 
+            SemaphoreSlim readSem;
+            SemaphoreSlim writeSem;
+            lock (_syncRoot)
+            {
+                if (Volatile.Read(ref _disposed) == 1) return;
+                readSem = _readSemaphore;
+                writeSem = _writeSemaphore;
+            }
+
+            readSem.Wait();
             try
             {
-                _readers--;
-                if (_readers == 0)
-                    _writeSemaphore.Release();
+                int currentReaders = Volatile.Read(ref _readers) - 1;
+                if (currentReaders < 0) currentReaders = 0;
+                Volatile.Write(ref _readers, currentReaders);
+
+                if (currentReaders == 0)
+                {
+                    try { writeSem.Release(); }
+                    catch (SemaphoreFullException) { }
+                    catch (ObjectDisposedException) { }
+                }
             }
             finally
             {
-                _readSemaphore.Release();
+                try { readSem.Release(); }
+                catch (SemaphoreFullException) { }
+                catch (ObjectDisposedException) { }
             }
         }
 
         public async Task ExitReadAsync(CancellationToken token = default)
         {
-            ThrowIfDisposed();
-            await _readSemaphore.WaitAsync(token).ConfigureAwait(false);
+            if (Volatile.Read(ref _disposed) == 1) return;
 
+            SemaphoreSlim readSem;
+            SemaphoreSlim writeSem;
+            lock (_syncRoot)
+            {
+                if (Volatile.Read(ref _disposed) == 1) return;
+                readSem = _readSemaphore;
+                writeSem = _writeSemaphore;
+            }
+
+            await readSem.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                _readers--;
-                if (_readers == 0)
-                    _writeSemaphore.Release();
+                int currentReaders = Volatile.Read(ref _readers) - 1;
+                if (currentReaders < 0) currentReaders = 0;
+                Volatile.Write(ref _readers, currentReaders);
+
+                if (currentReaders == 0)
+                {
+                    try { writeSem.Release(); }
+                    catch (SemaphoreFullException) { }
+                    catch (ObjectDisposedException) { }
+                }
             }
             finally
             {
-                _readSemaphore.Release();
+                try { readSem.Release(); }
+                catch (SemaphoreFullException) { }
+                catch (ObjectDisposedException) { }
             }
         }
 
         public async Task EnterWriteAsync(CancellationToken token = default)
         {
             ThrowIfDisposed();
-            await _writeSemaphore.WaitAsync(token).ConfigureAwait(false);
+
+            SemaphoreSlim writeSem;
+            lock (_syncRoot)
+            {
+                ThrowIfDisposed();
+                writeSem = _writeSemaphore;
+            }
+
+            await writeSem.WaitAsync(token).ConfigureAwait(false);
         }
 
         public void ExitWrite()
         {
-            ThrowIfDisposed();
-            _writeSemaphore.Release();
+            if (Volatile.Read(ref _disposed) == 1) return;
+
+            SemaphoreSlim writeSem;
+            lock (_syncRoot)
+            {
+                if (Volatile.Read(ref _disposed) == 1) return;
+                writeSem = _writeSemaphore;
+            }
+
+            try { writeSem.Release(); }
+            catch (SemaphoreFullException) { }
+            catch (ObjectDisposedException) { }
         }
 
-        /// <summary>
-        /// === FIX (editor domain reload): reset stanu po przerwanym Play mode.
-        ///
-        /// Gdy w edytorze z wyłączonym Domain Reload zatrzymasz Play w trakcie
-        /// operacji (np. w trakcie refreshu), semafory zostają zajęte. Static
-        /// lock żyje dalej → następna sesja Play zaczyna z zablokowanym lockiem
-        /// → pierwszy EnterWriteAsync deadlockuje.
-        ///
-        /// Reset: oddaj wszystkie zajęte sloty (Wait(0) w pętli + Release),
-        /// wyzeruj licznik czytelników, wyczyść flagę disposed.
-        ///
-        /// Wywołać z SvnEditorLifecycle.OnPlayModeStateChanged (razem z
-        /// SvnRunner.ResetStaticState).
-        /// </summary>
         public void ResetForEditorReload()
         {
-            // Drain write semaphore slots
-            while (_writeSemaphore.Wait(0))
-                _writeSemaphore.Release();
+            SemaphoreSlim oldWrite;
+            SemaphoreSlim oldRead;
 
-            // Drain read semaphore slots
-            while (_readSemaphore.Wait(0))
-                _readSemaphore.Release();
+            lock (_syncRoot)
+            {
+                oldWrite = _writeSemaphore;
+                oldRead = _readSemaphore;
 
-            _readers = 0;
-            _disposed = false;
+                _writeSemaphore = new SemaphoreSlim(1, 1);
+                _readSemaphore = new SemaphoreSlim(1, 1);
+                Volatile.Write(ref _readers, 0);
+                Volatile.Write(ref _disposed, 0);
+            }
+
+            try { oldWrite?.Dispose(); } catch { }
+            try { oldRead?.Dispose(); } catch { }
         }
 
-        /// <summary>
-        /// NIE disposujemy semaforów — statyczne instancje muszą przetrwać
-        /// kolejne sesje Play (edytor z wył. Domain Reload). SemaphoreSlim
-        /// nie ma zasobów natywnych do zwolnienia w tej konfiguracji.
-        /// </summary>
         public void Dispose()
         {
-            _disposed = true;
+            if (Interlocked.Exchange(ref _disposed, 1) == 1)
+                return;
+
+            SemaphoreSlim oldWrite;
+            SemaphoreSlim oldRead;
+
+            lock (_syncRoot)
+            {
+                oldWrite = _writeSemaphore;
+                oldRead = _readSemaphore;
+                _writeSemaphore = null;
+                _readSemaphore = null;
+                Volatile.Write(ref _readers, 0);
+            }
+
+            try { oldWrite?.Dispose(); } catch { }
+            try { oldRead?.Dispose(); } catch { }
+            GC.SuppressFinalize(this);
         }
 
         private void ThrowIfDisposed()
         {
-            if (_disposed)
+            if (Volatile.Read(ref _disposed) == 1)
                 throw new ObjectDisposedException(nameof(AsyncReaderWriterLock));
         }
     }

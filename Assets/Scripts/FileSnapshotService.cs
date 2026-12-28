@@ -5,14 +5,25 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace SVN.Core
 {
+    public enum SnapshotSource
+    {
+        Local = 0,
+        SvnRevision = 1
+    }
+
     [Serializable]
     public sealed class FileSnapshotEntry
     {
         public string Id;
+        public SnapshotSource Source = SnapshotSource.Local;
+        public string Revision;
+        public string Author;
         public string TargetFullPath;
         public string OriginalFileName;
         public string StoredFileName;
@@ -377,5 +388,94 @@ namespace SVN.Core
             return clean.Length > 40 ? clean.Substring(0, 40) : clean;
         }
 
+        public async Task<List<FileSnapshotEntry>> GetSvnRevisionSnapshotsAsync(
+    string workingDir,
+    string fullPath,
+    int limit = 15,
+    CancellationToken token = default)
+        {
+            var result = new List<FileSnapshotEntry>();
+            if (string.IsNullOrWhiteSpace(workingDir) || string.IsNullOrWhiteSpace(fullPath))
+                return result;
+
+            string relPath = fullPath.Replace('\\', '/');
+            string cleanRoot = workingDir.Replace('\\', '/').TrimEnd('/');
+            if (relPath.StartsWith(cleanRoot + "/", StringComparison.OrdinalIgnoreCase))
+                relPath = relPath.Substring(cleanRoot.Length + 1);
+
+            string xml = await SvnRunner.RunAsync(
+                $"log --xml -l {Math.Clamp(limit, 1, 100)} \"{relPath}\"",
+                workingDir,
+                token: token).ConfigureAwait(false);
+
+            if (string.IsNullOrWhiteSpace(xml))
+                return result;
+
+            var doc = new System.Xml.XmlDocument();
+            doc.LoadXml(xml);
+
+            var logEntries = doc.SelectNodes("//logentry");
+            if (logEntries == null)
+                return result;
+
+            string fileName = Path.GetFileName(fullPath);
+            foreach (System.Xml.XmlNode node in logEntries)
+            {
+                string rev = node.Attributes?["revision"]?.Value ?? string.Empty;
+                if (string.IsNullOrEmpty(rev)) continue;
+
+                string author = node.SelectSingleNode("author")?.InnerText ?? string.Empty;
+                string dateRaw = node.SelectSingleNode("date")?.InnerText ?? string.Empty;
+                string msg = (node.SelectSingleNode("msg")?.InnerText ?? string.Empty).Trim();
+                if (msg.Length > 80) msg = msg.Substring(0, 80) + "...";
+
+                string formattedDate = DateTime.TryParse(dateRaw, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AdjustToUniversal, out var dt)
+                    ? dt.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)
+                    : dateRaw;
+
+                result.Add(new FileSnapshotEntry
+                {
+                    Id = $"svn_r{rev}",
+                    Source = SnapshotSource.SvnRevision,
+                    Revision = rev,
+                    Author = author,
+                    TargetFullPath = fullPath,
+                    OriginalFileName = fileName,
+                    StoredFileName = string.Empty,
+                    CreatedAtIso = formattedDate,
+                    Description = string.IsNullOrWhiteSpace(msg)
+                        ? $"SVN r{rev} ({author})"
+                        : $"SVN r{rev} · {author}: {msg}",
+                    SizeBytes = -1 // nieznany bez pobrania treści
+                });
+            }
+
+            return result;
+        }
+
+        public async Task<string> MaterializeRevisionToTempAsync(
+            string workingDir,
+            string fullPath,
+            string revision,
+            CancellationToken token = default)
+        {
+            string tempDir = Path.Combine(_rootDir, "_svn_rev_cache");
+            Directory.CreateDirectory(tempDir);
+
+            string safeName = SanitizeFileNameWithoutExt(Path.GetFileNameWithoutExtension(fullPath));
+            string ext = SanitizeExtension(Path.GetExtension(fullPath));
+            string outFile = Path.Combine(tempDir, $"{safeName}_r{revision}{ext}");
+
+            string content = await SvnRunner.RunAsync(
+                $"cat -r {revision} \"{fullPath}\"",
+                workingDir,
+                token: token).ConfigureAwait(false);
+
+            await File.WriteAllTextAsync(outFile, content ?? string.Empty, new UTF8Encoding(false), token)
+                .ConfigureAwait(false);
+
+            return outFile;
+        }
     }
 }

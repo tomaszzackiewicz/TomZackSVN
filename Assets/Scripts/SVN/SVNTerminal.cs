@@ -18,7 +18,9 @@ namespace SVN.Core
 
         private CancellationTokenSource _cts;
         private readonly object _ctsLock = new object();
+        private readonly object _historyLock = new object();
         private int _isBusy; // 0 = free, 1 = busy
+        private int _ownsProcessing;
         private int _disposed;
 
         private TMP_InputField _terminalInputField;
@@ -26,6 +28,9 @@ namespace SVN.Core
 
         public SVNTerminal(SVNUI ui, SVNManager manager) : base(ui, manager)
         {
+            if (!SVNLogBridge.IsShuttingDown)
+                UnityMainThreadDispatcher.EnsureExists();
+
             if (ui != null)
             {
                 _terminalInputField = ui.TerminalInputField;
@@ -53,36 +58,40 @@ namespace SVN.Core
 
         public void Cancel()
         {
+            if (Volatile.Read(ref _disposed) == 1) return;
+
+            CancellationTokenSource localCts;
             lock (_ctsLock)
             {
-                if (_cts == null) return;
-                SVNLogBridge.LogLine("<color=#FFD700>[TERMINAL] Cancelling…</color>", append: true);
-                try { _cts.Cancel(); }
-                catch (ObjectDisposedException) { }
+                localCts = _cts;
+                if (localCts == null) return;
             }
+
+            if (!SVNLogBridge.IsShuttingDown)
+                SVNLogBridge.LogLine("<color=#FFD700>[TERMINAL] Cancelling…</color>", append: true);
+
+            try { localCts.Cancel(); }
+            catch (ObjectDisposedException) { }
         }
 
         public async void ExecuteTerminalCommand()
         {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+
             try
             {
-                await ExecuteTerminalCommandAsync();
+                await ExecuteTerminalCommandAsync().ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                TerminalWriteLineSafe($"<color=#FF0000>Critical Terminal Error: {ex.Message}</color>");
+                TerminalWriteLineSafe($"<color=#FF0000>Critical Terminal Error: {EscapeForTMP(ex.Message)}</color>");
                 Debug.LogException(ex);
             }
         }
 
         private async Task ExecuteTerminalCommandAsync()
         {
-            // === FIX K1: całość pracy między zajęciem _isBusy a zwolnieniem MUSI
-            // być w try/finally. Wcześniej ~60 linii preprocessingu (w tym
-            // TryParseCheckoutArgs → Path.GetFullPath na tekście od użytkownika)
-            // stało PRZED try — wyjątek tam (np. illegal chars w ścieżce checkoutu)
-            // zostawiał _isBusy == 1 NA ZAWSZE → terminal martwy do restartu.
-            // Teraz: acquire → try natychmiast → finally zwalnia bezwarunkowo.
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             if (Interlocked.CompareExchange(ref _isBusy, 1, 0) == 1)
                 return;
 
@@ -90,28 +99,39 @@ namespace SVN.Core
 
             try
             {
-                if (_terminalInputField == null) return;
+                var inputField = _terminalInputField;
+                if (inputField == null) return;
 
-                string rawInput = _terminalInputField.text?.Trim();
+                string rawInput = inputField.text?.Trim();
                 if (string.IsNullOrWhiteSpace(rawInput)) return;
 
                 if (rawInput.Equals("cls", StringComparison.OrdinalIgnoreCase) ||
                     rawInput.Equals("clear", StringComparison.OrdinalIgnoreCase))
                 {
-                    ClearLog();
-                    _terminalInputField.text = "";
-                    _terminalInputField.ActivateInputField();
+                    UnityMainThreadDispatcher.Enqueue(() =>
+                    {
+                        if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+                        ClearLog();
+                        if (_terminalInputField != null)
+                        {
+                            _terminalInputField.text = "";
+                            _terminalInputField.ActivateInputField();
+                        }
+                    });
                     return;
                 }
 
-                if (commandHistory.Count == 0 ||
-                    !string.Equals(commandHistory[^1], rawInput, StringComparison.Ordinal))
+                lock (_historyLock)
                 {
-                    if (commandHistory.Count >= MaxHistory)
-                        commandHistory.RemoveAt(0);
-                    commandHistory.Add(rawInput);
+                    if (commandHistory.Count == 0 ||
+                        !string.Equals(commandHistory[^1], rawInput, StringComparison.Ordinal))
+                    {
+                        if (commandHistory.Count >= MaxHistory)
+                            commandHistory.RemoveAt(0);
+                        commandHistory.Add(rawInput);
+                    }
+                    historyIndex = -1;
                 }
-                historyIndex = -1;
 
                 string cmd = rawInput;
                 if (cmd.StartsWith("svn ", StringComparison.OrdinalIgnoreCase))
@@ -119,7 +139,7 @@ namespace SVN.Core
 
                 if (string.IsNullOrWhiteSpace(cmd))
                 {
-                    TerminalWriteLineSafe("<color=#FFCC00>Usage: svn <command></color>");
+                    TerminalWriteLineSafe("<color=#FFCC00>Usage: svn &lt;command&gt;</color>");
                     return;
                 }
 
@@ -131,32 +151,30 @@ namespace SVN.Core
                 if (!string.IsNullOrWhiteSpace(keyPath))
                 {
                     SvnRunner.KeyPath = keyPath;
-                    TerminalWriteLineSafe($"<color=#00E5FF>[SSH] Using key: {keyPath}</color>");
+                    TerminalWriteLineSafe($"<color=#00E5FF>[SSH] Using key: {EscapeForTMP(keyPath)}</color>");
                 }
 
                 cmd = AddIfMissing(cmd, "--non-interactive");
                 cmd = AddIfMissing(cmd, "--trust-server-cert");
 
-                _terminalInputField.text = "";
-                TerminalWriteLineSafe($"<color=#FFFF00>> svn {cmd}</color>");
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+                    if (_terminalInputField != null && _terminalInputField.text?.Trim() == rawInput)
+                        _terminalInputField.text = "";
+                });
 
+                TerminalWriteLineSafe($"<color=#FFFF00>&gt; svn {EscapeForTMP(cmd)}</color>");
+
+                Interlocked.Exchange(ref _ownsProcessing, 1);
                 IsProcessing = true;
 
                 lock (_ctsLock)
                 {
-                    // === FIX Ś2: delayed dispose poprzedniego CTS (spójny wzorzec z
-                    // resztą aplikacji). W praktyce _cts powinno być tu już null
-                    // (_isBusy serializuje komendy), ale obrona zostaje.
                     var oldCts = _cts;
+                    _cts = null;
                     if (oldCts != null)
-                    {
-                        try { oldCts.Cancel(); } catch (ObjectDisposedException) { }
-                        _cts = null;
-                        _ = Task.Delay(1000).ContinueWith(_ =>
-                        {
-                            try { oldCts.Dispose(); } catch { }
-                        });
-                    }
+                        SVNShared.CancelAndDisposeLater(oldCts);
 
                     cts = new CancellationTokenSource();
                     _cts = cts;
@@ -164,7 +182,8 @@ namespace SVN.Core
 
                 CancellationToken token = cts.Token;
 
-                string workDir = svnManager.WorkingDir;
+                var manager = svnManager;
+                string workDir = manager?.WorkingDir;
                 if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir))
                 {
                     TerminalWriteLineSafe("<color=#FFAA00>No valid working directory. Command aborted.</color>");
@@ -178,10 +197,11 @@ namespace SVN.Core
                 if (firstWord.Equals("checkout", StringComparison.OrdinalIgnoreCase) ||
                     firstWord.Equals("co", StringComparison.OrdinalIgnoreCase))
                 {
-                    TryParseCheckoutArgs(originalCmd, out checkoutUrl, out checkoutLocalPath);
+                    TryParseCheckoutArgs(originalCmd, workDir, out checkoutUrl, out checkoutLocalPath);
                 }
 
-                await svnManager.CancelBackgroundTasksAsync();
+                if (manager != null)
+                    await manager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
                 int exitCode = await SvnRunner.RunStreamedAsync(
                     cmd,
@@ -189,9 +209,11 @@ namespace SVN.Core
                     line =>
                     {
                         if (string.IsNullOrWhiteSpace(line)) return;
-                        UnityMainThreadDispatcher.Enqueue(() => TerminalWriteLine(line));
+                        if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+                        string safeLine = EscapeForTMP(line);
+                        UnityMainThreadDispatcher.Enqueue(() => TerminalWriteLine(safeLine));
                     },
-                    token);
+                    token).ConfigureAwait(false);
 
                 if (exitCode != 0)
                 {
@@ -214,8 +236,8 @@ namespace SVN.Core
                     }
                 }
 
-                if (ShouldRefresh(GetCommandName(cmd)))
-                    await svnManager.RefreshStatus();
+                if (manager != null && Volatile.Read(ref _disposed) == 0 && ShouldRefresh(GetCommandName(cmd)))
+                    await manager.RefreshStatus().ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -223,45 +245,42 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                TerminalWriteLineSafe($"<color=#FF0000>Terminal Error: {ex.Message}</color>");
+                TerminalWriteLineSafe($"<color=#FF0000>Terminal Error: {EscapeForTMP(ex.Message)}</color>");
                 Debug.LogException(ex);
             }
             finally
             {
-                // === FIX K1: bezwarunkowe zwolnienie — niezależnie od tego, KTÓRĄ
-                // ścieżką wyszliśmy (także wyjątkiem z preprocessingu).
                 CleanupAfterCommand(cts);
             }
         }
 
         private void CleanupAfterCommand(CancellationTokenSource cts)
         {
-            IsProcessing = false;
+            if (Interlocked.Exchange(ref _ownsProcessing, 0) == 1)
+                IsProcessing = false;
+
             Interlocked.Exchange(ref _isBusy, 0);
 
             lock (_ctsLock)
             {
                 if (cts != null && ReferenceEquals(_cts, cts))
-                {
                     _cts = null;
-                }
-                // === FIX Ś2: dispose odroczony — token może być jeszcze zarejestrowany
-                // w umierającym procesie svn (Cancel z zewnątrz ratuje ObjectDisposedException,
-                // ale nie musimy nawet na niego liczyć).
-                if (cts != null)
-                {
-                    _ = Task.Delay(1000).ContinueWith(_ =>
-                    {
-                        try { cts.Dispose(); } catch { }
-                    });
-                }
             }
 
-            UnityMainThreadDispatcher.Enqueue(() =>
-                _terminalInputField?.ActivateInputField());
+            if (cts != null)
+                SVNShared.CancelAndDisposeLater(cts);
+
+            if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
+            {
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
+                        _terminalInputField?.ActivateInputField();
+                });
+            }
         }
 
-        private void TryParseCheckoutArgs(string cmd, out string url, out string localPath)
+        private static void TryParseCheckoutArgs(string cmd, string baseDir, out string url, out string localPath)
         {
             url = null;
             localPath = null;
@@ -279,7 +298,7 @@ namespace SVN.Core
                     int start = i;
                     while (i < cmd.Length && cmd[i] != '"') i++;
                     tokens.Add(cmd[start..i]);
-                    if (i < cmd.Length) i++; // skip closing "
+                    if (i < cmd.Length) i++;
                 }
                 else
                 {
@@ -309,29 +328,22 @@ namespace SVN.Core
             {
                 localPath = tokens[urlIdx + 1];
 
-                // === FIX K1 (źródło): Path.GetFullPath na tekście użytkownika RZUCA
-                // przy nielegalnych znakach ścieżki — wcześniej wyjątek uciekał przed
-                // try/finally i blokował terminal na stałe. Teraz: porażka normalizacji
-                // = ścieżka nieznana (checkout się wykona, ale bez auto-rejestracji
-                // projektu — użytkownik doda go ręcznie).
                 try
                 {
                     if (!Path.IsPathRooted(localPath))
-                    {
-                        string baseDir = svnManager.WorkingDir ?? "";
-                        localPath = Path.GetFullPath(Path.Combine(baseDir, localPath));
-                    }
+                        localPath = Path.GetFullPath(Path.Combine(baseDir ?? "", localPath));
                 }
                 catch
                 {
-                    // nie udało się znormalizować — zostawiamy surową wartość;
-                    // check .svn poniżej najpewniej i tak jej nie znajdzie
+                    // nie udało się znormalizować — zostawiamy surową wartość
                 }
             }
         }
 
         private void RegisterProjectAfterCheckout(string url, string localPath, string keyPath)
         {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+
             try
             {
                 string projectName = Path.GetFileName(localPath.TrimEnd('/', '\\'));
@@ -352,13 +364,13 @@ namespace SVN.Core
 
                 RegisterProjectInSettings(localPath, url, keyPath);
                 SVNLogBridge.LogLine(
-                    $"<color=green>Project '{projectName}' loaded successfully.</color>",
+                    $"<color=green>Project '{EscapeForTMP(projectName)}' loaded successfully.</color>",
                     append: true);
             }
             catch (Exception ex)
             {
                 SVNLogBridge.LogLine(
-                    $"<color=#FFAA00>Failed to load project after checkout: {ex.Message}</color>",
+                    $"<color=#FFAA00>Failed to load project after checkout: {EscapeForTMP(ex.Message)}</color>",
                     append: true);
             }
         }
@@ -367,7 +379,6 @@ namespace SVN.Core
         {
             if (string.IsNullOrWhiteSpace(path)) return;
 
-            // === S1: atomowe
             ProjectSettings.AddOrUpdateProject(path, (p, created) =>
             {
                 if (created)
@@ -379,8 +390,7 @@ namespace SVN.Core
             });
 
             string normalizedPath = path.Replace("\\", "/").TrimEnd('/');
-            PlayerPrefs.SetString("SVN_LastOpenedProjectPath", normalizedPath);
-            PlayerPrefs.Save();
+            SVNPrefs.SetString("SVN_LastOpenedProjectPath", normalizedPath);
         }
 
         private static string GetRepoNameFromUrl(string url)
@@ -458,13 +468,23 @@ namespace SVN.Core
                 "patch";
         }
 
+        private static string EscapeForTMP(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            if (s.IndexOf('<') < 0 && s.IndexOf('>') < 0) return s;
+            return s.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
+        }
+
         private void TerminalWriteLineSafe(string message)
         {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             UnityMainThreadDispatcher.Enqueue(() => TerminalWriteLine(message));
         }
 
         private void TerminalWriteLine(string message)
         {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+
             if (_consoleOutput != null)
             {
                 _consoleOutput.text += message + "\n";
@@ -513,6 +533,8 @@ namespace SVN.Core
         private bool TryExtractKeyPath(ref string command, out string keyPath)
         {
             keyPath = null;
+            if (Volatile.Read(ref _disposed) == 1) return false;
+
             const string keyArg = "--key";
 
             int idx = command.IndexOf(keyArg, StringComparison.OrdinalIgnoreCase);
@@ -567,13 +589,13 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                TerminalWriteLineSafe($"<color=#FF0000>Invalid path: {ex.Message}</color>");
+                TerminalWriteLineSafe($"<color=#FF0000>Invalid path: {EscapeForTMP(ex.Message)}</color>");
                 return false;
             }
 
             if (!File.Exists(keyPath))
             {
-                TerminalWriteLineSafe($"<color=#FF0000>Key not found: {keyPath}</color>");
+                TerminalWriteLineSafe($"<color=#FF0000>Key not found: {EscapeForTMP(keyPath)}</color>");
                 return false;
             }
 
@@ -584,14 +606,10 @@ namespace SVN.Core
 
         public void HandleHistoryNavigation()
         {
-            if (_terminalInputField == null ||
-                commandHistory.Count == 0 ||
-                !_terminalInputField.isFocused)
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+            if (_terminalInputField == null || !_terminalInputField.isFocused)
                 return;
 
-            // === FIX Ś1: Input.GetKeyDown wymaga Legacy Input Managera — przy
-            // projekcie na nowym Input System rzuca InvalidOperationException
-            // CO KLATKĘ (jeśli metoda wołana z Update). Guard + cichy fallback.
             bool up, down;
             try
             {
@@ -600,31 +618,36 @@ namespace SVN.Core
             }
             catch (InvalidOperationException)
             {
-                return; // nowy Input System bez legacy — historia przez strzałki wyłączona
+                return;
             }
 
-            if (up)
+            lock (_historyLock)
             {
-                if (historyIndex == -1)
-                    historyIndex = commandHistory.Count - 1;
-                else if (historyIndex > 0)
-                    historyIndex--;
+                if (commandHistory.Count == 0) return;
 
-                UpdateHistoryField();
-            }
-            else if (down)
-            {
-                if (historyIndex == -1) return;
-
-                if (historyIndex < commandHistory.Count - 1)
+                if (up)
                 {
-                    historyIndex++;
+                    if (historyIndex == -1)
+                        historyIndex = commandHistory.Count - 1;
+                    else if (historyIndex > 0)
+                        historyIndex--;
+
                     UpdateHistoryField();
                 }
-                else
+                else if (down)
                 {
-                    historyIndex = -1;
-                    _terminalInputField.text = "";
+                    if (historyIndex == -1) return;
+
+                    if (historyIndex < commandHistory.Count - 1)
+                    {
+                        historyIndex++;
+                        UpdateHistoryField();
+                    }
+                    else
+                    {
+                        historyIndex = -1;
+                        _terminalInputField.text = "";
+                    }
                 }
             }
         }
@@ -652,10 +675,8 @@ namespace SVN.Core
 
         public void Dispose()
         {
-            // === FIX: atomowy wzorzec _disposed (spójny z resztą modułów).
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
 
-            Cancel();
             CancellationTokenSource localCts;
             lock (_ctsLock)
             {
@@ -664,13 +685,9 @@ namespace SVN.Core
             }
 
             if (localCts != null)
-            {
-                try { localCts.Cancel(); } catch (ObjectDisposedException) { }
-                _ = Task.Delay(1000).ContinueWith(_ =>
-                {
-                    try { localCts.Dispose(); } catch { }
-                });
-            }
+                SVNShared.CancelAndDisposeLater(localCts);
+
+            GC.SuppressFinalize(this);
         }
     }
 }

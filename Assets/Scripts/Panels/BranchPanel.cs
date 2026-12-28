@@ -1,3 +1,5 @@
+using System;
+using System.Threading.Tasks;
 using SVN.Core;
 using UnityEngine;
 
@@ -5,53 +7,204 @@ public class BranchPanel : MonoBehaviour
 {
     private SVNUI svnUI;
     private SVNManager svnManager;
+    private bool _isDestroyed;
+
+    private void Awake()
+    {
+        _isDestroyed = false;
+    }
 
     private void OnEnable()
     {
-        svnUI = SVNUI.Instance;
-        svnManager = SVNManager.Instance;
+        _isDestroyed = false;
 
-        SvnPathSettingsOperations.RefreshPathStatus(svnUI);
+        if (SVNLogBridge.IsShuttingDown)
+            return;
 
-        // === FIX D7: null-safe (panel może włączyć się przed inicjalizacją managera).
+        EnsureBound();
+
+        try { SvnPathSettingsOperations.RefreshPathStatus(svnUI); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
+
         if (svnUI != null && svnUI.BranchTagConsoleText != null)
-            SVNLogBridge.UpdateUIField(svnUI.BranchTagConsoleText, "", "BRANCH_TAG", append: false);
+        {
+            try { SVNLogBridge.UpdateUIField(svnUI.BranchTagConsoleText, string.Empty, "BRANCH_TAG", append: false); }
+            catch { }
+        }
 
-        var branchTag = svnManager?.GetModule<SVNBranchTag>();
+        SVNBranchTag branchTag = GetModule(logIfMissing: false);
         if (branchTag != null)
-            _ = branchTag.RefreshIfEmpty();
+            RunAsync(branchTag.RefreshIfEmpty(), "RefreshIfEmpty");
     }
 
-    // === FIX D7: wspólny null-safe akcesor — kończy się NRE na kliknięciu,
-    // gdy moduł nie istnieje (błąd inicjalizacji) lub manager jeszcze nie gotowy.
-    private SVNBranchTag GetModule()
+    private void OnDestroy()
     {
-        if (svnManager == null) svnManager = SVNManager.Instance;
-        var module = svnManager?.GetModule<SVNBranchTag>();
-        if (module == null)
-            SVNLogBridge.LogError("[BranchPanel] SVNBranchTag module is not available.");
+        _isDestroyed = true;
+        svnUI = null;
+        svnManager = null;
+    }
+
+    private bool EnsureBound()
+    {
+        if (svnUI == null)
+            svnUI = SVNUI.Instance;
+
+        if (svnManager == null)
+            svnManager = SVNManager.Instance;
+
+        return svnManager != null;
+    }
+
+    private bool CanHandleAction()
+    {
+        return !_isDestroyed && isActiveAndEnabled && !SVNLogBridge.IsShuttingDown;
+    }
+
+    private SVNBranchTag GetModule(bool logIfMissing = true)
+    {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return null;
+
+        EnsureBound();
+
+        SVNBranchTag module = svnManager?.GetModule<SVNBranchTag>();
+        if (module == null && logIfMissing)
+            LogErrorSafe("[BranchPanel] SVNBranchTag module is not available.");
+
         return module;
     }
 
-    public void Button_CreateBranchFromTrunk() { var m = GetModule(); if (m != null) _ = m.CreateBranchFromTrunk(); }
-    public void Button_CreateBranchFromSelected() { var m = GetModule(); if (m != null) _ = m.CreateBranchFromSelected(); }
-    public void Button_ShowDetails() { var m = GetModule(); if (m != null) _ = m.ShowDetailsForSelected(); }
-    public void Button_SwitchBranch() { var m = GetModule(); if (m != null) _ = m.SwitchToSelectedBranch(); }
-    public void Button_SwitchTag() { var m = GetModule(); if (m != null) _ = m.SwitchToSelectedTag(); }
-    public void Button_DiffWithCurrentBranch() { var m = GetModule(); if (m != null) _ = m.DiffWithCurrent(false); }
-    public void Button_DiffWithCurrentTag() { var m = GetModule(); if (m != null) _ = m.DiffWithCurrent(true); }
-    public void Button_DeleteBranch() { var m = GetModule(); if (m != null) _ = m.DeleteSelectedBranch(); }
-    public void Button_DeleteTag() { var m = GetModule(); if (m != null) _ = m.DeleteSelectedTag(); }
+    public void Button_CreateBranchFromTrunk()
+    {
+        if (!CanHandleAction()) return;
+        SVNBranchTag m = GetModule();
+        if (m != null) RunAsync(m.CreateBranchFromTrunk(), nameof(m.CreateBranchFromTrunk));
+    }
+
+    public void Button_CreateBranchFromSelected()
+    {
+        if (!CanHandleAction()) return;
+        SVNBranchTag m = GetModule();
+        if (m != null) RunAsync(m.CreateBranchFromSelected(), nameof(m.CreateBranchFromSelected));
+    }
+
+    public void Button_ShowDetails()
+    {
+        if (!CanHandleAction()) return;
+        SVNBranchTag m = GetModule();
+        if (m != null) RunAsync(m.ShowDetailsForSelected(), nameof(m.ShowDetailsForSelected));
+    }
+
+    public void Button_SwitchBranch()
+    {
+        if (!CanHandleAction()) return;
+        SVNBranchTag m = GetModule();
+        if (m != null) RunAsync(m.SwitchToSelectedBranch(), nameof(m.SwitchToSelectedBranch));
+    }
+
+    public void Button_SwitchTag()
+    {
+        if (!CanHandleAction()) return;
+        SVNBranchTag m = GetModule();
+        if (m != null) RunAsync(m.SwitchToSelectedTag(), nameof(m.SwitchToSelectedTag));
+    }
+
+    public void Button_DiffWithCurrentBranch()
+    {
+        if (!CanHandleAction()) return;
+        SVNBranchTag m = GetModule();
+        if (m != null) RunAsync(m.DiffWithCurrent(false), "DiffWithCurrent(branch)");
+    }
+
+    public void Button_DiffWithCurrentTag()
+    {
+        if (!CanHandleAction()) return;
+        SVNBranchTag m = GetModule();
+        if (m != null) RunAsync(m.DiffWithCurrent(true), "DiffWithCurrent(tag)");
+    }
+
+    public void Button_DeleteBranch()
+    {
+        if (!CanHandleAction()) return;
+        SVNBranchTag m = GetModule();
+        if (m != null) RunAsync(m.DeleteSelectedBranch(), nameof(m.DeleteSelectedBranch));
+    }
+
+    public void Button_DeleteTag()
+    {
+        if (!CanHandleAction()) return;
+        SVNBranchTag m = GetModule();
+        if (m != null) RunAsync(m.DeleteSelectedTag(), nameof(m.DeleteSelectedTag));
+    }
 
     public void Button_ValidateAncestry()
     {
-        var settings = svnManager?.GetModule<SVNSettings>();
-        if (settings != null)
-            settings.ValidateAncestry();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        try { svnManager?.GetModule<SVNSettings>()?.ValidateAncestry(); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
     }
 
     public void Button_OpenPathSettings()
     {
-        svnManager?.PanelHandler?.Button_OpenSettings();
+        if (!CanHandleAction() || !EnsureBound())
+            return;
+
+        try { svnManager?.PanelHandler?.Button_OpenSettings(); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
+    }
+
+    private void RunAsync(Task task, string operationName)
+    {
+        if (task == null)
+            return;
+
+        _ = ObserveTaskAsync(task, operationName);
+    }
+
+    private async Task ObserveTaskAsync(Task task, string operationName)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Anulowanie operacji jest oczekiwane.
+        }
+        catch (Exception ex)
+        {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
+
+            LogErrorSafe($"[BranchPanel] {operationName} failed: {ex.Message}");
+        }
+    }
+
+    private static void LogErrorSafe(string message)
+    {
+        if (SVNLogBridge.IsShuttingDown)
+            return;
+
+        try { SVNLogBridge.LogError(message); }
+        catch
+        {
+            try { Debug.LogError(message); }
+            catch { }
+        }
+    }
+
+    private static void LogExceptionSafe(Exception ex)
+    {
+        if (SVNLogBridge.IsShuttingDown || ex == null)
+            return;
+
+        try { SVNLogBridge.LogException(ex); }
+        catch
+        {
+            try { Debug.LogException(ex); }
+            catch { }
+        }
     }
 }

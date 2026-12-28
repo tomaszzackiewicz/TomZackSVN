@@ -1,11 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
 
 namespace SVN.Core
 {
@@ -22,29 +22,33 @@ namespace SVN.Core
         private readonly SemaphoreSlim _operationLock = new SemaphoreSlim(1, 1);
         private const int CleanupTimeoutSeconds = 30;
         private int _disposed;
+        private int _activeOperations;
 
         private static readonly HashSet<string> RevertableStatuses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             { "M", "A", "D", "R", "!", "C", "~" };
 
         public SVNRevert(SVNUI ui, SVNManager manager) : base(ui, manager)
         {
-            UnityMainThreadDispatcher.EnsureExists();
+            if (!SVNLogBridge.IsShuttingDown)
+                UnityMainThreadDispatcher.EnsureExists();
         }
 
         private void LogToConsole(string msg)
         {
-            if (string.IsNullOrWhiteSpace(msg)) return;
-            PostToMainThread(() => SVNLogBridge.LogLine(msg));
+            if (SVNLogBridge.IsShuttingDown || string.IsNullOrWhiteSpace(msg)) return;
+            PostToMainThread(() =>
+            {
+                if (!SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogLine(msg);
+            });
         }
 
-        // FIX: nie sprawdzamy IsMainThread tutaj po await, tylko przyjmujemy flagę złapaną na wejściu,
-        // zanim RevertSelected zrobiło jakikolwiek await. Inaczej preview (await GetFreshStatus) przenosi
-        // na wątek w tle i ConfirmAction zawsze odmawia z "must be triggered from UI".
         private bool ConfirmAction(float currentTime, ref float lastClickTime, string warningMessage, bool calledFromMainThread)
         {
             if (!calledFromMainThread)
             {
-                SVNLogBridge.LogWarning("[SVN Revert] Confirmation must be triggered from UI (main thread). Operation denied.");
+                if (!SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogWarning("[SVN Revert] Confirmation must be triggered from UI (main thread). Operation denied.");
                 return false;
             }
             const float ConfirmationWindow = 5f;
@@ -85,7 +89,7 @@ namespace SVN.Core
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                LogToConsole($"<color=#FF4444>[Cleanup]</color> Failed: {ex.Message}\nOperation aborted for safety (nothing was reverted).");
+                LogToConsole($"<color=#FF4444>[Cleanup]</color> Failed: {EscapeForTMP(ex.Message)}\nOperation aborted for safety (nothing was reverted).");
                 return false;
             }
         }
@@ -127,7 +131,7 @@ namespace SVN.Core
         {
             if (localCts == null) return;
             Interlocked.CompareExchange(ref _revertCts, null, localCts);
-            _ = Task.Delay(1000).ContinueWith(_ => { try { localCts.Dispose(); } catch { } });
+            SVNShared.CancelAndDisposeLater(localCts);
         }
 
         private async Task<Dictionary<string, SVNStatus.SvnChangeInfo>> GetFreshStatusAsync(string root, CancellationToken token)
@@ -169,12 +173,14 @@ namespace SVN.Core
 
         private async Task RefreshAfterRevertAsync()
         {
+            var manager = svnManager;
+            if (manager == null) return;
             try
             {
-                svnManager.DiskChangesDetected = true;
-                await svnManager.RefreshStatus(force: true).ConfigureAwait(false);
+                manager.DiskChangesDetected = true;
+                await manager.RefreshStatus(force: true).ConfigureAwait(false);
             }
-            catch (Exception ex) { LogToConsole($"<color=#FFAA00>[Revert] Refresh failed: {ex.Message}</color>"); }
+            catch (Exception ex) { LogToConsole($"<color=#FFAA00>[Revert] Refresh failed: {EscapeForTMP(ex.Message)}</color>"); }
         }
 
         private List<string> BuildTargetsFromFresh(
@@ -227,9 +233,8 @@ namespace SVN.Core
 
         public async void RevertAll()
         {
-            if (Volatile.Read(ref _disposed) == 1) return;
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
 
-            // Tu jeszcze jesteśmy na wątku głównym, bo nie było await - łapiemy od razu
             bool entryIsMainThread = UnityMainThreadDispatcher.IsMainThread;
             float clickTime = Time.unscaledTime;
             if (!ConfirmAction(clickTime, ref _lastRevertAllClickTime,
@@ -237,22 +242,28 @@ namespace SVN.Core
                 "Press the button again within <b>5 seconds</b> to confirm.", entryIsMainThread))
                 return;
 
+            Interlocked.Increment(ref _activeOperations);
             bool hasLock = false;
             bool ownsProcessing = false;
             CancellationTokenSource localCts = null;
 
             try
             {
-                hasLock = await _operationLock.WaitAsync(0).ConfigureAwait(false);
+                if (Volatile.Read(ref _disposed) == 1) return;
+
+                try { hasLock = await _operationLock.WaitAsync(0).ConfigureAwait(false); }
+                catch (ObjectDisposedException) { return; }
+
                 if (!hasLock)
                 {
                     LogToConsole("<color=#FFAA00><b>[Revert All]</b> Another revert operation is already in progress.</color>");
                     return;
                 }
 
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
-                string root = svnManager.WorkingDir;
+                string root = svnManager?.WorkingDir;
                 if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
                 {
                     LogToConsole("<color=#FFAA00>Error:</color> Working directory does not exist.");
@@ -262,7 +273,9 @@ namespace SVN.Core
                 ownsProcessing = true;
                 IsProcessing = true;
                 localCts = new CancellationTokenSource();
-                Volatile.Write(ref _revertCts, localCts);
+                var prevCts = Interlocked.Exchange(ref _revertCts, localCts);
+                if (prevCts != null && !ReferenceEquals(prevCts, localCts))
+                    SVNShared.CancelAndDisposeLater(prevCts);
                 CancellationToken token = localCts.Token;
 
                 var opStart = DateTime.UtcNow;
@@ -299,11 +312,11 @@ namespace SVN.Core
             }
             catch (OperationCanceledException)
             {
-                LogToConsole("<color=#8B0000>><b>[Revert All]</b> Cancelled.</color>");
+                LogToConsole("<color=#8B0000><b>[Revert All]</b> Cancelled.</color>");
             }
             catch (Exception ex)
             {
-                LogToConsole($"<color=#FFAA00><b>[Revert All]</b> Failed:</color> {ex.Message}");
+                LogToConsole($"<color=#FFAA00><b>[Revert All]</b> Failed:</color> {EscapeForTMP(ex.Message)}");
                 await RefreshAfterRevertAsync().ConfigureAwait(false);
             }
             finally
@@ -316,16 +329,17 @@ namespace SVN.Core
                     catch (SemaphoreFullException) { }
                     catch (ObjectDisposedException) { }
                 }
+                if (Interlocked.Decrement(ref _activeOperations) == 0 && Volatile.Read(ref _disposed) == 1)
+                {
+                    try { _operationLock.Dispose(); } catch { }
+                }
             }
         }
 
         public async void RevertSelected()
         {
-            if (Volatile.Read(ref _disposed) == 1) return;
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
 
-            // KLUCZOWE: łapiemy wątek główny TU, zanim będzie jakikolwiek await.
-            // Potem preview zrobi await i przeniesie nas na wątek w tle, ale my i tak wiemy,
-            // że przycisk został kliknięty z UI.
             bool entryIsMainThread = UnityMainThreadDispatcher.IsMainThread;
             if (!entryIsMainThread)
             {
@@ -333,7 +347,7 @@ namespace SVN.Core
                 return;
             }
 
-            var statusModule = svnManager.GetModule<SVNStatus>();
+            var statusModule = svnManager?.GetModule<SVNStatus>();
             var data = statusModule?.GetCurrentData();
             if (data == null || data.Count == 0)
             {
@@ -359,7 +373,7 @@ namespace SVN.Core
                 return;
             }
 
-            string rootForSig = svnManager.WorkingDir;
+            string rootForSig = svnManager?.WorkingDir;
             var sigRels = snapshotAll
                 .Select(s =>
                 {
@@ -377,13 +391,14 @@ namespace SVN.Core
                 _lastRevertSelectedClickTime = -10f;
             }
 
+            Interlocked.Increment(ref _activeOperations);
             bool hasLock = false;
             bool ownsProcessing = false;
             CancellationTokenSource localCts = null;
 
             try
             {
-                string previewRoot = svnManager.WorkingDir;
+                string previewRoot = svnManager?.WorkingDir;
                 List<string> previewTargets = null;
                 int previewUnversioned = 0;
                 int previewIgnored = 0;
@@ -396,17 +411,27 @@ namespace SVN.Core
                         var previewSet = new HashSet<string>(sigRels, StringComparer.OrdinalIgnoreCase);
                         previewTargets = BuildTargetsFromFresh(previewFresh, previewSet);
 
+                        var normalizedFresh = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var kv in previewFresh)
+                        {
+                            string normKey = NormalizeRelative(kv.Key);
+                            if (!string.IsNullOrWhiteSpace(normKey))
+                                normalizedFresh[normKey] = kv.Value.Status ?? string.Empty;
+                        }
+
                         foreach (string rel in sigRels)
                         {
-                            if (previewFresh.TryGetValue(rel, out var info))
+                            if (normalizedFresh.TryGetValue(rel, out string st))
                             {
-                                if (info.Status == "?") previewUnversioned++;
-                                else if (info.Status == "I") previewIgnored++;
+                                if (st == "?") previewUnversioned++;
+                                else if (st == "I") previewIgnored++;
                             }
                         }
                     }
                     catch { previewTargets = null; }
                 }
+
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
 
                 int confirmCount = previewTargets != null ? previewTargets.Count : snapshotAll.Count;
                 if (previewTargets != null && previewTargets.Count == 0)
@@ -419,20 +444,24 @@ namespace SVN.Core
                 string confirmMsg = previewTargets != null
                     ? $"<color=#FFAA00><b>[Revert Selected]</b></color> This will discard <b>{confirmCount} revertable change(s)</b> out of {snapshotAll.Count} selected (including parent folders)!\nPress the button again within <b>5 seconds</b> to confirm."
                     : $"<color=#FFAA00><b>[Revert Selected]</b></color> This will discard <b>{snapshotAll.Count} selected change(s)</b>!\nPress the button again within <b>5 seconds</b> to confirm.";
-                // Używamy entryIsMainThread, a nie IsMainThread po await
                 if (!ConfirmAction(clickTime, ref _lastRevertSelectedClickTime, confirmMsg, entryIsMainThread))
                     return;
 
-                hasLock = await _operationLock.WaitAsync(0).ConfigureAwait(false);
+                if (Volatile.Read(ref _disposed) == 1) return;
+
+                try { hasLock = await _operationLock.WaitAsync(0).ConfigureAwait(false); }
+                catch (ObjectDisposedException) { return; }
+
                 if (!hasLock)
                 {
                     LogToConsole("<color=#FFAA00><b>[Revert Selected]</b> Another revert operation is already in progress.</color>");
                     return;
                 }
 
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
-                string root = svnManager.WorkingDir;
+                string root = svnManager?.WorkingDir;
                 if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
                 {
                     LogToConsole("<color=#FFAA00>Working directory does not exist.</color>");
@@ -442,7 +471,9 @@ namespace SVN.Core
                 ownsProcessing = true;
                 IsProcessing = true;
                 localCts = new CancellationTokenSource();
-                Volatile.Write(ref _revertCts, localCts);
+                var prevCts = Interlocked.Exchange(ref _revertCts, localCts);
+                if (prevCts != null && !ReferenceEquals(prevCts, localCts))
+                    SVNShared.CancelAndDisposeLater(prevCts);
                 CancellationToken token = localCts.Token;
 
                 var opStart = DateTime.UtcNow;
@@ -471,11 +502,11 @@ namespace SVN.Core
             }
             catch (OperationCanceledException)
             {
-                LogToConsole("<color=#8B0000>><b>[Revert Selected]</b> Cancelled.</color>");
+                LogToConsole("<color=#8B0000><b>[Revert Selected]</b> Cancelled.</color>");
             }
             catch (Exception ex)
             {
-                LogToConsole($"<color=#FFAA00><b>[Revert Selected]</b> Failed:</color> {ex.Message}");
+                LogToConsole($"<color=#FFAA00><b>[Revert Selected]</b> Failed:</color> {EscapeForTMP(ex.Message)}");
                 await RefreshAfterRevertAsync().ConfigureAwait(false);
             }
             finally
@@ -488,12 +519,16 @@ namespace SVN.Core
                     catch (SemaphoreFullException) { }
                     catch (ObjectDisposedException) { }
                 }
+                if (Interlocked.Decrement(ref _activeOperations) == 0 && Volatile.Read(ref _disposed) == 1)
+                {
+                    try { _operationLock.Dispose(); } catch { }
+                }
             }
         }
 
         public async void RevertSingleItem(SvnTreeElement element)
         {
-            if (Volatile.Read(ref _disposed) == 1) return;
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             if (element == null)
             {
                 LogToConsole("<color=#FFAA00>Cannot revert: item is null.</color>");
@@ -511,26 +546,32 @@ namespace SVN.Core
 
             float clickTime = Time.unscaledTime;
             if (!ConfirmAction(clickTime, ref _lastRevertSingleClickTime,
-                $"<color=#FFAA00><b>[Revert]</b></color> Revert <b>{elementName}</b>?\n" +
+                $"<color=#FFAA00><b>[Revert]</b></color> Revert <b>{EscapeForTMP(elementName)}</b>?\n" +
                 "Press the button again within <b>5 seconds</b> to confirm.", entryIsMainThread))
                 return;
 
+            Interlocked.Increment(ref _activeOperations);
             bool hasLock = false;
             bool ownsProcessing = false;
             CancellationTokenSource localCts = null;
 
             try
             {
-                hasLock = await _operationLock.WaitAsync(0).ConfigureAwait(false);
+                if (Volatile.Read(ref _disposed) == 1) return;
+
+                try { hasLock = await _operationLock.WaitAsync(0).ConfigureAwait(false); }
+                catch (ObjectDisposedException) { return; }
+
                 if (!hasLock)
                 {
                     LogToConsole("<color=#FFAA00><b>[Revert]</b> Another revert operation is already in progress.</color>");
                     return;
                 }
 
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
-                string root = svnManager.WorkingDir;
+                string root = svnManager?.WorkingDir;
                 if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
                 {
                     LogToConsole("<color=#FFAA00>Working directory not found.</color>");
@@ -540,7 +581,9 @@ namespace SVN.Core
                 ownsProcessing = true;
                 IsProcessing = true;
                 localCts = new CancellationTokenSource();
-                Volatile.Write(ref _revertCts, localCts);
+                var prevCts = Interlocked.Exchange(ref _revertCts, localCts);
+                if (prevCts != null && !ReferenceEquals(prevCts, localCts))
+                    SVNShared.CancelAndDisposeLater(prevCts);
                 CancellationToken token = localCts.Token;
 
                 var opStart = DateTime.UtcNow;
@@ -595,24 +638,24 @@ namespace SVN.Core
 
                 if (targets.Count == 0)
                 {
-                    LogToConsole($"<color=#FFAA00>Nothing to revert for '{elementName}' (already reverted or stale). Status was '{elementStatus}'. If status is '?', use Add/Delete, not Revert.</color>");
+                    LogToConsole($"<color=#FFAA00>Nothing to revert for '{EscapeForTMP(elementName)}' (already reverted or stale). Status was '{EscapeForTMP(elementStatus)}'. If status is '?', use Add/Delete, not Revert.</color>");
                     return;
                 }
 
-                LogToConsole($"<b>[Revert]</b> Reverting: {elementName} ({targets.Count} item(s))...");
+                LogToConsole($"<b>[Revert]</b> Reverting: {EscapeForTMP(elementName)} ({targets.Count} item(s))...");
                 await RevertTargetsAsync(root, targets, token).ConfigureAwait(false);
                 await RefreshAfterRevertAsync().ConfigureAwait(false);
 
                 var durationMs = (long)(DateTime.UtcNow - opStart).TotalMilliseconds;
-                LogToConsole($"<color=green><b>[Revert]</b> Reverted: {elementName} durationMs={durationMs}</color>");
+                LogToConsole($"<color=green><b>[Revert]</b> Reverted: {EscapeForTMP(elementName)} durationMs={durationMs}</color>");
             }
             catch (OperationCanceledException)
             {
-                LogToConsole("<color=#8B0000>><b>[Revert]</b> Cancelled.</color>");
+                LogToConsole("<color=#8B0000><b>[Revert]</b> Cancelled.</color>");
             }
             catch (Exception ex)
             {
-                LogToConsole($"<color=#FFAA00><b>[Revert]</b> Failed:</color> {ex.Message}");
+                LogToConsole($"<color=#FFAA00><b>[Revert]</b> Failed:</color> {EscapeForTMP(ex.Message)}");
                 await RefreshAfterRevertAsync().ConfigureAwait(false);
             }
             finally
@@ -625,6 +668,10 @@ namespace SVN.Core
                     catch (SemaphoreFullException) { }
                     catch (ObjectDisposedException) { }
                 }
+                if (Interlocked.Decrement(ref _activeOperations) == 0 && Volatile.Read(ref _disposed) == 1)
+                {
+                    try { _operationLock.Dispose(); } catch { }
+                }
             }
         }
 
@@ -635,20 +682,36 @@ namespace SVN.Core
                 var cts = Volatile.Read(ref _revertCts);
                 if (cts == null || cts.IsCancellationRequested) return;
                 cts.Cancel();
-                LogToConsole("<color=#8B0000>><b>[Revert]</b> Cancel requested...</color>");
+                LogToConsole("<color=#8B0000><b>[Revert]</b> Cancel requested...</color>");
             }
             catch (ObjectDisposedException) { }
             catch (Exception ex)
             {
-                LogToConsole($"<color=#FFAA00>[Revert] Error during cancel:</color> {ex.Message}");
+                LogToConsole($"<color=#FFAA00>[Revert] Error during cancel:</color> {EscapeForTMP(ex.Message)}");
             }
+        }
+
+        private static string EscapeForTMP(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            if (s.IndexOf('<') < 0 && s.IndexOf('>') < 0) return s;
+            return s.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
         }
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
             CancelRevert();
-            _ = Task.Delay(1500).ContinueWith(_ => { try { _operationLock.Dispose(); } catch { } });
+
+            var cts = Interlocked.Exchange(ref _revertCts, null);
+            if (cts != null)
+                SVNShared.CancelAndDisposeLater(cts);
+
+            if (Volatile.Read(ref _activeOperations) == 0)
+            {
+                try { _operationLock.Dispose(); } catch { }
+            }
+
             GC.SuppressFinalize(this);
         }
     }

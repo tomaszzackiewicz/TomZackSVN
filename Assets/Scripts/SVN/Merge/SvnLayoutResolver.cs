@@ -13,9 +13,13 @@ namespace SVN.Core
         {
             path = null;
             error = null;
-            string p = (raw ?? "").Trim().Replace('\\', '/');
+            string p = (raw ?? string.Empty).Trim().Replace('\\', '/');
 
-            if (p.Length == 0) { error = "Path is empty."; return false; }
+            if (p.Length == 0)
+            {
+                error = "Path is empty.";
+                return false;
+            }
 
             if (SchemeRx.IsMatch(p) || p.StartsWith("^/", StringComparison.Ordinal))
             {
@@ -23,21 +27,26 @@ namespace SVN.Core
                 return false;
             }
 
-            if (p.Any(c => c == '"' || c == '\'' || c == '@' || c == ':' || c < 32))
+            if (p.Any(c => c == '"' || c == '\'' || c == '@' || c == ':' || char.IsControl(c)))
             {
                 error = "Path contains invalid characters (peg revision, quote or control character).";
                 return false;
             }
 
-            p = Regex.Replace(p, "/+", "/").Trim('/');
+            string[] segments = p.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0)
+            {
+                error = "Path is empty.";
+                return false;
+            }
 
-            if (p.Length == 0) { error = "Path is empty."; return false; }
-
-            if (p.Split('/').Any(s => s == "." || s == ".."))
+            if (segments.Any(s => s == "." || s == ".."))
             {
                 error = "Path must not contain '.' or '..' segments.";
                 return false;
             }
+
+            p = string.Join("/", segments);
 
             if (p.StartsWith("-", StringComparison.Ordinal))
             {

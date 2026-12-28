@@ -1,7 +1,9 @@
-using SVN.Core;
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
+using SVN.Core;
+using TMPro;
 using UnityEngine;
 
 public class MergePanel : MonoBehaviour
@@ -10,40 +12,80 @@ public class MergePanel : MonoBehaviour
     private SVNUI _svnUI;
     private SVNMerge _mergeModule;
 
-    private void Awake() => ResolveReferences();
+    private bool _isDestroyed;
+    private bool _eventsSubscribed;
+    private int _sessionVersion;
+    private CancellationTokenSource _enableCts;
 
-    private async void OnEnable()
+    private void Awake()
     {
+        _isDestroyed = false;
+        ResolveReferences();
+    }
+
+    private void OnEnable()
+    {
+        _isDestroyed = false;
+
+        if (SVNLogBridge.IsShuttingDown)
+            return;
+
         if (_svnManager == null || _mergeModule == null)
             ResolveReferences();
 
-        SvnPathSettingsOperations.RefreshPathStatus(_svnUI);
+        try { SvnPathSettingsOperations.RefreshPathStatus(_svnUI); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
 
         SubscribeEvents();
         ClearMergeUI();
-        if (_svnManager != null && string.IsNullOrEmpty(_svnManager.WorkingDir) && _svnManager.IsProcessing)
+
+        int version = BumpSessionVersion();
+        CancelEnableWait();
+        _enableCts = new CancellationTokenSource();
+
+        _ = OnEnableAsync(version, _enableCts.Token);
+    }
+
+    private async Task OnEnableAsync(int version, CancellationToken token)
+    {
+        try
         {
-            while (_svnManager.IsProcessing && gameObject.activeInHierarchy)
+            if (_svnManager != null && string.IsNullOrEmpty(_svnManager.WorkingDir) && _svnManager.IsProcessing)
             {
-                await Task.Yield();
+                while (_svnManager != null && _svnManager.IsProcessing && IsSessionActive(version, token))
+                {
+                    await Task.Yield();
+                }
+            }
+
+            if (!IsSessionActive(version, token))
+                return;
+
+            if (!string.IsNullOrEmpty(_svnManager?.WorkingDir) && _mergeModule != null)
+            {
+                await RefreshBranchDropdownAsync(force: false, token: token).ConfigureAwait(false);
             }
         }
-
-        // === FIX K2: panel mógł zostać zniszczony/wyłączony podczas czekania.
-        if (this == null || !gameObject.activeInHierarchy) return;
-
-        if (!string.IsNullOrEmpty(_svnManager?.WorkingDir) && _mergeModule != null)
+        catch (OperationCanceledException)
         {
-            SafeFireAndForget(() => RefreshBranchDropdownAsync(false));
+            // Anulowanie przy wyłączeniu panelu lub shutdownie.
+        }
+        catch (Exception ex)
+        {
+            LogExceptionSafe(ex);
         }
     }
 
     private void SubscribeEvents()
     {
-        if (_mergeModule == null) return;
+        if (SVNLogBridge.IsShuttingDown)
+            return;
 
-        _mergeModule.OnDryRunCompleted -= HandleDryRunResult;
-        _mergeModule.OnDryRunCompleted += HandleDryRunResult;
+        if (_mergeModule != null)
+        {
+            _mergeModule.OnDryRunCompleted -= HandleDryRunResult;
+            _mergeModule.OnDryRunCompleted += HandleDryRunResult;
+        }
 
         if (_svnManager != null)
         {
@@ -62,39 +104,71 @@ public class MergePanel : MonoBehaviour
             _svnUI.MergeSourceInput.onEndEdit.RemoveListener(OnManualSourceInput);
             _svnUI.MergeSourceInput.onEndEdit.AddListener(OnManualSourceInput);
         }
+
+        _eventsSubscribed = true;
     }
 
-    private void OnDisable() => UnsubscribeEvents();
+    private void OnDisable()
+    {
+        BumpSessionVersion();
+        CancelEnableWait();
+        UnsubscribeEvents();
+    }
 
-    private void OnDestroy() => UnsubscribeEvents();
+    private void OnDestroy()
+    {
+        _isDestroyed = true;
+        BumpSessionVersion();
+        CancelEnableWait();
+        UnsubscribeEvents();
+
+        _svnUI = null;
+        _svnManager = null;
+        _mergeModule = null;
+    }
 
     private void ResolveReferences()
     {
-        _svnUI = SVNUI.Instance;
-        _svnManager = SVNManager.Instance;
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        if (_svnUI == null)
+            _svnUI = SVNUI.Instance;
+
+        if (_svnManager == null)
+            _svnManager = SVNManager.Instance;
 
         if (_svnManager == null)
         {
-            Debug.LogError("[MergePanel] SVNManager.Instance is null. Merge functionality will not work.", this);
+            LogErrorSafe("[MergePanel] SVNManager.Instance is null. Merge functionality will not work.");
             return;
         }
 
-        _mergeModule = _svnManager.GetModule<SVNMerge>();
         if (_mergeModule == null)
         {
-            Debug.LogError("[MergePanel] SVNMerge module not found.", this);
+            _mergeModule = _svnManager.GetModule<SVNMerge>();
+            if (_mergeModule == null)
+                LogErrorSafe("[MergePanel] SVNMerge module not found.");
         }
     }
 
     private bool EnsureReady()
     {
-        if (_mergeModule != null && _svnManager != null) return true;
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return false;
+
+        if (_mergeModule != null && _svnManager != null)
+            return true;
+
         ResolveReferences();
-        return _mergeModule != null;
+        return !_isDestroyed && !SVNLogBridge.IsShuttingDown && _mergeModule != null && _svnManager != null;
     }
 
     public void OnBranchSelected(int index)
     {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
         if (_svnUI?.MergeBranchesDropdown == null) return;
         if (_svnUI.MergeBranchesDropdown.options.Count == 0) return;
         if (index < 0 || index >= _svnUI.MergeBranchesDropdown.options.Count) return;
@@ -104,10 +178,11 @@ public class MergePanel : MonoBehaviour
             _svnUI.MergeSourceInput.text = selectedName;
     }
 
-    // UWAGA (znane, nieszkodliwe): ustawienie .value triggeruje OnBranchSelected,
-    // które nadpisuje input tą samą wartością — pętla się uspokaja po jednym obiegu.
     private void OnManualSourceInput(string input)
     {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
         if (_svnUI?.MergeBranchesDropdown == null || string.IsNullOrWhiteSpace(input)) return;
 
         string trimmedInput = input.Trim();
@@ -123,85 +198,114 @@ public class MergePanel : MonoBehaviour
 
     private void OnProjectChanged(SVNProject project)
     {
-        if (project == null) return;
-        SafeFireAndForget(() => RefreshBranchDropdownAsync(true));
+        if (project == null || _isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
+        SafeFireAndForget(() => RefreshBranchDropdownAsync(force: true));
     }
 
-    // === FIX drobiazg: precyzyjne odsubskrybowanie — RemoveAllListeners na
-    // WSPÓŁDZIELONYCH inputach zdejmuje również listenery innych komponentów.
     private void UnsubscribeEvents()
     {
+        if (!_eventsSubscribed && _mergeModule == null && _svnManager == null && _svnUI == null)
+            return;
+
         if (_mergeModule != null)
-            _mergeModule.OnDryRunCompleted -= HandleDryRunResult;
+        {
+            try { _mergeModule.OnDryRunCompleted -= HandleDryRunResult; }
+            catch { }
+        }
 
         if (_svnManager != null)
-            _svnManager.OnProjectChanged -= OnProjectChanged;
+        {
+            try { _svnManager.OnProjectChanged -= OnProjectChanged; }
+            catch { }
+        }
 
         if (_svnUI?.MergeBranchesDropdown != null)
-            _svnUI.MergeBranchesDropdown.onValueChanged.RemoveListener(OnBranchSelected);
+        {
+            try { _svnUI.MergeBranchesDropdown.onValueChanged.RemoveListener(OnBranchSelected); }
+            catch { }
+        }
 
         if (_svnUI?.MergeSourceInput != null)
-            _svnUI.MergeSourceInput.onEndEdit.RemoveListener(OnManualSourceInput);
+        {
+            try { _svnUI.MergeSourceInput.onEndEdit.RemoveListener(OnManualSourceInput); }
+            catch { }
+        }
+
+        _eventsSubscribed = false;
     }
 
     #region UI Button Methods
 
-    // === FIX drobiazg: null-safe _mergeModule (błąd init modułu → czytelny log
-    // zamiast NRE łapanego generycznie).
     public void Button_CancelMerge() { if (EnsureReady()) SafeFireAndForget(() => _mergeModule.CancelMerge()); }
-    public void Button_RefreshBranchDropdown() => SafeFireAndForget(() => RefreshBranchDropdownAsync(true));
+    public void Button_RefreshBranchDropdown() { if (EnsureReady()) SafeFireAndForget(() => RefreshBranchDropdownAsync(force: true)); }
     public void Button_Compare() { if (EnsureReady()) SafeFireAndForget(() => _mergeModule.CompareWithTrunk()); }
-    public void Button_SyncWithTrunk() => SafeFireAndForget(AutoSyncAsync);
+    public void Button_SyncWithTrunk() { if (EnsureReady()) SafeFireAndForget(AutoSyncAsync); }
     public void Button_RepairMergeHistory() { if (EnsureReady()) SafeFireAndForget(() => _mergeModule.RepairMergeHistory()); }
-    public void Button_ForceMergeFromTrunk() => SafeFireAndForget(ForceMergeFromTrunkAsync);
-    public void Button_DryRunMerge() => SafeFireAndForget(DryRunMergeAsync);
-    public void Button_ConfirmMerge() => SafeFireAndForget(ConfirmMergeAsync);
+    public void Button_ForceMergeFromTrunk() { if (EnsureReady()) SafeFireAndForget(ForceMergeFromTrunkAsync); }
+    public void Button_DryRunMerge() { if (EnsureReady()) SafeFireAndForget(DryRunMergeAsync); }
+    public void Button_ConfirmMerge() { if (EnsureReady()) SafeFireAndForget(ConfirmMergeAsync); }
     public void Button_CancelLocalMerge() { if (EnsureReady()) SafeFireAndForget(() => _mergeModule.CancelLocalMerge()); }
     public void Button_RevertToHead() { if (EnsureReady()) SafeFireAndForget(() => _mergeModule.RevertToHead()); }
     public void Button_UndoMerge() { if (EnsureReady()) SafeFireAndForget(() => _mergeModule.UndoLastMerge()); }
-    public void Button_CherryPickConfirm() => SafeFireAndForget(CherryPickAsync);
-    public void Button_CherryPickDryRun() => SafeFireAndForget(CherryPickDryRunAsync);
+    public void Button_CherryPickConfirm() { if (EnsureReady()) SafeFireAndForget(CherryPickAsync); }
+    public void Button_CherryPickDryRun() { if (EnsureReady()) SafeFireAndForget(CherryPickDryRunAsync); }
 
     #endregion
 
     public void Button_ValidateAncestry()
     {
-        var settings = _svnManager?.GetModule<SVNSettings>();
-        if (settings != null)
-            settings.ValidateAncestry();
+        if (!EnsureReady())
+            return;
+
+        try { _svnManager?.GetModule<SVNSettings>()?.ValidateAncestry(); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
     }
 
     public void Button_OpenPathSettings()
     {
-        _svnManager?.PanelHandler?.Button_OpenSettings();
+        if (!EnsureReady())
+            return;
+
+        try { _svnManager?.PanelHandler?.Button_OpenSettings(); }
+        catch (Exception ex) { LogExceptionSafe(ex); }
     }
 
     private async void SafeFireAndForget(Func<Task> operation)
     {
+        if (operation == null || _isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
         try
         {
             await operation().ConfigureAwait(false);
         }
+        catch (OperationCanceledException)
+        {
+            // Anulowanie operacji jest oczekiwane.
+        }
         catch (Exception ex)
         {
-            SVNLogBridge.LogError($"[MergePanel] Unhandled exception: {ex.Message}");
-            Debug.LogException(ex, this);
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
+
+            LogErrorSafe($"[MergePanel] Unhandled exception: {ex.Message}");
+            try { Debug.LogException(ex, this); }
+            catch { }
         }
     }
 
-    // === FIX K1: odczyt currentSelection przeniesiony DO dispatchowanego callbacku
-    // (przed ClearOptions). Wcześniej blok odczytu na starcie metody wykonywał się
-    // na THREAD POOLU przy wywołaniach z bloków finally (po ConfigureAwait(false)
-    // w DryRun/Confirm/ForceMerge/CherryPick) — race z ClearOptions/AddOptions
-    // na liście TMP_Dropdown.options + odczyt .text poza main thread.
-    private async Task RefreshBranchDropdownAsync(bool force = true)
+    private async Task RefreshBranchDropdownAsync(bool force = true, CancellationToken token = default)
     {
-        if (!EnsureReady()) return;
+        if (!EnsureReady() || token.IsCancellationRequested) return;
         if (_svnUI?.MergeBranchesDropdown == null) return;
 
         try
         {
             string[] branches = await _mergeModule.FetchAvailableBranches(force).ConfigureAwait(false);
+            if (token.IsCancellationRequested || _isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
 
             var options = new List<string> { "trunk" };
             if (branches != null)
@@ -220,13 +324,12 @@ public class MergePanel : MonoBehaviour
             {
                 try
                 {
-                    if (this == null || _svnUI?.MergeBranchesDropdown == null)
+                    if (_isDestroyed || SVNLogBridge.IsShuttingDown || token.IsCancellationRequested || _svnUI?.MergeBranchesDropdown == null)
                     {
                         tcs.SetResult(false);
                         return;
                     }
 
-                    // === FIX K1: odczyt aktualnego wyboru TUTAJ (main thread, przed ClearOptions).
                     string currentSelection = null;
                     if (_svnUI.MergeBranchesDropdown.options.Count > 0 &&
                         _svnUI.MergeBranchesDropdown.value >= 0 &&
@@ -258,29 +361,31 @@ public class MergePanel : MonoBehaviour
                 }
                 catch (Exception ex)
                 {
-                    Debug.LogError($"[MergePanel] UI Update Error: {ex.Message}");
+                    if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                        Debug.LogError($"[MergePanel] UI Update Error: {ex.Message}");
                     tcs.SetResult(false);
                 }
             });
 
             await tcs.Task.ConfigureAwait(false);
         }
+        catch (OperationCanceledException)
+        {
+            // Anulowanie.
+        }
         catch (Exception ex)
         {
-            SVNLogBridge.LogError($"[MergePanel] Refresh failed: {ex.Message}");
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                LogErrorSafe($"[MergePanel] Refresh failed: {ex.Message}");
         }
     }
 
-    // === FIX Ś1-style: odczyt inputu NA MAIN THREAD przed pierwszym await —
-    // GetSafeSource/GetCherryPickRevision wołane są w metodach Task (start z
-    // SafeFireAndForget = main), ale jawnie sprowadzam odczyty na początek metod,
-    // żeby przyszłe edycje nie przeniosły ich za await.
     private async Task DryRunMergeAsync()
     {
         if (!EnsureReady()) return;
 
         HandleDryRunResult(new SVNMerge.MergeFileResult());
-        string source = GetSafeSource();       // main thread (przed pierwszym await)
+        string source = GetSafeSource();
         if (string.IsNullOrEmpty(source)) return;
 
         try
@@ -289,7 +394,8 @@ public class MergePanel : MonoBehaviour
         }
         finally
         {
-            await RefreshBranchDropdownAsync().ConfigureAwait(false);
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                await RefreshBranchDropdownAsync().ConfigureAwait(false);
         }
     }
 
@@ -298,7 +404,7 @@ public class MergePanel : MonoBehaviour
         if (!EnsureReady()) return;
 
         HandleDryRunResult(new SVNMerge.MergeFileResult());
-        string source = GetSafeSource();       // main thread
+        string source = GetSafeSource();
         if (string.IsNullOrEmpty(source)) return;
 
         try
@@ -307,7 +413,8 @@ public class MergePanel : MonoBehaviour
         }
         finally
         {
-            await RefreshBranchDropdownAsync().ConfigureAwait(false);
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                await RefreshBranchDropdownAsync().ConfigureAwait(false);
         }
     }
 
@@ -321,7 +428,8 @@ public class MergePanel : MonoBehaviour
         }
         finally
         {
-            await RefreshBranchDropdownAsync().ConfigureAwait(false);
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                await RefreshBranchDropdownAsync().ConfigureAwait(false);
         }
     }
 
@@ -331,10 +439,12 @@ public class MergePanel : MonoBehaviour
 
         HandleDryRunResult(new SVNMerge.MergeFileResult());
 
-        string source = GetSafeSource();       // main thread
+        string source = GetSafeSource();
         if (string.IsNullOrWhiteSpace(source)) return;
 
         string currentUrl = await SvnRunner.GetRepoUrlAsync(_svnManager.WorkingDir).ConfigureAwait(false);
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
+
         SVNLogBridge.LogLine($"[AutoSync] Current: {currentUrl}");
         SVNLogBridge.LogLine($"[AutoSync] Source : {source}");
 
@@ -347,8 +457,8 @@ public class MergePanel : MonoBehaviour
     {
         if (!EnsureReady()) return;
 
-        string source = GetSafeSourceWithFallback();   // main thread
-        string revision = GetCherryPickRevision();     // main thread
+        string source = GetSafeSourceWithFallback();
+        string revision = GetCherryPickRevision();
 
         if (string.IsNullOrEmpty(source))
         {
@@ -370,7 +480,8 @@ public class MergePanel : MonoBehaviour
         }
         finally
         {
-            await RefreshBranchDropdownAsync().ConfigureAwait(false);
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                await RefreshBranchDropdownAsync().ConfigureAwait(false);
         }
     }
 
@@ -378,8 +489,8 @@ public class MergePanel : MonoBehaviour
     {
         if (!EnsureReady()) return;
 
-        string source = GetSafeSourceWithFallback();   // main thread
-        string revision = GetCherryPickRevision();     // main thread
+        string source = GetSafeSourceWithFallback();
+        string revision = GetCherryPickRevision();
 
         if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(revision))
         {
@@ -396,11 +507,11 @@ public class MergePanel : MonoBehaviour
         }
         finally
         {
-            await RefreshBranchDropdownAsync().ConfigureAwait(false);
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                await RefreshBranchDropdownAsync().ConfigureAwait(false);
         }
     }
 
-    // UWAGA: czytają UI — wołać wyłącznie PRZED pierwszym await (main thread).
     private string GetCherryPickRevision() => _svnUI?.MergeCherryPickRevisionInput?.text?.Trim() ?? string.Empty;
 
     private string GetSafeSourceWithFallback()
@@ -425,9 +536,12 @@ public class MergePanel : MonoBehaviour
 
     private void HandleDryRunResult(SVNMerge.MergeFileResult result)
     {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
         UnityMainThreadDispatcher.Enqueue(() =>
         {
-            if (this == null) return;
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             if (_svnUI?.MergeFilesContainer == null || _svnUI.MergeFileItemPrefab == null) return;
 
             for (int i = _svnUI.MergeFilesContainer.childCount - 1; i >= 0; i--)
@@ -440,7 +554,7 @@ public class MergePanel : MonoBehaviour
 
             if (result.RealChanges > 0 || result.Conflicts > 0)
             {
-                var headerObj = new GameObject("MergeSummaryHeader", typeof(RectTransform), typeof(TMPro.TextMeshProUGUI));
+                var headerObj = new GameObject("MergeSummaryHeader", typeof(RectTransform), typeof(TextMeshProUGUI));
                 headerObj.transform.SetParent(_svnUI.MergeFilesContainer, false);
 
                 var rectTransform = headerObj.GetComponent<RectTransform>();
@@ -449,18 +563,18 @@ public class MergePanel : MonoBehaviour
                 rectTransform.pivot = new Vector2(0.5f, 1);
                 rectTransform.sizeDelta = new Vector2(0, 25);
 
-                var headerText = headerObj.GetComponent<TMPro.TextMeshProUGUI>();
+                var headerText = headerObj.GetComponent<TextMeshProUGUI>();
                 headerText.richText = true;
                 headerText.fontSize = 13;
-                headerText.textWrappingMode = TMPro.TextWrappingModes.NoWrap;
+                headerText.textWrappingMode = TextWrappingModes.NoWrap;
 
                 string summary = $"<b>Files to change: {result.RealChanges}</b>  |  " +
-                                 $"<color=#55FF55>Added: {result.Added}</color>  |  " +
-                                 $"<color=#FFFF55>Updated: {result.Updated}</color>  |  " +
-                                 $"<color=#FF9900>Deleted: {result.Deleted}</color>";
+                                 $"<color={SVNColors.StatusAdded}>Added: {result.Added}</color>  |  " +
+                                 $"<color={SVNColors.Warning}>Updated: {result.Updated}</color>  |  " +
+                                 $"<color={SVNColors.StatusModified}>Deleted: {result.Deleted}</color>";
 
                 if (result.Conflicts > 0)
-                    summary += $"  |  <color=#FF0000><b>CONFLICTS: {result.Conflicts}</b></color>";
+                    summary += $"  |  <color={SVNColors.StatusDeleted}><b>CONFLICTS: {result.Conflicts}</b></color>";
 
                 headerText.text = summary;
             }
@@ -480,12 +594,15 @@ public class MergePanel : MonoBehaviour
 
     private void ClearMergeUI()
     {
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+            return;
+
         UnityMainThreadDispatcher.Enqueue(() =>
         {
-            if (this == null) return;
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
 
             if (_svnUI?.MergeConsoleText != null)
-                SVNLogBridge.UpdateUIField(_svnUI.MergeConsoleText, "", "MERGE", append: false);
+                SVNLogBridge.UpdateUIField(_svnUI.MergeConsoleText, string.Empty, "MERGE", append: false);
 
             if (_svnUI?.MergeFilesContainer != null)
             {
@@ -498,22 +615,27 @@ public class MergePanel : MonoBehaviour
         });
     }
 
-    // W MergePanel dodaj metodę:
-
     public async void Button_DetectPathSettings()
     {
-        if (!EnsureReady()) return;
+        if (!EnsureReady() || string.IsNullOrEmpty(_svnManager?.WorkingDir))
+            return;
 
         try
         {
-            var settings = SvnPathSettings.Load();
-            var wc = await SvnWcInfo.ReadAsync(_svnManager.WorkingDir, System.Threading.CancellationToken.None);
+            SvnPathSettings settings = SvnPathSettings.Load();
+            SvnWcInfo wc = await SvnWcInfo.ReadAsync(_svnManager.WorkingDir, CancellationToken.None).ConfigureAwait(false);
+
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                return;
 
             settings.RepoRootUrl = wc.RepoRoot;
             settings.AutoDetectRepoRoot = false;
 
             UnityMainThreadDispatcher.Enqueue(() =>
             {
+                if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                    return;
+
                 if (_svnUI?.SettingsRepoRootUrlInput != null)
                     _svnUI.SettingsRepoRootUrlInput.text = settings.RepoRootUrl;
 
@@ -522,12 +644,12 @@ public class MergePanel : MonoBehaviour
 
                 if (wc.IsContainerCheckout(settings))
                 {
-                    SVNLogBridge.LogLine($"<color=yellow>[Detect] Warning: WC siedzi na '{wc.RelativeUrl}' (root/kontener).</color>");
-                    SVNLogBridge.LogLine($"<color=yellow>Ustaw 'WC anchor' na 'trunk' albo zrób checkout ^/{settings.TrunkRepoPath}</color>");
+                    SVNLogBridge.LogLine($"<color={SVNColors.Warning}>[Detect] Warning: WC siedzi na '{wc.RelativeUrl}' (root/kontener).</color>");
+                    SVNLogBridge.LogLine($"<color={SVNColors.Warning}>Ustaw 'WC anchor' na 'trunk' albo zrób checkout ^/{settings.TrunkRepoPath}</color>");
                 }
                 else
                 {
-                    SVNLogBridge.LogLine($"<color=green>[Detect] WC jest poprawnie zakotwiczony na branchu.</color>");
+                    SVNLogBridge.LogLine($"<color={SVNColors.StatusAdded}>[Detect] WC jest poprawnie zakotwiczony na branchu.</color>");
                 }
 
                 settings.Save();
@@ -536,8 +658,64 @@ public class MergePanel : MonoBehaviour
         }
         catch (Exception ex)
         {
-            SVNLogBridge.LogError($"[Detect] Error: {ex.Message}");
-            Debug.LogException(ex);
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+            {
+                LogErrorSafe($"[Detect] Error: {ex.Message}");
+                try { Debug.LogException(ex, this); }
+                catch { }
+            }
+        }
+    }
+
+    private int BumpSessionVersion() => Interlocked.Increment(ref _sessionVersion);
+
+    private bool IsSessionActive(int version, CancellationToken token)
+    {
+        return !_isDestroyed &&
+               !SVNLogBridge.IsShuttingDown &&
+               !token.IsCancellationRequested &&
+               this != null &&
+               gameObject.activeInHierarchy &&
+               version == _sessionVersion;
+    }
+
+    private void CancelEnableWait()
+    {
+        if (_enableCts == null)
+            return;
+
+        try { _enableCts.Cancel(); }
+        catch { }
+
+        try { _enableCts.Dispose(); }
+        catch { }
+
+        _enableCts = null;
+    }
+
+    private static void LogErrorSafe(string message)
+    {
+        if (SVNLogBridge.IsShuttingDown)
+            return;
+
+        try { SVNLogBridge.LogError(message); }
+        catch
+        {
+            try { Debug.LogError(message); }
+            catch { }
+        }
+    }
+
+    private static void LogExceptionSafe(Exception ex)
+    {
+        if (SVNLogBridge.IsShuttingDown || ex == null)
+            return;
+
+        try { SVNLogBridge.LogException(ex); }
+        catch
+        {
+            try { Debug.LogException(ex); }
+            catch { }
         }
     }
 }

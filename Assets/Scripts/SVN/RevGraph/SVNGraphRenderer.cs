@@ -9,14 +9,8 @@ namespace SVN.Core
     {
         private const string COLOR_TRUNK = "#3B82F6";
 
-        // === FIX D1: licznik "unknown branch" — repo z r1-dotykającym "/" sypało
-        // LOGIEM PER NODE przy każdym renderze (2000 rewizji = 2000 linii w Output).
-        // Teraz: pierwszy przypadek logowany, kolejne liczone, podsumowanie na końcu.
         private static int _unknownBranchCount;
 
-        // === FIX (perf): regex dla "branches/X w wiadomości commita" — kompilowany
-        // raz na poziomie klasy zamiast Match(pattern, string) w pętli. Przy 2000
-        // rewizjach z merge to 2000 kompilacji mniej.
         private static readonly Regex BranchInMessageRegex = new Regex(
             @"(?:^|[\s/])branches/([^/\s\r\n]+)",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -135,10 +129,6 @@ namespace SVN.Core
                     data.ColumnToBranch[kv.Value] = kv.Key;
             }
 
-            // === FIX (deterministyczne kolory): sortujemy gałęzie przed
-            // przypisaniem hue. Dictionary.Keys nie ma gwarantowanej kolejności
-            // między uruchomieniami — bez sortowania ten sam branch miał różne
-            // kolory po restarcie apki.
             var sortedBranches = new List<string>(data.LaneMap.Keys);
             sortedBranches.Sort(StringComparer.OrdinalIgnoreCase);
 
@@ -153,7 +143,6 @@ namespace SVN.Core
                     : "#" + ColorUtility.ToHtmlStringRGB(c);
             }
 
-            // === FIX D1: podsumowanie zamiast spamu.
             if (_unknownBranchCount > 1)
                 SVNLogBridge.LogToOutput($"<color=#FFAA00>[SVN Branch Parser] {_unknownBranchCount} revisions mapped to 'trunk' (unrecognized paths).</color>");
             _unknownBranchCount = 0;
@@ -236,9 +225,6 @@ namespace SVN.Core
             return BranchInfo.Unknown;
         }
 
-        // UWAGA (znane ograniczenie heurystyki): IsMergeCommit klasyfikuje po
-        // słowie "merge"/"reintegrate" w wiadomości — "fixed merge bug" też da ◉.
-        // Świadome; poprawka wymagałaby analizy mergeinfo zamiast heurystyk.
         public static bool IsMergeCommit(SVNRevisionNode node)
         {
             if (node == null) return false;

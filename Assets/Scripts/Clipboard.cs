@@ -1,25 +1,39 @@
-using UnityEngine;
+using System;
 using TMPro;
-using SVN.Core;
+using UnityEngine;
 
-public class Clipboard : MonoBehaviour
+namespace SVN.Core
 {
-    public TextMeshProUGUI consoleTextElement;
-
-    public void Button_CopyCleanTextToClipboard()
+    public class Clipboard : MonoBehaviour
     {
-        if (consoleTextElement != null)
+        [SerializeField] private TextMeshProUGUI consoleTextElement;
+
+        public void Button_CopyCleanTextToClipboard()
         {
+            if (consoleTextElement == null) return;
+
+            consoleTextElement.ForceMeshUpdate();
             string cleanText = consoleTextElement.GetParsedText();
 
-            GUIUtility.systemCopyBuffer = cleanText;
+            if (string.IsNullOrEmpty(cleanText))
+                return;
 
+            GUIUtility.systemCopyBuffer = cleanText;
             ShowCopyFeedback();
         }
-    }
 
-    private void ShowCopyFeedback()
-    {
-        SVNLogBridge.LogLine("Text copied!");
+        private void ShowCopyFeedback()
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
+
+            try
+            {
+                SVNLogBridge.LogLine("Text copied!");
+            }
+            catch (Exception)
+            {
+                // Ignore logging errors during teardown.
+            }
+        }
     }
 }

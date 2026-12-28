@@ -50,10 +50,23 @@ namespace SVN.Core
 
         public static List<SVNConflictData> SortConflictsDeepestFirst(List<SVNConflictData> conflicts)
         {
-            return conflicts.OrderByDescending(c => NormalizePath(c.Path).Count(ch => ch == '/'))
-                           .ThenByDescending(c => c.Path.Length)
-                           .ThenBy(c => c.Path, StringComparer.OrdinalIgnoreCase)
-                           .ToList();
+            if (conflicts == null || conflicts.Count <= 1)
+                return conflicts ?? new List<SVNConflictData>();
+
+            return conflicts
+                .Select(c =>
+                {
+                    string norm = NormalizePath(c.Path);
+                    int depth = 0;
+                    for (int i = 0; i < norm.Length; i++)
+                        if (norm[i] == '/') depth++;
+                    return (data: c, depth, length: norm.Length);
+                })
+                .OrderByDescending(x => x.depth)
+                .ThenByDescending(x => x.length)
+                .ThenBy(x => x.data.Path, StringComparer.OrdinalIgnoreCase)
+                .Select(x => x.data)
+                .ToList();
         }
 
         public static bool HasUnresolvedParentConflict(string path, List<SVNConflictData> conflicts)

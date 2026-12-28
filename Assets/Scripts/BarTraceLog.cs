@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -15,15 +16,17 @@ namespace SVN.Core
 
         private static readonly object _lock = new object();
         private static readonly Queue<string> _pending = new Queue<string>();
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
-        // === FIX K2: inicjalizacja atomowo pod lockiem — dwa wątki wołające
-        // Log() równolegle robiły WriteAllText dwa razy (truncate) i mogły
-        // wzajemnie wycinać sobie nagłówek/linie.
         private static bool _initialized;
-        private static Task _flushTask;
+        private static bool _flushRunning;
+        private static int _hooksRegistered;
 
         public static void Init()
         {
+            EnsureHooksRegistered();
+
+            string directory = Path.GetDirectoryName(LogPath);
             lock (_lock)
             {
                 if (_initialized) return;
@@ -31,68 +34,97 @@ namespace SVN.Core
 
                 try
                 {
-                    File.WriteAllText(LogPath, $"=== SVN BAR TRACE LOG Started: {DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} ===\n");
+                    if (!string.IsNullOrEmpty(directory))
+                        Directory.CreateDirectory(directory);
+
+                    File.WriteAllText(
+                        LogPath,
+                        $"=== SVN BAR TRACE LOG Started: {DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} ==={Environment.NewLine}",
+                        Utf8NoBom);
                 }
                 catch { }
             }
         }
 
-        /// <summary>
-        /// === FIX (perf): bufor + flush co ~250 ms w tle. Wcześniej każda
-        /// linia robiła synchroniczne AppendAllText — setki I/O/s na main
-        /// thread = widoczne jąkanie. Teraz Log() tylko wrzuca do kolejki
-        /// (O(1) pod lockiem), a zapis robi jeden background task.
-        /// </summary>
         public static void Log(string source, string message)
         {
+            if (SVNLogBridge.IsShuttingDown) return;
             if (!_initialized) Init();
+
+            string line = $"[{DateTime.Now:HH:mm:ss.fff}] [{source}] {message}";
 
             lock (_lock)
             {
-                _pending.Enqueue($"[{DateTime.Now:HH:mm:ss.fff}] [{source}] {message}");
+                _pending.Enqueue(line);
 
-                if (_flushTask == null || _flushTask.IsCompleted)
-                    _flushTask = Task.Run(FlushLoop);
+                if (!_flushRunning)
+                {
+                    _flushRunning = true;
+                    _ = Task.Run(FlushLoop);
+                }
             }
         }
 
-        private static void FlushLoop()
+        public static void Flush()
         {
-            while (true)
-            {
-                Thread.Sleep(250);
+            string payload = DequeueAllLocked();
+            if (string.IsNullOrEmpty(payload)) return;
 
-                string payload;
+            WriteAppendSafe(payload);
+        }
+
+        private static async Task FlushLoop()
+        {
+            try
+            {
+                while (true)
+                {
+                    await Task.Delay(250).ConfigureAwait(false);
+
+                    string payload;
+                    lock (_lock)
+                    {
+                        if (_pending.Count == 0)
+                        {
+                            _flushRunning = false;
+                            return;
+                        }
+
+                        payload = DequeueAllLockedInternal();
+                    }
+
+                    if (!string.IsNullOrEmpty(payload))
+                        WriteAppendSafe(payload);
+                }
+            }
+            catch
+            {
                 lock (_lock)
                 {
-                    if (_pending.Count == 0) return;
-
-                    var sb = new System.Text.StringBuilder();
-                    while (_pending.Count > 0)
-                        sb.Append(_pending.Dequeue()).Append('\n');
-
-                    payload = sb.ToString();
+                    _flushRunning = false;
                 }
-
-                try { File.AppendAllText(LogPath, payload); }
-                catch { }
             }
         }
 
-        /// <summary>
-        /// === FIX K3: Clear pod lockiem — truncate mógł przeciąć AppendAllText
-        /// w locie ("file in use" u jednej ze stron). Dodatkowo czyści pending
-        /// queue, żeby kolejny flush nie wrzucił starych linii do świeżego pliku.
-        /// </summary>
         public static void Clear()
         {
+            EnsureHooksRegistered();
+            string directory = Path.GetDirectoryName(LogPath);
+
             lock (_lock)
             {
                 _pending.Clear();
+                _initialized = true;
 
                 try
                 {
-                    File.WriteAllText(LogPath, $"=== LOG CLEARED: {DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} ===\n");
+                    if (!string.IsNullOrEmpty(directory))
+                        Directory.CreateDirectory(directory);
+
+                    File.WriteAllText(
+                        LogPath,
+                        $"=== LOG CLEARED: {DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} ==={Environment.NewLine}",
+                        Utf8NoBom);
                 }
                 catch { }
             }
@@ -100,14 +132,12 @@ namespace SVN.Core
 
         public static void OpenLog()
         {
+            Flush();
+
             try
             {
                 if (File.Exists(LogPath))
                 {
-                    // === FIX K1: Process.Start(string) na profilu Unity (.NET Core/
-                    // Standard) ma UseShellExecute=false domyślnie → próba
-                    // "uruchomienia" pliku .log rzucała Win32Exception (łapany
-                    // cicho) → OpenLog nie działał. Jawne UseShellExecute=true.
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                     {
                         FileName = LogPath,
@@ -120,5 +150,54 @@ namespace SVN.Core
                 Debug.LogWarning($"[BarTraceLog] Could not open log file: {ex.Message}. Path: {LogPath}");
             }
         }
+
+        private static string DequeueAllLocked()
+        {
+            lock (_lock)
+            {
+                return DequeueAllLockedInternal();
+            }
+        }
+
+        private static string DequeueAllLockedInternal()
+        {
+            int count = _pending.Count;
+            if (count == 0) return null;
+
+            var sb = new StringBuilder(count * 96);
+            while (_pending.Count > 0)
+                sb.AppendLine(_pending.Dequeue());
+
+            return sb.ToString();
+        }
+
+        private static void WriteAppendSafe(string payload)
+        {
+            string directory = Path.GetDirectoryName(LogPath);
+            try
+            {
+                if (!string.IsNullOrEmpty(directory))
+                    Directory.CreateDirectory(directory);
+
+                File.AppendAllText(LogPath, payload, Utf8NoBom);
+            }
+            catch { }
+        }
+
+        private static void EnsureHooksRegistered()
+        {
+            if (Interlocked.Exchange(ref _hooksRegistered, 1) == 1) return;
+
+            try
+            {
+                Application.quitting += OnApplicationQuitting;
+                AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+            }
+            catch { }
+        }
+
+        private static void OnApplicationQuitting() => Flush();
+
+        private static void OnProcessExit(object sender, EventArgs e) => Flush();
     }
 }

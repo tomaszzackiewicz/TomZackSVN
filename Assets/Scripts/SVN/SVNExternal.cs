@@ -4,50 +4,149 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
 
 namespace SVN.Core
 {
-    public class SVNExternal : SVNBase, IDisposable
+    public sealed class SVNExternal : SVNBase, IDisposable
     {
         private readonly SemaphoreSlim _processingLock = new SemaphoreSlim(1, 1);
         private int _disposed;
+        private int _lockHeld;
+        private int _dialogOpen;
         private volatile bool _lastExportSucceeded;
-        public bool LastExportSucceeded => _lastExportSucceeded;
 
-        public SVNExternal(SVNUI ui, SVNManager manager) : base(ui, manager) { }
+        public bool LastExportSucceeded => _lastExportSucceeded;
+        public bool IsDialogOpen => Volatile.Read(ref _dialogOpen) == 1;
+
+        public SVNExternal(SVNUI ui, SVNManager manager) : base(ui, manager)
+        {
+            if (!SVNLogBridge.IsShuttingDown)
+                UnityMainThreadDispatcher.EnsureExists();
+        }
+
+        private bool IsInactive() => Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown;
+
+        private readonly struct DialogScope : IDisposable
+        {
+            private readonly SVNExternal _owner;
+            private readonly bool _entered;
+
+            public DialogScope(SVNExternal owner)
+            {
+                _owner = owner;
+                _entered = owner != null && Interlocked.Exchange(ref owner._dialogOpen, 1) == 0;
+            }
+
+            public void Dispose()
+            {
+                if (_entered && _owner != null)
+                    Interlocked.Exchange(ref _owner._dialogOpen, 0);
+            }
+        }
+
+        private DialogScope EnterDialogScope() => new DialogScope(this);
+
+        private void LogSafe(string msg)
+        {
+            if (SVNLogBridge.IsShuttingDown || string.IsNullOrEmpty(msg)) return;
+            SVNLogBridge.LogLine(msg);
+        }
+
+        private void LogErrorSafe(string msg)
+        {
+            if (SVNLogBridge.IsShuttingDown || string.IsNullOrEmpty(msg)) return;
+            SVNLogBridge.LogError(msg);
+        }
+
+        private void LogErrorToOutputSafe(string msg)
+        {
+            if (SVNLogBridge.IsShuttingDown || string.IsNullOrEmpty(msg)) return;
+            SVNLogBridge.LogErrorToOutput(msg);
+        }
+
+        private async Task<bool> TryAcquireLockAsync(CancellationToken token = default)
+        {
+            if (IsInactive()) return false;
+
+            try
+            {
+                if (!await _processingLock.WaitAsync(0, token).ConfigureAwait(false))
+                    return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+
+            if (IsInactive())
+            {
+                try { _processingLock.Release(); }
+                catch (SemaphoreFullException) { }
+                catch (ObjectDisposedException) { }
+                return false;
+            }
+
+            Interlocked.Exchange(ref _lockHeld, 1);
+            IsProcessing = true;
+            return true;
+        }
+
+        private void ReleaseLockSafe()
+        {
+            if (Interlocked.Exchange(ref _lockHeld, 0) == 0)
+                return;
+
+            IsProcessing = false;
+            try
+            {
+                _processingLock.Release();
+            }
+            catch (SemaphoreFullException) { }
+            catch (ObjectDisposedException) { }
+        }
 
         public void OpenInExplorer()
         {
+            if (IsInactive()) return;
+
             try
             {
-                string root = svnManager.WorkingDir;
+                string root = svnManager?.WorkingDir;
                 if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
                 {
-                    SVNLogBridge.LogLine("<color=#FFAA00>Error: Working directory is not set or does not exist!</color>");
+                    LogSafe("<color=#FFAA00>Error: Working directory is not set or does not exist!</color>");
                     return;
                 }
 
                 OpenFolderInFileManager(root);
-                SVNLogBridge.LogLine($"<color=green>Explorer:</color> Opened {root}");
+                LogSafe($"<color=green>Explorer:</color> Opened {EscapeForTMP(root)}");
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogLine($"<color=#FFAA00>Explorer Error:</color> {ex.Message}");
+                LogSafe($"<color=#FFAA00>Explorer Error:</color> {EscapeForTMP(ex.Message)}");
             }
         }
 
         public void OpenInExplorerAndSelect(string relativePath)
         {
+            if (IsInactive()) return;
+
             try
             {
-                string root = svnManager.WorkingDir;
+                string root = svnManager?.WorkingDir;
                 if (string.IsNullOrEmpty(root)) return;
 
-                string fullPath = Path.Combine(root, relativePath ?? "");
-                fullPath = fullPath.Replace('/', Path.DirectorySeparatorChar);
+                string fullPath = Path.Combine(root, relativePath ?? string.Empty)
+                    .Replace('/', Path.DirectorySeparatorChar);
 
                 if (File.Exists(fullPath) || Directory.Exists(fullPath))
                     SelectPathInFileManager(fullPath);
@@ -56,7 +155,7 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogLine($"<color=#FFAA00>Explorer Error:</color> {ex.Message}");
+                LogSafe($"<color=#FFAA00>Explorer Error:</color> {EscapeForTMP(ex.Message)}");
             }
         }
 
@@ -104,45 +203,48 @@ namespace SVN.Core
 
         private static void SafeStart(ProcessStartInfo psi)
         {
-            var p = Process.Start(psi);
-            p?.Dispose();
+            using var p = Process.Start(psi);
         }
 
         public async void ShowChangesForSelected(string relativePath)
         {
+            if (IsInactive()) return;
+
             try
             {
-                await ShowChangesForSelectedAsync(relativePath);
+                await ShowChangesForSelectedAsync(relativePath).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogLine($"<color=#FFAA00>Diff Critical Error:</color> {ex.Message}");
+                LogSafe($"<color=#FFAA00>Diff Critical Error:</color> {EscapeForTMP(ex.Message)}");
             }
         }
 
         private async Task ShowChangesForSelectedAsync(string relativePath)
         {
+            if (IsInactive()) return;
+
             if (string.IsNullOrEmpty(relativePath))
             {
-                SVNLogBridge.LogLine("<color=yellow>Warning:</color> No file selected for Diff.");
+                LogSafe("<color=yellow>Warning:</color> No file selected for Diff.");
                 return;
             }
 
-            string root = svnManager.WorkingDir;
+            string root = svnManager?.WorkingDir;
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
             {
-                SVNLogBridge.LogLine("<color=#FFAA00>Error:</color> Working directory is not set.");
+                LogSafe("<color=#FFAA00>Error:</color> Working directory is not set.");
                 return;
             }
 
             string fullPath = Path.Combine(root, relativePath);
             if (!File.Exists(fullPath) && !Directory.Exists(fullPath))
             {
-                SVNLogBridge.LogLine("<color=#FFAA00>Error:</color> File not found on disk.");
+                LogSafe("<color=#FFAA00>Error:</color> File not found on disk.");
                 return;
             }
 
-            SVNLogBridge.LogLine($"Opening Diff for: {relativePath}...");
+            LogSafe($"Opening Diff for: {EscapeForTMP(relativePath)}...");
 
 #if UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN
             try
@@ -157,48 +259,48 @@ namespace SVN.Core
             }
             catch
             {
-                // TortoiseProc nieosadzony — fallback niżej.
+                // TortoiseProc niedostępny — fallback niżej.
             }
 #endif
 
-            // === FIX K2: wcześniej fallback wykonywał 'svn diff' i WYRZUCAŁ wynik
-            // (output szedł w nic). Teraz delegacja do modułu SVNDiff — pełna
-            // ścieżka: skonfigurowany tool → podgląd w Unity → raport .diff.
-            var diffModule = svnManager.GetModule<SVNDiff>();
+            var diffModule = svnManager?.GetModule<SVNDiff>();
             if (diffModule != null)
             {
                 await diffModule.ShowDiff(relativePath).ConfigureAwait(false);
             }
             else
             {
-                SVNLogBridge.LogLine("<color=yellow>Notice:</color> SVNDiff module unavailable — cannot display diff.");
+                LogSafe("<color=yellow>Notice:</color> SVNDiff module unavailable — cannot display diff.");
             }
         }
 
         public void BrowseDestinationFolderPathLoad()
         {
-            string[] paths = StandaloneFileBrowser.OpenFolderPanel("Select SVN Working Directory", "", false);
+            if (IsInactive()) return;
+
+            string[] paths;
+            using (EnterDialogScope())
+                paths = StandaloneFileBrowser.OpenFolderPanel("Select SVN Working Directory", string.Empty, false);
+
             if (paths == null || paths.Length == 0 || string.IsNullOrEmpty(paths[0]))
             {
-                SVNLogBridge.LogLine("Folder selection canceled.");
+                LogSafe("Folder selection canceled.");
                 return;
             }
 
             string p = NormalizePath(paths[0]);
 
-            if (svnUI.LoadDestFolderInput != null)
+            if (svnUI?.LoadDestFolderInput != null)
                 svnUI.LoadDestFolderInput.text = p;
 
-            SVNLogBridge.LogLine($"SVN path selected: {p}");
+            LogSafe($"SVN path selected: {EscapeForTMP(p)}");
             _ = LoadSelectedPathAsProjectAsync(p);
         }
 
-        // === S4: pełne przełączenie przez LoadProject (eventy OnProjectChanged,
-        // cache modułów Merge/BranchTag, snapshoty, walidacja .svn). Wcześniej
-        // bezpośrednie 'svnManager.WorkingDir = p' + SetWorkingDirectory —
-        // pół-przełączenie: manager na nowym katalogu, moduły ze starym cache.
         private async Task LoadSelectedPathAsProjectAsync(string path)
         {
+            if (IsInactive() || svnManager == null) return;
+
             try
             {
                 SVNProject project = ProjectSettings.AddOrUpdateProject(path, (p, created) =>
@@ -210,54 +312,61 @@ namespace SVN.Core
 
                 bool loaded = await svnManager.LoadProject(project).ConfigureAwait(false);
                 if (!loaded)
-                    SVNLogBridge.LogLine($"<color=#FFAA00>[Load]</color> '{path}' is not a valid SVN working copy — project not loaded.");
+                    LogSafe($"<color=#FFAA00>[Load]</color> '{EscapeForTMP(path)}' is not a valid SVN working copy — project not loaded.");
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogError($"Failed to load project: {ex.Message}");
+                LogErrorSafe($"Failed to load project: {ex.Message}");
             }
         }
 
         public void BrowsePrivateKeyPathLoad()
         {
+            if (IsInactive()) return;
+
             var ext = new[]
             {
-        new ExtensionFilter("Private Key Files", "ppk", "key", "pem", "ssh"),
-        new ExtensionFilter("All Files", "*")
-    };
+                new ExtensionFilter("Private Key Files", "ppk", "key", "pem", "ssh"),
+                new ExtensionFilter("All Files", "*")
+            };
 
-            string[] paths = StandaloneFileBrowser.OpenFilePanel("Select Private Key File", "", ext, false);
+            string[] paths;
+            using (EnterDialogScope())
+                paths = StandaloneFileBrowser.OpenFilePanel("Select Private Key File", string.Empty, ext, false);
+
             if (paths == null || paths.Length == 0 || string.IsNullOrEmpty(paths[0]))
             {
-                SVNLogBridge.LogLine("Private Key selection canceled.");
+                LogSafe("Private Key selection canceled.");
                 return;
             }
 
             string p = NormalizePath(paths[0]);
 
-            // === FIX: bezpośrednie 'CurrentKey = p' PRZED 'input.text = p' zabijało
-            // deltę w SynchronizeConnectionSettings (listener widzi key == CurrentKey
-            // → skip → SvnRunner.KeyPath zostawał STARY — każda komenda SVN działała
-            // ze starym kluczem w env SVN_SSH). Teraz ustawiamy JAWNIE oba.
-            svnManager.CurrentKey = p;
+            if (svnManager != null)
+                svnManager.CurrentKey = p;
             SvnRunner.KeyPath = p;
 
-            if (svnUI.LoadPrivateKeyInput != null)
+            if (svnUI?.LoadPrivateKeyInput != null)
                 svnUI.LoadPrivateKeyInput.text = p;
 
-            SVNLogBridge.LogLine($"Private Key path set to: {p}");
+            LogSafe($"Private Key path set to: {EscapeForTMP(p)}");
         }
 
         public void BrowseDestinationFolderPathAdd()
         {
-            string[] paths = StandaloneFileBrowser.OpenFolderPanel("Select SVN Working Directory", "", false);
+            if (IsInactive()) return;
+
+            string[] paths;
+            using (EnterDialogScope())
+                paths = StandaloneFileBrowser.OpenFolderPanel("Select SVN Working Directory", string.Empty, false);
+
             if (paths == null || paths.Length == 0 || string.IsNullOrEmpty(paths[0])) return;
 
             string p = NormalizePath(paths[0]);
-            if (svnUI.AddProjectFolderPathInput != null)
+            if (svnUI?.AddProjectFolderPathInput != null)
                 svnUI.AddProjectFolderPathInput.text = p;
 
-            if (svnUI.AddProjectNameInput != null &&
+            if (svnUI?.AddProjectNameInput != null &&
                 string.IsNullOrEmpty(svnUI.AddProjectNameInput.text))
             {
                 svnUI.AddProjectNameInput.text = Path.GetFileName(p);
@@ -266,86 +375,107 @@ namespace SVN.Core
 
         public void BrowsePrivateKeyPathAdd()
         {
+            if (IsInactive()) return;
+
             var ext = new[]
             {
                 new ExtensionFilter("Private Key Files", "ppk", "key", "pem", "ssh"),
                 new ExtensionFilter("All Files", "*")
             };
 
-            string[] paths = StandaloneFileBrowser.OpenFilePanel("Select Private Key", "", ext, false);
+            string[] paths;
+            using (EnterDialogScope())
+                paths = StandaloneFileBrowser.OpenFilePanel("Select Private Key", string.Empty, ext, false);
+
             if (paths == null || paths.Length == 0 || string.IsNullOrEmpty(paths[0])) return;
 
-            if (svnUI.AddProjectKeyPathInput != null)
+            if (svnUI?.AddProjectKeyPathInput != null)
                 svnUI.AddProjectKeyPathInput.text = NormalizePath(paths[0]);
         }
 
         public void BrowseDestinationFolderPathCheckout()
         {
-            string[] paths = StandaloneFileBrowser.OpenFolderPanel("Select Checkout Destination Directory", "", false);
+            if (IsInactive()) return;
+
+            string[] paths;
+            using (EnterDialogScope())
+                paths = StandaloneFileBrowser.OpenFolderPanel("Select Checkout Destination Directory", string.Empty, false);
+
             if (paths == null || paths.Length == 0 || string.IsNullOrEmpty(paths[0])) return;
 
             string p = NormalizePath(paths[0]);
-            if (svnUI.CheckoutDestFolderInput != null)
+            if (svnUI?.CheckoutDestFolderInput != null)
                 svnUI.CheckoutDestFolderInput.text = p;
 
-            SVNLogBridge.LogLine($"[Checkout] Destination path set to: {p}");
+            LogSafe($"[Checkout] Destination path set to: {EscapeForTMP(p)}");
         }
 
         public void BrowsePrivateKeyPathCheckout()
         {
+            if (IsInactive()) return;
+
             var ext = new[] { new ExtensionFilter("All Files", "*") };
-            string[] paths = StandaloneFileBrowser.OpenFilePanel("Select SSH Private Key for Checkout", "", ext, false);
+            string[] paths;
+            using (EnterDialogScope())
+                paths = StandaloneFileBrowser.OpenFilePanel("Select SSH Private Key for Checkout", string.Empty, ext, false);
+
             if (paths == null || paths.Length == 0 || string.IsNullOrEmpty(paths[0])) return;
 
             string p = NormalizePath(paths[0]);
-            if (svnUI.CheckoutPrivateKeyInput != null)
+            if (svnUI?.CheckoutPrivateKeyInput != null)
                 svnUI.CheckoutPrivateKeyInput.text = p;
 
-            SVNLogBridge.LogLine($"[Checkout] SSH Key path set to: {p}");
+            LogSafe($"[Checkout] SSH Key path set to: {EscapeForTMP(p)}");
         }
 
         public void BrowseResolveFilePath()
         {
+            if (IsInactive()) return;
+
             BrowseFileRelativeToWorkingDir(
                 "Select File to Resolve",
                 path =>
                 {
-                    if (svnUI.ResolveTargetFileInput != null)
+                    if (svnUI?.ResolveTargetFileInput != null)
                     {
                         svnUI.ResolveTargetFileInput.text = path;
-                        SVNLogBridge.LogLine($"<color=green>Resolve:</color> Selected target file: {path}");
+                        LogSafe($"<color=green>Resolve:</color> Selected target file: {EscapeForTMP(path)}");
                     }
                     else
                     {
-                        SVNLogBridge.LogErrorToOutput("[SVN] ResolveTargetFileInput is not assigned in SVNUI!");
+                        LogErrorToOutputSafe("[SVN] ResolveTargetFileInput is not assigned in SVNUI!");
                     }
                 });
         }
 
         public void BrowseDiffFilePath()
         {
+            if (IsInactive()) return;
+
             BrowseFileRelativeToWorkingDir(
                 "Select File to Diff",
                 path =>
                 {
-                    if (svnUI.DiffTargetFileInput != null)
+                    if (svnUI?.DiffTargetFileInput != null)
                     {
                         svnUI.DiffTargetFileInput.text = path;
-                        SVNLogBridge.LogLine($"<color=green>Diff:</color> Selected file: {path}");
+                        LogSafe($"<color=green>Diff:</color> Selected file: {EscapeForTMP(path)}");
                     }
                     else
                     {
-                        SVNLogBridge.LogError("[SVN] DiffTargetFileInput is not assigned in SVNUI!");
+                        LogErrorSafe("[SVN] DiffTargetFileInput is not assigned in SVNUI!");
                     }
                 });
         }
 
         public void BrowseBlameFilePath()
         {
-            string root = svnManager.WorkingDir;
+            if (IsInactive()) return;
+
+            string root = svnManager?.WorkingDir;
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
             {
-                SVNLogBridge.LogLine("<color=#FFAA00>Error:</color> Working Directory is not set or does not exist!");
+                LogSafe("<color=#FFAA00>Error:</color> Working Directory is not set or does not exist!");
                 return;
             }
 
@@ -353,23 +483,21 @@ namespace SVN.Core
                 "Select File for Blame",
                 path =>
                 {
-                    if (svnUI.BlameTargetFileInput != null)
+                    if (svnUI?.BlameTargetFileInput != null)
                     {
                         svnUI.BlameTargetFileInput.text = path;
-                        SVNLogBridge.LogLine($"<color=green>Blame:</color> Target file set to: {path}");
+                        LogSafe($"<color=green>Blame:</color> Target file set to: {EscapeForTMP(path)}");
                     }
                 });
         }
 
-        // === FIX K1: prefix-match ze SLASHEM. Wcześniej 'sel.StartsWith(normRoot)'
-        // bez separatora — katalog 'D:/Repo' pasował do 'D:/RepoBackup/...' i do
-        // pola trafiała śmieciowa ścieżka względna (np. 'Backup/file.txt') →
-        // diff/resolve/blame działały na INNYM pliku lub padały na not-found.
         private void BrowseFileRelativeToWorkingDir(string title, Action<string> onSelected)
         {
-            string root = svnManager.WorkingDir ?? "";
+            string root = svnManager?.WorkingDir ?? string.Empty;
             var ext = new[] { new ExtensionFilter("All Files", "*") };
-            string[] paths = StandaloneFileBrowser.OpenFilePanel(title, root, ext, false);
+            string[] paths;
+            using (EnterDialogScope())
+                paths = StandaloneFileBrowser.OpenFilePanel(title, root, ext, false);
 
             if (paths == null || paths.Length == 0 || string.IsNullOrEmpty(paths[0]))
                 return;
@@ -381,7 +509,7 @@ namespace SVN.Core
             {
                 if (sel.Equals(normRoot, StringComparison.OrdinalIgnoreCase))
                 {
-                    sel = "";
+                    sel = string.Empty;
                 }
                 else if (sel.StartsWith(normRoot + "/", StringComparison.OrdinalIgnoreCase))
                 {
@@ -389,7 +517,7 @@ namespace SVN.Core
                 }
                 else
                 {
-                    SVNLogBridge.LogLine("<color=yellow>Warning:</color> Selected file is outside of the Working Directory!");
+                    LogSafe("<color=yellow>Warning:</color> Selected file is outside of the Working Directory!");
                 }
             }
 
@@ -398,10 +526,12 @@ namespace SVN.Core
 
         public void OpenTortoiseLog()
         {
-            string root = svnManager.WorkingDir;
+            if (IsInactive()) return;
+
+            string root = svnManager?.WorkingDir;
             if (string.IsNullOrEmpty(root))
             {
-                SVNLogBridge.LogLine("<color=yellow>Warning:</color> Working directory not set.");
+                LogSafe("<color=yellow>Warning:</color> Working directory not set.");
                 return;
             }
 
@@ -414,44 +544,47 @@ namespace SVN.Core
                     Arguments = $"/command:log /path:\"{root.Replace('/', '\\')}\"",
                     UseShellExecute = true
                 });
-                SVNLogBridge.LogLine("<b>[External]</b> Opening TortoiseSVN Log...");
+                LogSafe("<b>[External]</b> Opening TortoiseSVN Log...");
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogErrorToOutput($"<color=#FFAA00>TortoiseSVN Error:</color> {ex.Message}");
+                LogErrorToOutputSafe($"<color=#FFAA00>TortoiseSVN Error:</color> {EscapeForTMP(ex.Message)}");
             }
 #else
-            SVNLogBridge.LogLine("<color=yellow>TortoiseSVN is only available on Windows.</color>");
+            LogSafe("<color=yellow>TortoiseSVN is only available on Windows.</color>");
 #endif
         }
 
         public void SaveHistoryToFile(string content)
         {
+            if (IsInactive()) return;
+
             if (string.IsNullOrEmpty(content))
             {
-                SVNLogBridge.LogLine("<color=yellow>Warning:</color> No content to export.");
+                LogSafe("<color=yellow>Warning:</color> No content to export.");
                 return;
             }
 
             string defaultName = $"SVN_History_{DateTime.Now:yyyyMMdd_HHmm}";
-            string path = StandaloneFileBrowser.SaveFilePanel("Save SVN History Report", "", defaultName, "txt");
+            string path;
+            using (EnterDialogScope())
+                path = StandaloneFileBrowser.SaveFilePanel("Save SVN History Report", string.Empty, defaultName, "txt");
+
             if (string.IsNullOrEmpty(path)) return;
 
             try
             {
-                File.WriteAllText(path, content);
-                SVNLogBridge.LogLine($"<color=green>Success:</color> History exported to {path}");
+                File.WriteAllText(path, content, Encoding.UTF8);
+                LogSafe($"<color=green>Success:</color> History exported to {EscapeForTMP(path)}");
                 SafeStart(new ProcessStartInfo(path) { UseShellExecute = true });
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogLine($"<color=#FFAA00>Export Error:</color> {ex.Message}");
+                LogSafe($"<color=#FFAA00>Export Error:</color> {EscapeForTMP(ex.Message)}");
             }
         }
 
 #if UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN
-        // UWAGA: 'long wEventId' poprawne dla x64 (Unity player standard); dla x86
-        // buildów sygnatura powinna być int — jeśli kiedyś wspieracie 32-bit, zmienić.
         [DllImport("shell32.dll", CharSet = CharSet.Auto)]
         private static extern void SHChangeNotify(long wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
 
@@ -461,10 +594,12 @@ namespace SVN.Core
 
         public void RefreshWindowsShellIcons(string targetPath)
         {
+            if (IsInactive()) return;
+
 #if UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN
             try
             {
-                string full = Path.Combine(svnManager.WorkingDir ?? "", targetPath ?? "");
+                string full = Path.Combine(svnManager?.WorkingDir ?? string.Empty, targetPath ?? string.Empty);
                 string dir = File.Exists(full) ? Path.GetDirectoryName(full) : full;
 
                 if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
@@ -482,7 +617,7 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                LogBoth($"[Shell Error] Failed to refresh icons: {ex.Message}");
+                LogBoth($"[Shell Error] Failed to refresh icons: {EscapeForTMP(ex.Message)}");
             }
 #else
             LogBoth("[Shell] Icon refresh is only supported on Windows.");
@@ -491,59 +626,51 @@ namespace SVN.Core
 
         public async void TestConnection()
         {
-            if (Volatile.Read(ref _disposed) == 1) return;
-
-            if (!await _processingLock.WaitAsync(0))
+            if (!await TryAcquireLockAsync().ConfigureAwait(false))
             {
-                SVNLogBridge.LogLine("[WARN] Another operation is already running. Please wait for it to finish.");
+                if (!IsInactive())
+                    LogSafe("[WARN] Another operation is already running. Please wait for it to finish.");
                 return;
             }
 
-            IsProcessing = true;
-
             try
             {
-                // === FIX Ś-drobiazg: token z twardym limitem — diagnostyka potrafi
-                // trwać ~40 s (10 kroków) i była nieprzerywalna.
                 using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-                await RunDiagnosticsAsync(cts.Token);
+                await RunDiagnosticsAsync(cts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                SVNLogBridge.LogLine("<color=#8B0000>>[DIAG] Timed out (3 min).</color>");
+                LogSafe("<color=#8B0000>[DIAG] Timed out (3 min).</color>");
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogLine($"<color=#FF9900>[ERROR]</color> Diagnostics crashed: {ex.Message}");
+                LogSafe($"<color=#FF9900>[ERROR]</color> Diagnostics crashed: {EscapeForTMP(ex.Message)}");
             }
             finally
             {
-                IsProcessing = false;
-                try { _processingLock.Release(); }
-                catch (SemaphoreFullException) { }
-                // === FIX: wyjątek z finally NIE trafia do catchy tej metody — Release
-                // po natychmiastowym Dispose() z Dispose() rzucał ODE → unhandled
-                // w async void przy zamykaniu aplikacji.
-                catch (ObjectDisposedException) { }
+                ReleaseLockSafe();
             }
         }
 
         private async Task RunDiagnosticsAsync(CancellationToken token)
         {
             bool hadErrors = false;
-            var report = new System.Text.StringBuilder();
+            var report = new StringBuilder();
             const string colOK = "#00E5FF";
             const string colWARN = "#FFCC00";
             const string colERR = "#FF9900";
             const string colSTEP = "#00008B";
 
-            report.AppendLine($"Session Token: {svnManager.SessionToken}");
+            string workingDir = svnManager?.WorkingDir;
+            string sessionToken = svnManager?.SessionToken ?? "n/a";
+
+            report.AppendLine($"Session Token: {EscapeForTMP(sessionToken)}");
             report.AppendLine("====================================");
             report.AppendLine(" CONNECTION DIAGNOSTICS");
             report.AppendLine("====================================");
             report.AppendLine();
 
-            string repoUrl = svnManager.RepositoryUrl;
+            string repoUrl = svnManager?.RepositoryUrl;
             if (string.IsNullOrEmpty(repoUrl))
             {
                 report.AppendLine($"<color={colERR}>[ERROR]</color> Repository URL not set.");
@@ -557,7 +684,7 @@ namespace SVN.Core
             int targetPort = 22;
 
             // 0 – URL
-            SVNLogBridge.LogLine("[DIAG] [0/10] Checking repository URL...");
+            LogSafe("[DIAG] [0/10] Checking repository URL...");
             report.AppendLine($"<color={colSTEP}>[0/10] CHECKING REPOSITORY URL...</color>");
 
             try
@@ -568,7 +695,7 @@ namespace SVN.Core
                 repoPath = uri.AbsolutePath.TrimStart('/');
                 username = !string.IsNullOrEmpty(uri.UserInfo)
                     ? uri.UserInfo
-                    : (svnManager.CurrentUserName ?? "unknown");
+                    : (svnManager?.CurrentUserName ?? "unknown");
 
                 if (protocol is "SVN+SSH" or "SSH") targetPort = 22;
                 else if (protocol == "HTTPS") targetPort = 443;
@@ -582,15 +709,15 @@ namespace SVN.Core
             {
                 validUrl = false;
                 hadErrors = true;
-                report.AppendLine($"<color={colERR}>[ERROR]</color> Invalid URL: {ex.Message}");
+                report.AppendLine($"<color={colERR}>[ERROR]</color> Invalid URL: {EscapeForTMP(ex.Message)}");
             }
 
-            report.AppendLine($" Repository URL : {repoUrl}");
-            report.AppendLine($" Protocol : {protocol}");
-            report.AppendLine($" Host : {host}");
-            report.AppendLine($" Port : {port}");
-            report.AppendLine($" Repository Path: {repoPath}");
-            report.AppendLine($" Username : {username}");
+            report.AppendLine($" Repository URL : {EscapeForTMP(repoUrl)}");
+            report.AppendLine($" Protocol : {EscapeForTMP(protocol)}");
+            report.AppendLine($" Host : {EscapeForTMP(host)}");
+            report.AppendLine($" Port : {EscapeForTMP(port)}");
+            report.AppendLine($" Repository Path: {EscapeForTMP(repoPath)}");
+            report.AppendLine($" Username : {EscapeForTMP(username)}");
             report.AppendLine();
 
             if (!validUrl)
@@ -603,22 +730,23 @@ namespace SVN.Core
             }
 
             // 1 – SVN client
-            SVNLogBridge.LogLine("[DIAG] [1/10] Checking SVN client...");
+            LogSafe("[DIAG] [1/10] Checking SVN client...");
             report.AppendLine($"<color={colSTEP}>[1/10] CHECKING SVN CLIENT...</color>");
             try
             {
-                string ver = await SvnRunner.RunAsync("--version --quiet", svnManager.WorkingDir, token: token);
-                report.AppendLine($"<color={colOK}>[OK]</color> SVN client version : {ver.Trim()}");
+                string ver = await SvnRunner.RunAsync("--version --quiet", workingDir, token: token).ConfigureAwait(false);
+                report.AppendLine($"<color={colOK}>[OK]</color> SVN client version : {EscapeForTMP(ver.Trim())}");
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
                 hadErrors = true;
-                report.AppendLine($"<color={colERR}>[ERROR]</color> Unable to detect SVN client: {ex.Message}");
+                report.AppendLine($"<color={colERR}>[ERROR]</color> Unable to detect SVN client: {EscapeForTMP(ex.Message)}");
             }
             report.AppendLine();
 
             // 2 – OpenSSH
-            SVNLogBridge.LogLine("[DIAG] [2/10] Checking OpenSSH...");
+            LogSafe("[DIAG] [2/10] Checking OpenSSH...");
             report.AppendLine($"<color={colSTEP}>[2/10] CHECKING OPENSSH CLIENT...</color>");
             try
             {
@@ -634,44 +762,41 @@ namespace SVN.Core
                 using var sshProc = Process.Start(psi);
                 if (sshProc != null)
                 {
-                    // === FIX Ś2: czytamy OBA strumienie asynchronicznie + await exit —
-                    // 'ssh -V' pisze na stderr, ale nieoskubany stdout to wzorzec
-                    // deadlocku pipe (przy większym output proces by się zawiesił).
                     var stderrTask = sshProc.StandardError.ReadToEndAsync();
                     var stdoutTask = sshProc.StandardOutput.ReadToEndAsync();
                     await Task.WhenAll(stderrTask, stdoutTask).ConfigureAwait(false);
                     sshProc.WaitForExit(5000);
-                    report.AppendLine($"<color={colOK}>[OK]</color> OpenSSH version : {stderrTask.Result.Trim()}");
+                    report.AppendLine($"<color={colOK}>[OK]</color> OpenSSH version : {EscapeForTMP(stderrTask.Result.Trim())}");
                 }
             }
             catch (Exception ex)
             {
-                report.AppendLine($"<color={colWARN}>[WARN]</color> Could not detect OpenSSH version: {ex.Message}");
+                report.AppendLine($"<color={colWARN}>[WARN]</color> Could not detect OpenSSH version: {EscapeForTMP(ex.Message)}");
             }
             report.AppendLine();
 
             // 3 – SSH key
-            SVNLogBridge.LogLine("[DIAG] [3/10] Checking SSH key...");
+            LogSafe("[DIAG] [3/10] Checking SSH key...");
             report.AppendLine($"<color={colSTEP}>[3/10] CHECKING SSH KEY...</color>");
             string keyPath = SvnRunner.KeyPath;
             if (!string.IsNullOrEmpty(keyPath))
             {
-                string clean = keyPath.Replace("\"", "").Trim().Replace("\\", "/");
+                string clean = keyPath.Replace("\"", string.Empty).Trim().Replace("\\", "/");
                 if (File.Exists(clean))
                 {
-                    report.AppendLine($"<color={colOK}>[OK]</color> Key file exists : {clean}");
+                    report.AppendLine($"<color={colOK}>[OK]</color> Key file exists : {EscapeForTMP(clean)}");
                     try
                     {
                         var fi = new FileInfo(clean);
                         report.AppendLine($"<color={colOK}>[OK]</color> Key file size : {fi.Length} bytes");
                         report.AppendLine($"<color={colOK}>[OK]</color> Key file modified : {fi.LastWriteTime}");
                     }
-                    catch { /* ignore */ }
+                    catch { }
                 }
                 else
                 {
                     hadErrors = true;
-                    report.AppendLine($"<color={colERR}>[ERROR]</color> Key file not found at path: {clean}");
+                    report.AppendLine($"<color={colERR}>[ERROR]</color> Key file not found at path: {EscapeForTMP(clean)}");
                 }
             }
             else
@@ -681,28 +806,28 @@ namespace SVN.Core
             report.AppendLine();
 
             // 4 – DNS
-            SVNLogBridge.LogLine("[DIAG] [4/10] Testing DNS resolution...");
+            LogSafe("[DIAG] [4/10] Testing DNS resolution...");
             report.AppendLine($"<color={colSTEP}>[4/10] TESTING DNS RESOLUTION...</color>");
             try
             {
-                var addrs = await System.Net.Dns.GetHostAddressesAsync(host);
+                var addrs = await System.Net.Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
                 foreach (var a in addrs)
-                    report.AppendLine($"<color={colOK}>[OK]</color> DNS resolved → {a}");
+                    report.AppendLine($"<color={colOK}>[OK]</color> DNS resolved → {EscapeForTMP(a.ToString())}");
             }
             catch (Exception ex)
             {
                 hadErrors = true;
-                report.AppendLine($"<color={colERR}>[ERROR]</color> DNS resolution failed: {ex.Message}");
+                report.AppendLine($"<color={colERR}>[ERROR]</color> DNS resolution failed: {EscapeForTMP(ex.Message)}");
             }
             report.AppendLine();
 
             // 5 – Ping
-            SVNLogBridge.LogLine("[DIAG] [5/10] Pinging host...");
+            LogSafe("[DIAG] [5/10] Pinging host...");
             report.AppendLine($"<color={colSTEP}>[5/10] TESTING HOST REACHABILITY (ICMP)...</color>");
             try
             {
                 using var ping = new System.Net.NetworkInformation.Ping();
-                var reply = await ping.SendPingAsync(host, 3000);
+                var reply = await ping.SendPingAsync(host, 3000).ConfigureAwait(false);
                 if (reply.Status == System.Net.NetworkInformation.IPStatus.Success)
                 {
                     report.AppendLine(
@@ -715,22 +840,19 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                report.AppendLine($"<color=black>[INFO]</color> Ping unavailable: {ex.Message}");
+                report.AppendLine($"<color=black>[INFO]</color> Ping unavailable: {EscapeForTMP(ex.Message)}");
             }
             report.AppendLine();
 
             // 6 – TCP
-            SVNLogBridge.LogLine("[DIAG] [6/10] Testing TCP port...");
+            LogSafe("[DIAG] [6/10] Testing TCP port...");
             report.AppendLine($"<color={colSTEP}>[6/10] TESTING TCP PORT {targetPort}...</color>");
             try
             {
                 using var client = new System.Net.Sockets.TcpClient();
                 var connectTask = client.ConnectAsync(host, targetPort);
 
-                // === FIX Ś2: timeout przez WhenAny; przegrany connectTask jest
-                // OBSERWOWANY (ContinueWith łapie wyjątek) — wcześniej faultował
-                // w tle jako unobserved.
-                var completed = await Task.WhenAny(connectTask, Task.Delay(5000)).ConfigureAwait(false);
+                var completed = await Task.WhenAny(connectTask, Task.Delay(5000, token)).ConfigureAwait(false);
 
                 if (completed == connectTask && client.Connected)
                 {
@@ -745,21 +867,22 @@ namespace SVN.Core
                         $"<color={colERR}>[ERROR]</color> TCP port {targetPort} timed out – service may be down or firewalled.");
                 }
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
                 hadErrors = true;
-                report.AppendLine($"<color={colERR}>[ERROR]</color> TCP test failed: {ex.Message}");
+                report.AppendLine($"<color={colERR}>[ERROR]</color> TCP test failed: {EscapeForTMP(ex.Message)}");
             }
             report.AppendLine();
 
             // 7 – SSH
-            SVNLogBridge.LogLine("[DIAG] [7/10] Testing SSH connection...");
+            LogSafe("[DIAG] [7/10] Testing SSH connection...");
             report.AppendLine($"<color={colSTEP}>[7/10] TESTING DIRECT SSH CONNECTION...</color>");
             if (!string.IsNullOrEmpty(keyPath))
             {
                 try
                 {
-                    string cleanKey = keyPath.Replace("\"", "").Trim().Replace("\\", "/");
+                    string cleanKey = keyPath.Replace("\"", string.Empty).Trim().Replace("\\", "/");
                     if (File.Exists(cleanKey))
                     {
                         string sshArgs =
@@ -778,16 +901,25 @@ namespace SVN.Core
                         using var sshProc = Process.Start(psi);
                         if (sshProc != null)
                         {
-                            // === FIX Ś2: strumienie czytane asynchronicznie PRZED
-                            // WaitForExit (kill po timeout) — koniec wzorca
-                            // deadlocku pełnego pipe'a + nieczytanego stdout.
                             var stderrTask = sshProc.StandardError.ReadToEndAsync();
                             var stdoutTask = sshProc.StandardOutput.ReadToEndAsync();
 
-                            bool exited = await Task.Run(() => sshProc.WaitForExit(10000), token).ConfigureAwait(false);
+                            bool exited = false;
+                            try
+                            {
+                                exited = await Task.Run(() => sshProc.WaitForExit(10000), token).ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                try { if (!sshProc.HasExited) sshProc.Kill(); } catch { }
+                                _ = stderrTask.ContinueWith(_ => { }, TaskScheduler.Default);
+                                _ = stdoutTask.ContinueWith(_ => { }, TaskScheduler.Default);
+                                throw;
+                            }
+
                             if (!exited)
                             {
-                                try { sshProc.Kill(); } catch { /* ignore */ }
+                                try { if (!sshProc.HasExited) sshProc.Kill(); } catch { }
                                 _ = stderrTask.ContinueWith(_ => { }, TaskScheduler.Default);
                                 _ = stdoutTask.ContinueWith(_ => { }, TaskScheduler.Default);
                                 report.AppendLine($"<color={colWARN}>[WARN]</color> SSH handshake timed out after 10 seconds.");
@@ -805,7 +937,7 @@ namespace SVN.Core
                                         error.Contains("Authentication failed", StringComparison.OrdinalIgnoreCase))
                                     {
                                         hadErrors = true;
-                                        report.AppendLine($"<color={colERR}>[ERROR]</color> SSH connection failed: {error}");
+                                        report.AppendLine($"<color={colERR}>[ERROR]</color> SSH connection failed: {EscapeForTMP(error)}");
                                     }
                                     else
                                     {
@@ -816,7 +948,7 @@ namespace SVN.Core
                                 {
                                     hadErrors = true;
                                     report.AppendLine(
-                                        $"<color={colERR}>[ERROR]</color> SSH connection failed with exit code {sshProc.ExitCode} - {error}");
+                                        $"<color={colERR}>[ERROR]</color> SSH connection failed with exit code {sshProc.ExitCode} - {EscapeForTMP(error)}");
                                 }
                             }
                         }
@@ -826,59 +958,59 @@ namespace SVN.Core
                 catch (Exception ex)
                 {
                     hadErrors = true;
-                    report.AppendLine($"<color={colERR}>[ERROR]</color> SSH test failed: {ex.Message}");
+                    report.AppendLine($"<color={colERR}>[ERROR]</color> SSH test failed: {EscapeForTMP(ex.Message)}");
                 }
             }
             report.AppendLine();
 
-            // 8 – SVN auth + remote access (end-to-end)
-            SVNLogBridge.LogLine("[DIAG] [8/10] Authenticating to repository...");
+            // 8 – SVN auth + remote access
+            LogSafe("[DIAG] [8/10] Authenticating to repository...");
             report.AppendLine($"<color={colSTEP}>[8/10] TESTING SVN AUTHENTICATION & REMOTE ACCESS...</color>");
             var sw = Stopwatch.StartNew();
             try
             {
                 string remoteInfo = await SvnRunner.RunAsync(
                     $"info \"{EscapeSvnArg(repoUrl)}\"",
-                    svnManager.WorkingDir, token: token);
+                    workingDir, token: token).ConfigureAwait(false);
 
                 if (!string.IsNullOrWhiteSpace(remoteInfo))
                     report.AppendLine($"<color={colOK}>[OK]</color> Remote repository accessible via SVN.");
 
-                string uuid = await SvnRunner.RunAsync("info --show-item repos-uuid", svnManager.WorkingDir, token: token);
+                string uuid = await SvnRunner.RunAsync("info --show-item repos-uuid", workingDir, token: token).ConfigureAwait(false);
                 sw.Stop();
-                report.AppendLine($"<color={colOK}>[OK]</color> Repository UUID : {uuid.Trim()}");
+                report.AppendLine($"<color={colOK}>[OK]</color> Repository UUID : {EscapeForTMP(uuid.Trim())}");
                 report.AppendLine($"<color={colOK}>[OK]</color> Authentication time : {sw.Elapsed.TotalSeconds:F2}s");
 
                 try
                 {
-                    string rev = (await SvnRunner.RunAsync("info --show-item revision", svnManager.WorkingDir, token: token)).Trim();
-                    report.AppendLine($"<color={colOK}>[OK]</color> Current revision : r{rev}");
+                    string rev = (await SvnRunner.RunAsync("info --show-item revision", workingDir, token: token).ConfigureAwait(false)).Trim();
+                    report.AppendLine($"<color={colOK}>[OK]</color> Current revision : r{EscapeForTMP(rev)}");
                 }
-                catch { /* ignore */ }
+                catch { }
 
                 try
                 {
-                    string branch = (await SvnRunner.RunAsync("info --show-item relative-url", svnManager.WorkingDir, token: token)).Trim();
-                    report.AppendLine($"<color={colOK}>[OK]</color> Checked-out branch: {branch}");
+                    string branch = (await SvnRunner.RunAsync("info --show-item relative-url", workingDir, token: token).ConfigureAwait(false)).Trim();
+                    report.AppendLine($"<color={colOK}>[OK]</color> Checked-out branch: {EscapeForTMP(branch)}");
                 }
-                catch { /* ignore */ }
+                catch { }
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
                 sw.Stop();
                 hadErrors = true;
-                report.AppendLine($"<color={colERR}>[ERROR]</color> Authentication / remote access failed: {ex.Message}");
+                report.AppendLine($"<color={colERR}>[ERROR]</color> Authentication / remote access failed: {EscapeForTMP(ex.Message)}");
             }
             report.AppendLine();
 
             // 9 – Working copy
-            SVNLogBridge.LogLine("[DIAG] [9/10] Checking working copy...");
+            LogSafe("[DIAG] [9/10] Checking working copy...");
             report.AppendLine($"<color={colSTEP}>[9/10] CHECKING WORKING COPY STATE...</color>");
             try
             {
-                string status = await SvnRunner.RunAsync("status", svnManager.WorkingDir, token: token);
-                var lines = status.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries).ToList();
+                string status = await SvnRunner.RunAsync("status", workingDir, token: token).ConfigureAwait(false);
+                var lines = status.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
 
                 if (lines.Any(x => x.StartsWith("L")))
                     report.AppendLine($"<color={colWARN}>[WARN]</color> Locked files detected.");
@@ -890,28 +1022,30 @@ namespace SVN.Core
                 if (!lines.Any(x => x.StartsWith("L") || x.StartsWith("C") || x.StartsWith("!")))
                     report.AppendLine($"<color={colOK}>[OK]</color> Working copy is healthy.");
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                report.AppendLine($"<color={colWARN}>[WARN]</color> Could not check working copy state: {ex.Message}");
+                report.AppendLine($"<color={colWARN}>[WARN]</color> Could not check working copy state: {EscapeForTMP(ex.Message)}");
             }
             report.AppendLine();
 
             // 10 – Speed
-            SVNLogBridge.LogLine("[DIAG] [10/10] Measuring response speed...");
+            LogSafe("[DIAG] [10/10] Measuring response speed...");
             report.AppendLine($"<color={colSTEP}>[10/10] TESTING REPOSITORY RESPONSE SPEED...</color>");
             sw.Restart();
             try
             {
-                string logOutput = await SvnRunner.RunAsync("log -l 5 --quiet", svnManager.WorkingDir, token: token);
+                string logOutput = await SvnRunner.RunAsync("log -l 5 --quiet", workingDir, token: token).ConfigureAwait(false);
                 sw.Stop();
                 int count = logOutput
                     .Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries)
                     .Count(l => l.StartsWith("r"));
                 report.AppendLine($"<color={colOK}>[OK]</color> Fetched {count} revisions in {sw.Elapsed.TotalSeconds:F2}s.");
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                report.AppendLine($"<color={colWARN}>[WARN]</color> Speed test failed: {ex.Message}");
+                report.AppendLine($"<color={colWARN}>[WARN]</color> Speed test failed: {EscapeForTMP(ex.Message)}");
             }
             report.AppendLine();
 
@@ -921,17 +1055,27 @@ namespace SVN.Core
             report.AppendLine(hadErrors
                 ? "VERDICT: FAILED – Review the errors above."
                 : "VERDICT: HEALTHY – All tests passed successfully.");
-            report.AppendLine($"Session Token: {svnManager.SessionToken}");
+            report.AppendLine($"Session Token: {EscapeForTMP(sessionToken)}");
 
             ShowReport(report.ToString());
         }
 
         private static string EscapeSvnArg(string arg) => SVNShared.EscapeSvnArg(arg);
 
+        private static string EscapeForTMP(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s ?? string.Empty;
+            if (s.IndexOf('<') < 0 && s.IndexOf('>') < 0) return s;
+            return s.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
+        }
+
         private void ShowReport(string reportText)
         {
+            if (SVNLogBridge.IsShuttingDown) return;
+
             UnityMainThreadDispatcher.Enqueue(() =>
             {
+                if (SVNLogBridge.IsShuttingDown) return;
                 foreach (var line in reportText.Split('\n'))
                 {
                     string trimmed = line.TrimEnd('\r');
@@ -942,115 +1086,120 @@ namespace SVN.Core
             });
         }
 
-        // === FIX Ś1: przez dispatcher — RefreshWindowsShellIcons bywa wołane z
-        // puli wątków (SVNResolve po ConfigureAwait(false)).
         private void LogBoth(string msg)
         {
+            if (SVNLogBridge.IsShuttingDown) return;
+
             UnityMainThreadDispatcher.Enqueue(() =>
             {
+                if (SVNLogBridge.IsShuttingDown) return;
                 SVNLogBridge.LogLine(msg);
                 if (svnUI?.ResolveLogConsole != null)
                     SVNLogBridge.UpdateUIField(svnUI.ResolveLogConsole, msg, "RESOLVE", true);
             });
         }
 
-        // === NEW (FIX): wynik ostatniego exportu — SVNRevision.ExportRevisionButton
-        // monitoruje zakończenie operacji; bez tej flagi raportował sukces ZAWSZE,
-        // także gdy svn export padł (np. E210002 po zerwaniu połączenia).
-
         public async void ExportRevision(string revision, string relativePath = "")
         {
+            if (IsInactive()) return;
+
             try
             {
-                await ExportRevisionAsync(revision, relativePath);
+                await ExportRevisionAsync(revision, relativePath).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogLine($"<color=#FFAA00>Export Critical Error:</color> {ex.Message}");
+                LogSafe($"<color=#FFAA00>Export Critical Error:</color> {EscapeForTMP(ex.Message)}");
             }
         }
 
         public async Task ExportRevisionAsync(string revision, string relativePath = "")
         {
-            // === FIX: guard _disposed (TestConnection ma — tu brakowało)
-            if (Volatile.Read(ref _disposed) == 1) return;
+            if (IsInactive()) return;
 
-            string root = svnManager.WorkingDir;
+            string root = svnManager?.WorkingDir;
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
             {
-                SVNLogBridge.LogLine("<color=#FFAA00>Error:</color> Working Directory is not set or does not exist!");
+                LogSafe("<color=#FFAA00>Error:</color> Working Directory is not set or does not exist!");
                 return;
             }
 
             if (string.IsNullOrWhiteSpace(revision))
             {
-                SVNLogBridge.LogLine("<color=yellow>Warning:</color> No revision specified for export.");
+                LogSafe("<color=yellow>Warning:</color> No revision specified for export.");
                 return;
             }
 
-            // === FIX Ś3: walidacja rewizji (public API)
             string rev = revision.Trim().TrimStart('r', 'R');
-            if (!System.Text.RegularExpressions.Regex.IsMatch(rev, @"^\d+(:\d+)?$"))
+            if (!Regex.IsMatch(rev, @"^\d+(:\d+)?$"))
             {
-                SVNLogBridge.LogLine("<color=#FFAA00>Error:</color> Invalid revision format (expected: 150 or 140:150).");
+                LogSafe("<color=#FFAA00>Error:</color> Invalid revision format (expected: 150 or 140:150).");
                 return;
             }
 
-            // === NEW (FIX): cała operacja (dialog + svn) pod IsProcessing — monitor
-            // w SVNRevision widzi ją od początku.
-            if (!await _processingLock.WaitAsync(0))
+            if (!await TryAcquireLockAsync().ConfigureAwait(false))
             {
-                SVNLogBridge.LogLine("<color=#FFAA00>Export:</color> another SVNExternal operation is running. Please wait.");
+                if (!IsInactive())
+                    LogSafe("<color=#FFAA00>Export:</color> another SVNExternal operation is running. Please wait.");
                 return;
             }
 
-            IsProcessing = true;
             _lastExportSucceeded = false;
 
             try
             {
-                string[] paths = StandaloneFileBrowser.OpenFolderPanel("Select Export Destination Directory", root, false);
+                string[] paths;
+                using (EnterDialogScope())
+                    paths = StandaloneFileBrowser.OpenFolderPanel("Select Export Destination Directory", root, false);
+
                 if (paths == null || paths.Length == 0 || string.IsNullOrEmpty(paths[0]))
                 {
-                    SVNLogBridge.LogLine("Export revision canceled.");
+                    LogSafe("Export revision canceled.");
                     return;
                 }
 
                 string exportFolder = NormalizePath(paths[0]);
-                string sourcePath = string.IsNullOrEmpty(relativePath)
-                    ? root
-                    : NormalizePath(Path.Combine(root, relativePath));
+                string pegRev = rev.Contains(':') ? rev.Split(':')[1] : rev;
 
-                SVNLogBridge.LogLine($"<color=green>Exporting</color> revision r{rev} to: {exportFolder}...");
+                string sourceArg;
+                if (!string.IsNullOrWhiteSpace(svnManager?.RepositoryUrl))
+                {
+                    string baseUrl = svnManager.RepositoryUrl.TrimEnd('/');
+                    string cleanRel = (relativePath ?? string.Empty).Replace('\\', '/').Trim('/');
+                    sourceArg = string.IsNullOrEmpty(cleanRel)
+                        ? $"{baseUrl}@{pegRev}"
+                        : $"{baseUrl}/{cleanRel}@{pegRev}";
+                }
+                else
+                {
+                    string localSource = string.IsNullOrEmpty(relativePath)
+                        ? root
+                        : NormalizePath(Path.Combine(root, relativePath));
+                    sourceArg = $"{localSource}@{pegRev}";
+                }
+
+                LogSafe($"<color=green>Exporting</color> revision r{EscapeForTMP(rev)} to: {EscapeForTMP(exportFolder)}...");
 
                 string cmd =
-                    $"export -r {rev} \"{EscapeSvnArg(sourcePath)}\" \"{EscapeSvnArg(exportFolder)}\" --force";
+                    $"export -r {rev} \"{EscapeSvnArg(sourceArg)}\" \"{EscapeSvnArg(exportFolder)}\" --force";
 
-                await SvnRunner.RunAsync(cmd, root);
+                await SvnRunner.RunAsync(cmd, root).ConfigureAwait(false);
 
-                _lastExportSucceeded = true;     // sukces dopiero TU
+                _lastExportSucceeded = true;
 
-                SVNLogBridge.LogLine(
-                    $"<color=green>Export Success:</color> Revision r{rev} exported successfully to {exportFolder}");
+                LogSafe(
+                    $"<color=green>Export Success:</color> Revision r{EscapeForTMP(rev)} exported successfully to {EscapeForTMP(exportFolder)}");
 
-                // === FIX: otwarcie folderu — best-effort, WŁASNY try. Wcześniej porażka
-                // explorera PO udanym exporcie logowała "Export Error" (eksport się
-                // udał, flaga=true — komunikat kłamał).
                 try { OpenFolderInFileManager(exportFolder); }
-                catch { /* best-effort — export zakończony sukcesem */ }
+                catch { }
             }
             catch (Exception ex)
             {
-                // flaga zostaje false → monitor w SVNRevision zgłosi porażkę
-                SVNLogBridge.LogLine($"<color=#FFAA00>Export Error:</color> {ex.Message}");
+                LogSafe($"<color=#FFAA00>Export Error:</color> {EscapeForTMP(ex.Message)}");
             }
             finally
             {
-                IsProcessing = false;
-                try { _processingLock.Release(); }
-                catch (SemaphoreFullException) { }
-                // === FIX: jw. — ODE z finally omija catche metody
-                catch (ObjectDisposedException) { }
+                ReleaseLockSafe();
             }
         }
 
@@ -1062,9 +1211,10 @@ namespace SVN.Core
 
         public void Dispose()
         {
-            // === FIX: atomowy wzorzec _disposed (spójny z resztą modułów).
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+            ReleaseLockSafe();
             try { _processingLock.Dispose(); } catch { }
+            GC.SuppressFinalize(this);
         }
     }
 }

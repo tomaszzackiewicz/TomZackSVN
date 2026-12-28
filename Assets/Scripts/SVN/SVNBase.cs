@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -14,8 +15,10 @@ namespace SVN.Core
 
         private static readonly char[] ExtraInvalidPathChars = { '*', '?' };
 
-        private static readonly Regex BannerRegex =
-            new Regex(@"\*+\s*WARNING![\s\S]*?@{5,}", RegexOptions.IgnoreCase);
+        private static readonly Regex BannerRegex = new Regex(
+            @"\*+\s*WARNING![\s\S]*?@{5,}",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            TimeSpan.FromSeconds(2));
 
         private readonly object _consoleLock = new object();
         private readonly StringBuilder _consoleBuffer = new StringBuilder(1024);
@@ -51,20 +54,30 @@ namespace SVN.Core
         {
             if (string.IsNullOrEmpty(text)) return text;
 
-            string cleaned = BannerRegex.Replace(text, "");
+            string cleaned;
+            try
+            {
+                cleaned = BannerRegex.Replace(text, "");
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                cleaned = text;
+            }
 
             string[] lines = cleaned.Split(
                 new[] { "\r\n", "\n", "\r" },
                 StringSplitOptions.None);
 
-            var finalLines = new System.Collections.Generic.List<string>(lines.Length);
+            var finalLines = new List<string>(lines.Length);
 
-            foreach (var line in lines)
+            foreach (string line in lines)
             {
                 string trimmed = line.Trim();
 
-                if (trimmed.StartsWith("*****") || trimmed.StartsWith("@@@@@") ||
-                    trimmed.EndsWith("*****") || trimmed.EndsWith("@@@@@"))
+                if (trimmed.StartsWith("*****", StringComparison.Ordinal) ||
+                    trimmed.StartsWith("@@@@@", StringComparison.Ordinal) ||
+                    trimmed.EndsWith("*****", StringComparison.Ordinal) ||
+                    trimmed.EndsWith("@@@@@", StringComparison.Ordinal))
                     continue;
 
                 finalLines.Add(line);
@@ -77,11 +90,13 @@ namespace SVN.Core
 
         protected void Append(string msg, string color)
         {
-            if (string.IsNullOrEmpty(msg)) return;
+            if (string.IsNullOrEmpty(msg) || SVNLogBridge.IsShuttingDown) return;
+
+            bool shouldQueueFlush = false;
 
             lock (_consoleLock)
             {
-                if (_consoleBuffer.Length + msg.Length + 16 > MaxConsoleBufferChars)
+                if (_consoleBuffer.Length + msg.Length + 32 > MaxConsoleBufferChars)
                 {
                     int half = _consoleBuffer.Length / 2;
                     int cut = -1;
@@ -95,32 +110,50 @@ namespace SVN.Core
 
                 _consoleBuffer.Append("<color=").Append(color).Append('>')
                               .Append(msg).AppendLine("</color>");
+
+                if (_consoleFlushQueued == 0)
+                {
+                    _consoleFlushQueued = 1;
+                    shouldQueueFlush = true;
+                }
             }
 
-            if (Interlocked.CompareExchange(ref _consoleFlushQueued, 1, 0) == 0)
+            if (shouldQueueFlush)
                 PostToMainThread(FlushConsoleBuffer);
         }
 
         private void FlushConsoleBuffer()
         {
-            var console = GetConsole();
-            if (console == null)
+            if (SVNLogBridge.IsShuttingDown)
             {
-                Interlocked.Exchange(ref _consoleFlushQueued, 0);
+                lock (_consoleLock)
+                {
+                    _consoleBuffer.Clear();
+                    _consoleFlushQueued = 0;
+                }
                 return;
+            }
+
+            TMP_Text console;
+            try
+            {
+                console = GetConsole();
+            }
+            catch
+            {
+                console = null;
             }
 
             string chunk;
             lock (_consoleLock)
             {
-                if (_consoleBuffer.Length == 0)
-                {
-                    _consoleFlushQueued = 0;
+                _consoleFlushQueued = 0;
+
+                if (_consoleBuffer.Length == 0 || console == null)
                     return;
-                }
+
                 chunk = _consoleBuffer.ToString();
                 _consoleBuffer.Clear();
-                _consoleFlushQueued = 0;
             }
 
             try
@@ -128,7 +161,9 @@ namespace SVN.Core
                 console.text += chunk;
                 TrimConsole(console);
             }
-            catch { }
+            catch
+            {
+            }
         }
 
         private static void TrimConsole(TMP_Text console)
@@ -136,46 +171,78 @@ namespace SVN.Core
             try
             {
                 string text = console.text;
-                int lineCount = 0;
+                if (string.IsNullOrEmpty(text)) return;
+
+                int totalLines = 1;
                 for (int i = 0; i < text.Length; i++)
-                    if (text[i] == '\n') lineCount++;
-                if (text.Length > 0 && text[text.Length - 1] != '\n') lineCount++;
+                {
+                    if (text[i] == '\n')
+                        totalLines++;
+                }
+                if (text[text.Length - 1] == '\n')
+                    totalLines--;
 
-                if (lineCount <= MaxConsoleLines) return;
+                if (totalLines <= MaxConsoleLines) return;
 
-                int linesToRemove = lineCount - MaxConsoleLines;
+                int linesToRemove = totalLines - MaxConsoleLines;
                 int cutIndex = 0;
                 for (int i = 0; i < linesToRemove; i++)
                 {
                     int next = text.IndexOf('\n', cutIndex);
-                    if (next < 0) { cutIndex = text.Length; break; }
+                    if (next < 0)
+                    {
+                        console.text = string.Empty;
+                        return;
+                    }
                     cutIndex = next + 1;
                 }
 
-                if (cutIndex > 0 && cutIndex <= text.Length)
-                    console.text = text.Substring(cutIndex);
+                if (cutIndex <= 0 || cutIndex >= text.Length)
+                {
+                    console.text = string.Empty;
+                    return;
+                }
+
+                // Jeśli przycięcie wypada wewnątrz otwartego tagu <color=...>, przesuń do kolejnego wiersza
+                int openColor = text.LastIndexOf("<color=", cutIndex, StringComparison.OrdinalIgnoreCase);
+                if (openColor >= 0)
+                {
+                    int closeColor = text.IndexOf('>', openColor);
+                    if (closeColor < 0 || closeColor >= cutIndex)
+                    {
+                        int nextLine = text.IndexOf('\n', cutIndex);
+                        cutIndex = nextLine >= 0 ? nextLine + 1 : text.Length;
+                    }
+                }
+
+                console.text = cutIndex >= text.Length ? string.Empty : text.Substring(cutIndex);
             }
-            catch { }
+            catch
+            {
+            }
         }
 
         public void LogSuccess(string msg)
         {
             Append(msg, "#01ff09");
-            SVNLogBridge.LogToFile(msg, "MODULE");
+            if (!SVNLogBridge.IsShuttingDown)
+                SVNLogBridge.LogToFile(msg, "MODULE");
         }
 
         public void LogWarning(string msg)
         {
             Append(msg, "#FFEB3B");
-            SVNLogBridge.LogToFile(msg, "MODULE");
+            if (!SVNLogBridge.IsShuttingDown)
+                SVNLogBridge.LogToFile(msg, "MODULE");
         }
 
-        public void LogInfo(string msg) => Append(msg, "#0400ff");
+        public void LogInfo(string msg) => Append(msg, "#4FC3F7");
 
         public void LogErrorLocal(string msg)
         {
-            Append(msg, "#610402");
-            SVNLogBridge.LogError(msg);
+            Append(msg, "#FF5555");
+            if (!SVNLogBridge.IsShuttingDown)
+                SVNLogBridge.LogError(msg);
         }
 
         protected string ResolveAndValidateKeyPath()
@@ -184,7 +251,7 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(keyPath))
             {
                 keyPath = SVNManager.Instance?.CurrentKey;
-                if (!string.IsNullOrWhiteSpace(keyPath))
+                if (!string.IsNullOrWhiteSpace(keyPath) && !SVNLogBridge.IsShuttingDown)
                     SVNLogBridge.LogToOutput("<color=yellow>[SVN]</color> Using fallback SSH key.");
             }
 
@@ -192,7 +259,7 @@ namespace SVN.Core
 
             keyPath = keyPath.Trim().Trim('"').Trim();
 
-            if (keyPath.StartsWith("~"))
+            if (keyPath.StartsWith("~", StringComparison.Ordinal))
             {
                 string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
                 keyPath = Path.Combine(home, keyPath.Substring(1).TrimStart('\\', '/'));
@@ -201,38 +268,49 @@ namespace SVN.Core
             try { keyPath = Path.GetFullPath(keyPath); }
             catch (Exception ex)
             {
-                SVNLogBridge.LogErrorToOutput($"[SVN] Invalid SSH key path: {ex.Message}");
+                if (!SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogErrorToOutput($"[SVN] Invalid SSH key path: {ex.Message}");
                 return null;
             }
 
             if (!File.Exists(keyPath))
             {
-                SVNLogBridge.LogErrorToOutput($"[SVN] SSH key not found: {keyPath}");
-                SVNLogBridge.LogErrorToOutput("[SVN] Please verify the SSH key path in Settings.");
+                if (!SVNLogBridge.IsShuttingDown)
+                {
+                    SVNLogBridge.LogErrorToOutput($"[SVN] SSH key not found: {keyPath}");
+                    SVNLogBridge.LogErrorToOutput("[SVN] Please verify the SSH key path in Settings.");
+                }
                 return null;
             }
 
             try
             {
-                FileInfo fileInfo = new FileInfo(keyPath);
-                if ((fileInfo.Attributes & FileAttributes.ReadOnly) != 0)
+                var fileInfo = new FileInfo(keyPath);
+                if ((fileInfo.Attributes & FileAttributes.ReadOnly) != 0 && !SVNLogBridge.IsShuttingDown)
                     SVNLogBridge.LogToOutput("<color=yellow>[SVN]</color> Warning: SSH key is marked as read-only.");
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogErrorToOutput($"[SVN] Cannot access SSH key: {ex.Message}");
+                if (!SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogErrorToOutput($"[SVN] Cannot access SSH key: {ex.Message}");
                 return null;
             }
 
             return keyPath;
         }
 
-        protected string BuildSshConfigOption(string keyPath)
+        protected string BuildSshConfigOption(string keyPath, bool allowInsecureHostKey = false)
         {
             if (string.IsNullOrWhiteSpace(keyPath)) return string.Empty;
+
             string normalizedKeyPath = keyPath.Replace("\\", "/");
-            string nullDevice = Environment.OSVersion.Platform == PlatformID.Win32NT ? "NUL" : "/dev/null";
-            string sshCommand = $"ssh -i \"{normalizedKeyPath}\" -o StrictHostKeyChecking=no -o UserKnownHostsFile={nullDevice}";
+            string hostKeyOption = allowInsecureHostKey
+                ? (Environment.OSVersion.Platform == PlatformID.Win32NT
+                    ? "-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL"
+                    : "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null")
+                : "-o StrictHostKeyChecking=accept-new";
+
+            string sshCommand = $"ssh -i \"{normalizedKeyPath}\" {hostKeyOption}";
             return $" --config-option config:tunnels:ssh=\"{sshCommand}\"";
         }
 
@@ -240,11 +318,15 @@ namespace SVN.Core
         {
             bool wasRunning = End();
 
-            SVNLogBridge.LogErrorToOutput(
-                $"[SVN][{GetType().Name}] Unhandled operation exception:\n{ex}");
-            ShowError(ex.Message);
+            if (!SVNLogBridge.IsShuttingDown)
+            {
+                SVNLogBridge.LogErrorToOutput(
+                    $"[SVN][{GetType().Name}] Unhandled operation exception:\n{ex}");
+            }
 
-            if (!wasRunning)
+            ShowError(ex?.Message ?? "Unknown error");
+
+            if (!wasRunning && !SVNLogBridge.IsShuttingDown)
             {
                 SVNLogBridge.LogErrorToOutput(
                     "[SVN] Note: processing flag was already clear — exception occurred " +
@@ -256,16 +338,23 @@ namespace SVN.Core
 
         protected void ShowError(string message)
         {
+            if (SVNLogBridge.IsShuttingDown) return;
+
             PostToMainThread(() =>
             {
+                if (SVNLogBridge.IsShuttingDown) return;
+
                 var text = GetStatusText();
                 if (text == null)
                 {
                     SVNLogBridge.LogErrorToOutput($"[SVN][{GetType().Name}] {message}");
                     return;
                 }
-                SVNLogBridge.UpdateUIField(text,
-                    $"<color=#FFAA00>Error:</color> {message}", "Checkout");
+
+                SVNLogBridge.UpdateUIField(
+                    text,
+                    $"<color=#FFAA00>Error:</color> {message}",
+                    "Checkout");
             });
         }
 
@@ -294,7 +383,11 @@ namespace SVN.Core
             }
 
             try { fullPath = Path.GetFullPath(inputPath); }
-            catch (Exception ex) { ShowError($"Invalid destination path: {ex.Message}"); return false; }
+            catch (Exception ex)
+            {
+                ShowError($"Invalid destination path: {ex.Message}");
+                return false;
+            }
 
             if (isWindows && HasReservedOrMalformedSegment(fullPath))
             {
@@ -307,9 +400,9 @@ namespace SVN.Core
                 try
                 {
                     string root = Path.GetPathRoot(fullPath);
-                    if (!string.IsNullOrEmpty(root) && root.Length <= 3)
+                    if (!string.IsNullOrEmpty(root) && root.Length <= 3 && !root.StartsWith("\\\\", StringComparison.Ordinal))
                     {
-                        DriveInfo drive = new DriveInfo(root);
+                        var drive = new DriveInfo(root);
                         if (!drive.IsReady)
                         {
                             ShowError($"The drive {root} is not ready. Please choose a valid location.");
@@ -319,8 +412,11 @@ namespace SVN.Core
                 }
                 catch (Exception ex)
                 {
-                    SVNLogBridge.LogErrorToOutput(
-                        $"[SVN] Drive check for '{fullPath}' skipped: {ex.Message}");
+                    if (!SVNLogBridge.IsShuttingDown)
+                    {
+                        SVNLogBridge.LogErrorToOutput(
+                            $"[SVN] Drive check for '{fullPath}' skipped: {ex.Message}");
+                    }
                 }
             }
 
@@ -330,11 +426,16 @@ namespace SVN.Core
         private static bool HasReservedOrMalformedSegment(string fullPath)
         {
             string[] segments = fullPath.Replace('/', '\\').Split('\\');
-            foreach (string segment in segments)
+            for (int i = 0; i < segments.Length; i++)
             {
+                string segment = segments[i];
                 if (segment.Length == 0) continue;
 
-                if (segment.EndsWith(" ") || segment.EndsWith("."))
+                if (i < 2 && fullPath.StartsWith("\\\\", StringComparison.Ordinal))
+                    continue;
+
+                if (segment.EndsWith(" ", StringComparison.Ordinal) ||
+                    segment.EndsWith(".", StringComparison.Ordinal))
                     return true;
 
                 string name = segment;
@@ -376,8 +477,16 @@ namespace SVN.Core
 
         protected void PostToMainThread(Action action)
         {
-            if (action == null) return;
-            UnityMainThreadDispatcher.Enqueue(action);
+            if (action == null || SVNLogBridge.IsShuttingDown) return;
+
+            try
+            {
+                UnityMainThreadDispatcher.EnsureExists();
+                UnityMainThreadDispatcher.Enqueue(action);
+            }
+            catch
+            {
+            }
         }
 
         protected string FormatSize(long bytes)

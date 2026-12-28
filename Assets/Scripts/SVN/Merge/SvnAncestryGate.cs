@@ -29,14 +29,22 @@ namespace SVN.Core
             CancellationToken ct)
         {
             var r = new SvnAncestryReport();
+            ct.ThrowIfCancellationRequested();
 
             var wc = await SvnWcInfo.ReadAsync(operationDir, ct).ConfigureAwait(false);
             r.TargetUrl = wc.Url;
             r.SourceUrl = SvnLayoutResolver.BuildUrl(s.RepoRootUrl, sourceRepoPath);
             r.Info.Add($"WC: {wc.RelativeUrl} @ r{wc.Revision} (anchor: {operationDir})");
 
-            if (!string.Equals(wc.Uuid, await GetUuidAsync(r.SourceUrl, operationDir, ct), StringComparison.Ordinal))
+            string sourceUuid = await GetUuidAsync(r.SourceUrl, operationDir, ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(wc.Uuid) || string.IsNullOrWhiteSpace(sourceUuid))
+            {
+                r.Warnings.Add("Could not verify repository UUID for source or working copy.");
+            }
+            else if (!string.Equals(wc.Uuid, sourceUuid, StringComparison.Ordinal))
+            {
                 r.Errors.Add("Repository UUID mismatch between source and working copy.");
+            }
 
             if (wc.IsContainerCheckout(s))
             {
@@ -46,18 +54,22 @@ namespace SVN.Core
                     "This is the cause of E195012 — switching from a trunk's parent directory does not share history with the branch.");
             }
 
-            r.SourceLine.AddRange(await GetHistoryLineAsync(r.SourceUrl, wc.RepoRoot, operationDir, ct));
-            r.TargetLine.AddRange(await GetHistoryLineAsync(r.TargetUrl, wc.RepoRoot, operationDir, ct));
+            ct.ThrowIfCancellationRequested();
+            r.SourceLine.AddRange(await GetHistoryLineAsync(r.SourceUrl, wc.RepoRoot, operationDir, ct).ConfigureAwait(false));
+            r.TargetLine.AddRange(await GetHistoryLineAsync(r.TargetUrl, wc.RepoRoot, operationDir, ct).ConfigureAwait(false));
 
             var shared = r.SourceLine.Intersect(r.TargetLine, StringComparer.Ordinal).ToList();
-            r.Info.Add("Source line: " + string.Join(" -> ", r.SourceLine));
-            r.Info.Add("Target line: " + string.Join(" -> ", r.TargetLine));
+            r.Info.Add("Source line: " + (r.SourceLine.Count > 0 ? string.Join(" -> ", r.SourceLine) : "(none)"));
+            r.Info.Add("Target line: " + (r.TargetLine.Count > 0 ? string.Join(" -> ", r.TargetLine) : "(none)"));
 
             if (shared.Count == 0)
             {
+                string hint = r.TargetLine.Count > 0
+                    ? string.Join(", ", r.TargetLine)
+                    : "a branch sharing history via 'svn copy'";
                 r.Errors.Add(
                     "No common history line (this is NOT a directory hierarchy problem).\n" +
-                    $"Set source to one of: {string.Join(", ", r.TargetLine)}.\n" +
+                    $"Set source to one of: {hint}.\n" +
                     "If the branch was created via 'svn add' instead of 'svn copy' — recreate it via svn copy.");
             }
             else
@@ -82,34 +94,70 @@ namespace SVN.Core
                 $"info --xml --non-interactive {SvnMergeUrlResolver.EscapeSvnArg(url)}", dir, false, ct)
                 .ConfigureAwait(false);
 
-            var doc = new XmlDocument();
-            doc.LoadXml(xml);
-            return doc.SelectSingleNode("info/entry/repository/uuid")?.InnerText?.Trim();
+            if (string.IsNullOrWhiteSpace(xml))
+                return null;
+
+            try
+            {
+                var doc = new XmlDocument { XmlResolver = null };
+                doc.LoadXml(xml);
+                return doc.SelectSingleNode("info/entry/repository/uuid")?.InnerText?.Trim();
+            }
+            catch (XmlException)
+            {
+                return null;
+            }
         }
 
         static async Task<List<string>> GetHistoryLineAsync(
             string url, string repoRoot, string dir, CancellationToken ct)
         {
             var line = new List<string>();
-            string current = url;
+            string current = (url ?? string.Empty).TrimEnd('/');
+            string normalizedRoot = (repoRoot ?? string.Empty).TrimEnd('/');
             long peg = 0;
 
             for (int hop = 0; hop < MaxHops; hop++)
             {
+                ct.ThrowIfCancellationRequested();
+                if (string.IsNullOrWhiteSpace(current))
+                    break;
+
                 string target = peg > 0 ? $"{current}@{peg}" : current;
 
                 string xml = await SvnRunner.RunAsync(
                     $"log --stop-on-copy -v --xml -r 0:HEAD --limit 1 --non-interactive {SvnMergeUrlResolver.EscapeSvnArg(target)}",
                     dir, false, ct).ConfigureAwait(false);
 
-                if (string.IsNullOrWhiteSpace(xml)) break;
+                if (string.IsNullOrWhiteSpace(xml))
+                    break;
 
-                var doc = new XmlDocument();
-                doc.LoadXml(xml);
+                XmlDocument doc = new XmlDocument { XmlResolver = null };
+                try
+                {
+                    doc.LoadXml(xml);
+                }
+                catch (XmlException)
+                {
+                    break;
+                }
+
                 XmlNode entry = doc.SelectSingleNode("descendant::logentry");
-                if (entry == null) break;
+                if (entry == null)
+                    break;
 
-                string repoPath = "/" + current.Substring(repoRoot.TrimEnd('/').Length).Trim('/');
+                string repoPath;
+                if (!string.IsNullOrEmpty(normalizedRoot) &&
+                    current.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase) &&
+                    current.Length >= normalizedRoot.Length)
+                {
+                    repoPath = "/" + current.Substring(normalizedRoot.Length).Trim('/');
+                }
+                else
+                {
+                    repoPath = current;
+                }
+
                 line.Add(repoPath);
 
                 XmlNode copy = entry.SelectNodes("descendant::path")?
@@ -119,8 +167,12 @@ namespace SVN.Core
                 string fromPath = copy?.Attributes?["copyfrom-path"]?.Value;
                 string fromRev = copy?.Attributes?["copyfrom-rev"]?.Value;
 
-                if (string.IsNullOrEmpty(fromPath) || !long.TryParse(fromRev, out peg)) break;
-                current = repoRoot.TrimEnd('/') + fromPath;
+                if (string.IsNullOrEmpty(fromPath) || !long.TryParse(fromRev, out peg) || peg <= 0)
+                    break;
+
+                current = string.IsNullOrEmpty(normalizedRoot)
+                    ? fromPath
+                    : normalizedRoot + "/" + fromPath.TrimStart('/');
             }
 
             return line;

@@ -7,24 +7,50 @@ namespace SVN.Core
 {
     public static class SVNAssetLocator
     {
+        private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+
+        private static readonly Regex PrefixedRevisionRegex = new Regex(
+            @"\b(?:revision|rev)\s*[:=]?\s*(\d+)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            RegexTimeout);
+
+        private static readonly Regex PlainRevisionRegex = new Regex(
+            @"^\s*r?(\d+)\s*$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            RegexTimeout);
+
+        private static readonly Regex UrlUserRegex = new Regex(
+            @"://([^@/]+)@",
+            RegexOptions.Compiled,
+            RegexTimeout);
+
         public static string NormalizePath(string path)
         {
-            if (string.IsNullOrEmpty(path)) return string.Empty;
-            return path.Replace("\\", "/").Trim();
+            if (string.IsNullOrWhiteSpace(path)) return string.Empty;
+            return path.Replace('\\', '/').Trim();
         }
 
         public static bool IsWorkingCopy(string path)
         {
-            if (string.IsNullOrEmpty(path)) return false;
-            return Directory.Exists(Path.Combine(path, ".svn"));
+            if (string.IsNullOrWhiteSpace(path)) return false;
+
+            try
+            {
+                return Directory.Exists(Path.Combine(path.Trim(), ".svn"));
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static bool IsInsideWorkingCopy(string path)
         {
-            if (string.IsNullOrEmpty(path)) return false;
+            if (string.IsNullOrWhiteSpace(path)) return false;
+
             try
             {
-                string cur = Path.GetFullPath(path)
+                string cur = Path.GetFullPath(path.Trim())
                     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
                 while (!string.IsNullOrEmpty(cur))
@@ -32,35 +58,38 @@ namespace SVN.Core
                     if (Directory.Exists(Path.Combine(cur, ".svn")))
                         return true;
 
-                    var parent = Directory.GetParent(cur);
+                    DirectoryInfo parent = Directory.GetParent(cur);
                     if (parent == null) break;
                     cur = parent.FullName;
                 }
             }
-            catch { }
+            catch
+            {
+                // Ignoruj niepoprawne ścieżki lub brak uprawnień.
+            }
+
             return false;
         }
 
         public static string GetRepoRoot(string url)
         {
-            if (string.IsNullOrEmpty(url)) return string.Empty;
+            if (string.IsNullOrWhiteSpace(url)) return string.Empty;
 
-            url = url.TrimEnd('/');
+            string trimmed = url.Trim().TrimEnd('/');
+            if (trimmed.Length == 0) return string.Empty;
 
             int cut = int.MaxValue;
 
-            int trunkIdx = IndexOfStructureMarker(url, "/trunk");
+            int trunkIdx = IndexOfStructureMarker(trimmed, "/trunk");
             if (trunkIdx >= 0 && trunkIdx < cut) cut = trunkIdx;
 
-            int branchesIdx = IndexOfStructureMarker(url, "/branches");
+            int branchesIdx = IndexOfStructureMarker(trimmed, "/branches");
             if (branchesIdx >= 0 && branchesIdx < cut) cut = branchesIdx;
 
-            int tagsIdx = IndexOfStructureMarker(url, "/tags");
+            int tagsIdx = IndexOfStructureMarker(trimmed, "/tags");
             if (tagsIdx >= 0 && tagsIdx < cut) cut = tagsIdx;
 
-            if (cut == int.MaxValue) return url;
-
-            return url.Substring(0, cut);
+            return cut == int.MaxValue ? trimmed : trimmed.Substring(0, cut);
         }
 
         private static int IndexOfStructureMarker(string url, string marker)
@@ -79,46 +108,68 @@ namespace SVN.Core
             }
         }
 
-        /// <summary>
-        /// === FIX (cichy pusty string): wcześniej regex wymagał prefiksu
-        /// "revision". Jeśli caller wrzucał sam numer ("123"), dostawał "" bez
-        /// ostrzeżenia. Teraz akceptujemy oba warianty. Priorytet ma jawny
-        /// prefiks — "abc revision 5 2024" → "5", nie "2024".
-        /// </summary>
         public static string ParseRevision(string input)
         {
-            if (string.IsNullOrEmpty(input)) return string.Empty;
+            if (string.IsNullOrWhiteSpace(input)) return string.Empty;
 
-            // 1. Preferuj "revision 5" / "revision: 5" / "revision=5".
-            var prefixed = Regex.Match(input, @"revision\s*[:=]?\s*(\d+)", RegexOptions.IgnoreCase);
-            if (prefixed.Success) return prefixed.Groups[1].Value;
+            try
+            {
+                // 1. Priorytet ma jawny prefiks ("revision 5", "rev: 5", "revision=5").
+                Match prefixed = PrefixedRevisionRegex.Match(input);
+                if (prefixed.Success) return prefixed.Groups[1].Value;
 
-            // 2. Fallback: sam numer (np. wpisany w pole input).
-            var plain = Regex.Match(input, @"^\s*(\d+)\s*$");
-            if (plain.Success) return plain.Groups[1].Value;
+                // 2. Fallback: sam numer (np. "123" lub "r123").
+                Match plain = PlainRevisionRegex.Match(input);
+                if (plain.Success) return plain.Groups[1].Value;
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return string.Empty;
+            }
 
             return string.Empty;
         }
 
         public static string ExtractUserFromUrl(string xmlOutput)
         {
+            if (string.IsNullOrWhiteSpace(xmlOutput)) return null;
+
             try
             {
-                XmlDocument doc = new XmlDocument();
-                doc.LoadXml(xmlOutput);
-                XmlNode urlNode = doc.SelectSingleNode("//url");
+                var settings = new XmlReaderSettings
+                {
+                    DtdProcessing = DtdProcessing.Prohibit,
+                    XmlResolver = null,
+                    IgnoreComments = true,
+                    IgnoreProcessingInstructions = true
+                };
 
+                using var stringReader = new StringReader(xmlOutput);
+                using XmlReader reader = XmlReader.Create(stringReader, settings);
+
+                var doc = new XmlDocument { XmlResolver = null };
+                doc.Load(reader);
+
+                XmlNode urlNode = doc.SelectSingleNode("//url");
                 if (urlNode != null)
                 {
                     string fullUrl = urlNode.InnerText;
-                    var match = Regex.Match(fullUrl, @"://([^@/]+)@");
-                    if (match.Success) return match.Groups[1].Value.Trim();
+                    if (!string.IsNullOrWhiteSpace(fullUrl))
+                    {
+                        Match match = UrlUserRegex.Match(fullUrl);
+                        if (match.Success) return match.Groups[1].Value.Trim();
+                    }
                 }
             }
             catch (Exception e)
             {
-                SVNLogBridge.LogError($"[AssetLocator] XML Parse error: {e.Message}");
+                if (!SVNLogBridge.IsShuttingDown)
+                {
+                    try { SVNLogBridge.LogError($"[AssetLocator] XML Parse error: {e.Message}"); }
+                    catch { }
+                }
             }
+
             return null;
         }
     }

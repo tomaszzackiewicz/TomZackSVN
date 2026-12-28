@@ -1,17 +1,19 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
 
 namespace SVN.Core
 {
-    public class SVNClean : SVNBase, IDisposable
+    public sealed class SVNClean : SVNBase, IDisposable
     {
         private readonly object _ctsSync = new();
         private CancellationTokenSource _cts;
 
+        private readonly object _confirmSync = new();
         private int _disposedFlag;
 
         private float _lastDeepRepairClickTime = -10f;
@@ -27,13 +29,23 @@ namespace SVN.Core
 
         public SVNClean(SVNUI ui, SVNManager manager) : base(ui, manager)
         {
-            UnityMainThreadDispatcher.EnsureExists();
+            if (!SVNLogBridge.IsShuttingDown)
+                UnityMainThreadDispatcher.EnsureExists();
         }
+
+        private bool IsInactive() => Volatile.Read(ref _disposedFlag) == 1 || SVNLogBridge.IsShuttingDown;
+
+        private static string QuoteSvnArg(string value) =>
+            $"\"{SVNShared.EscapeSvnArg(value ?? string.Empty)}\"";
 
         private void LogClean(string msg, bool append = true)
         {
+            if (SVNLogBridge.IsShuttingDown) return;
+
             UnityMainThreadDispatcher.Enqueue(() =>
             {
+                if (SVNLogBridge.IsShuttingDown) return;
+
                 if (svnUI?.CleanText != null)
                     SVNLogBridge.UpdateUIField(svnUI.CleanText, msg, "CLEAN", append);
                 else
@@ -61,7 +73,8 @@ namespace SVN.Core
 
         public void DeepRepair()
         {
-            if (!ConfirmAction(ref _lastDeepRepairClickTime,
+            if (!ConfirmAction(
+                    () => ref _lastDeepRepairClickTime,
                     "<color=#FFAA00><b>[Deep Repair]</b></color> Conflicts will be resolved using the SERVER version (theirs-full).\n" +
                     "Local changes in conflicted files WILL BE LOST.\n" +
                     "Press the button again within <b>5 seconds</b> to confirm."))
@@ -72,47 +85,68 @@ namespace SVN.Core
 
         public void DiscardUnversioned()
         {
+            if (IsInactive()) return;
+
             var (selectedPaths, nonUnversionedCount) = SnapshotDiscardSelection();
             string fingerprint = BuildSelectionFingerprint(selectedPaths);
+            List<string> toDelete = null;
+            bool confirmed = false;
+            string warningMessage = null;
 
-            if (_pendingDiscardFingerprint != null &&
-                !string.Equals(_pendingDiscardFingerprint, fingerprint, StringComparison.Ordinal))
+            lock (_confirmSync)
             {
-                _lastDiscardUnversionedClickTime = -10f;
-                _pendingDiscardFingerprint = null;
-                _pendingDiscardPaths = null;
+                if (_pendingDiscardFingerprint != null &&
+                    !string.Equals(_pendingDiscardFingerprint, fingerprint, StringComparison.Ordinal))
+                {
+                    _lastDiscardUnversionedClickTime = -10f;
+                    _pendingDiscardFingerprint = null;
+                    _pendingDiscardPaths = null;
+                }
+
+                bool selective = selectedPaths.Count > 0;
+                warningMessage = selective
+                    ? $"<color=#FFAA00><b>[Discard Unversioned]</b></color> {selectedPaths.Count} SELECTED unversioned item(s) will be <b>PERMANENTLY DELETED</b>!" +
+                      (nonUnversionedCount > 0
+                          ? $"\n<i>({nonUnversionedCount} other selected item(s) will be ignored — only '?' are deleted.)</i>"
+                          : "") +
+                      "\nPress the button again within <b>5 seconds</b> to confirm."
+                    : "<color=#FFAA00><b>[Discard Unversioned]</b></color> ALL unversioned files (?) will be <b>PERMANENTLY DELETED</b>!\n" +
+                      "Press the button again within <b>5 seconds</b> to confirm.";
+
+                confirmed = TryConfirmActionLocked(ref _lastDiscardUnversionedClickTime, warningMessage, out bool shouldLog);
+                if (!confirmed)
+                {
+                    _pendingDiscardFingerprint = fingerprint;
+                    _pendingDiscardPaths = new List<string>(selectedPaths);
+                    if (!shouldLog) warningMessage = null;
+                }
+                else
+                {
+                    toDelete = _pendingDiscardPaths != null
+                        ? new List<string>(_pendingDiscardPaths)
+                        : new List<string>(selectedPaths);
+                    _pendingDiscardFingerprint = null;
+                    _pendingDiscardPaths = null;
+                    warningMessage = null;
+                }
             }
 
-            bool selective = selectedPaths.Count > 0;
+            if (!string.IsNullOrEmpty(warningMessage))
+                LogClean(warningMessage);
 
-            string warningMessage = selective
-                ? $"<color=#FFAA00><b>[Discard Unversioned]</b></color> {selectedPaths.Count} SELECTED unversioned item(s) will be <b>PERMANENTLY DELETED</b>!" +
-                  (nonUnversionedCount > 0
-                      ? $"\n<i>({nonUnversionedCount} other selected item(s) will be ignored — only '?' are deleted.)</i>"
-                      : "") +
-                  "\nPress the button again within <b>5 seconds</b> to confirm."
-                : "<color=#FFAA00><b>[Discard Unversioned]</b></color> ALL unversioned files (?) will be <b>PERMANENTLY DELETED</b>!\n" +
-                  "Press the button again within <b>5 seconds</b> to confirm.";
-
-            if (!ConfirmAction(ref _lastDiscardUnversionedClickTime, warningMessage))
-            {
-                _pendingDiscardFingerprint = fingerprint;
-                _pendingDiscardPaths = selectedPaths;
+            if (!confirmed)
                 return;
-            }
 
-            var toDelete = _pendingDiscardPaths ?? selectedPaths;
-            _pendingDiscardFingerprint = null;
-            _pendingDiscardPaths = null;
-
-            _ = StartAsync(t => toDelete.Count > 0
-                ? DiscardSelectedUnversionedAsync(toDelete, t)
+            var capturedDelete = toDelete ?? new List<string>();
+            _ = StartAsync(t => capturedDelete.Count > 0
+                ? DiscardSelectedUnversionedAsync(capturedDelete, t)
                 : DiscardUnversionedAsync(t));
         }
 
         public void HardReset()
         {
-            if (!ConfirmAction(ref _lastHardResetClickTime,
+            if (!ConfirmAction(
+                    () => ref _lastHardResetClickTime,
                     "<color=#FF4444><b>[HARD RESET]</b></color> ALL local changes AND unversioned files will be <b>PERMANENTLY DELETED</b>!\n" +
                     "Working copy will be reset to HEAD.\n" +
                     "Press the button again within <b>5 seconds</b> to confirm."))
@@ -123,7 +157,8 @@ namespace SVN.Core
 
         public void RepairStructure()
         {
-            if (!ConfirmAction(ref _lastRepairStructureClickTime,
+            if (!ConfirmAction(
+                    () => ref _lastRepairStructureClickTime,
                     "<color=#FFAA00><b>[Repair Structure]</b></color> Working copy structure will be FORCED to match the repository.\n" +
                     "Local changes may be overwritten. Unversioned files will be removed.\n" +
                     "Press the button again within <b>5 seconds</b> to confirm."))
@@ -132,8 +167,41 @@ namespace SVN.Core
             _ = StartAsync(RepairStructureAsync);
         }
 
-        private bool ConfirmAction(ref float lastClickTime, string warningMessage)
+        private delegate ref float ClickTimeAccessor();
+
+        private bool ConfirmAction(ClickTimeAccessor accessor, string warningMessage)
         {
+            if (IsInactive()) return false;
+
+            if (!UnityMainThreadDispatcher.IsMainThread)
+            {
+                SVNLogBridge.LogWarning("[SVN Clean] Confirmation must be triggered from UI (main thread). Operation denied.");
+                return false;
+            }
+
+            string messageToLog = null;
+            bool confirmed;
+
+            lock (_confirmSync)
+            {
+                ref float lastClickTime = ref accessor();
+                confirmed = TryConfirmActionLocked(ref lastClickTime, warningMessage, out bool shouldLog);
+                if (shouldLog)
+                    messageToLog = warningMessage;
+            }
+
+            if (!string.IsNullOrEmpty(messageToLog))
+                LogClean(messageToLog);
+
+            return confirmed;
+        }
+
+        private bool TryConfirmActionLocked(ref float lastClickTime, string warningMessage, out bool shouldLog)
+        {
+            shouldLog = false;
+
+            if (IsInactive()) return false;
+
             if (!UnityMainThreadDispatcher.IsMainThread)
             {
                 SVNLogBridge.LogWarning("[SVN Clean] Confirmation must be triggered from UI (main thread). Operation denied.");
@@ -146,14 +214,14 @@ namespace SVN.Core
             if (elapsed > ConfirmationWindow || lastClickTime < 0f)
             {
                 lastClickTime = currentTime;
-                LogClean(warningMessage);
+                shouldLog = true;
                 return false;
             }
 
             if (elapsed < MinDoubleClickDelay)
             {
                 lastClickTime = currentTime;
-                LogClean("<color=#FFAA00><b>[SVN Clean]</b></color> Confirmation too fast — press once again.");
+                shouldLog = true;
                 return false;
             }
 
@@ -163,7 +231,7 @@ namespace SVN.Core
 
         private async Task StartAsync(Func<CancellationToken, Task> op)
         {
-            if (op == null || Volatile.Read(ref _disposedFlag) == 1) return;
+            if (op == null || IsInactive()) return;
 
             if (!TryStart())
             {
@@ -176,14 +244,10 @@ namespace SVN.Core
 
             lock (_ctsSync)
             {
-                if (Volatile.Read(ref _disposedFlag) == 1 || _cts != null)
-                {
+                if (IsInactive() || _cts != null)
                     initFailed = true;
-                }
                 else
-                {
                     opCts = _cts = new CancellationTokenSource();
-                }
             }
 
             if (initFailed)
@@ -194,7 +258,7 @@ namespace SVN.Core
             }
 
             PostUIStart();
-            await RunAsync(op, opCts);
+            await RunAsync(op, opCts).ConfigureAwait(false);
         }
 
         private async Task RunAsync(Func<CancellationToken, Task> op, CancellationTokenSource cts)
@@ -224,11 +288,11 @@ namespace SVN.Core
 
                 try { End(); } catch (Exception ex) { SVNLogBridge.LogException(ex); }
 
-                try { cts.Dispose(); } catch { }
+                SVNShared.CancelAndDisposeLater(cts);
 
                 PostUIFinish();
 
-                if (Volatile.Read(ref _disposedFlag) == 0)
+                if (!IsInactive() && !SVNLogBridge.IsShuttingDown)
                     await RefreshStatusSafeAsync().ConfigureAwait(false);
             }
         }
@@ -237,14 +301,23 @@ namespace SVN.Core
         {
             if (Interlocked.Exchange(ref _disposedFlag, 1) == 1) return;
 
+            lock (_confirmSync)
+            {
+                _pendingDiscardFingerprint = null;
+                _pendingDiscardPaths = null;
+                _lastDeepRepairClickTime = -10f;
+                _lastDiscardUnversionedClickTime = -10f;
+                _lastHardResetClickTime = -10f;
+                _lastRepairStructureClickTime = -10f;
+            }
+
             CancellationTokenSource opCts;
             lock (_ctsSync) { opCts = _cts; _cts = null; }
 
             if (opCts != null)
-            {
-                try { opCts.Cancel(); } catch { }
-                _ = Task.Delay(1000).ContinueWith(_ => { try { opCts.Dispose(); } catch { } });
-            }
+                SVNShared.CancelAndDisposeLater(opCts);
+
+            GC.SuppressFinalize(this);
         }
 
         // ===================================================================
@@ -253,13 +326,13 @@ namespace SVN.Core
 
         public async Task LightCleanupAsync(CancellationToken t)
         {
-            var path = ValidatePath();
+            string path = ValidatePath();
             if (path == null) return;
 
             ClearLog();
             LogClean("<b>Releasing SVN database locks...</b>");
 
-            var output = await CleanupAsync(path, t).ConfigureAwait(false);
+            string output = await CleanupAsync(path, t).ConfigureAwait(false);
             t.ThrowIfCancellationRequested();
 
             LogClean("<color=green>Success!</color>");
@@ -273,8 +346,11 @@ namespace SVN.Core
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                UnityMainThreadDispatcher.Enqueue(() =>
-                    SVNLogBridge.LogWarning($"[SVN] Cleanup retrying with --include-externals ({ex.Message})..."));
+                if (!SVNLogBridge.IsShuttingDown)
+                {
+                    UnityMainThreadDispatcher.Enqueue(() =>
+                        SVNLogBridge.LogWarning($"[SVN] Cleanup retrying with --include-externals ({ex.Message})..."));
+                }
                 t.ThrowIfCancellationRequested();
                 return await SvnRunner.RunAsync("cleanup --include-externals", wd, false, t).ConfigureAwait(false);
             }
@@ -282,13 +358,13 @@ namespace SVN.Core
 
         public async Task VacuumCleanupAsync(CancellationToken t)
         {
-            var path = ValidatePath();
+            string path = ValidatePath();
             if (path == null) return;
 
             ClearLog();
             LogClean("<b>Starting Deep Vacuum Cleanup...</b>");
 
-            var output = await ExecuteVacuumCleanupAsync(path, t).ConfigureAwait(false);
+            string output = await ExecuteVacuumCleanupAsync(path, t).ConfigureAwait(false);
             t.ThrowIfCancellationRequested();
 
             LogClean("<color=green>Vacuum Cleanup Successful!</color>");
@@ -306,8 +382,11 @@ namespace SVN.Core
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) when (IsInvalidOptionError(ex.Message))
             {
-                UnityMainThreadDispatcher.Enqueue(() =>
-                    SVNLogBridge.LogErrorToOutput("[SVN] Vacuum unsupported, fallback."));
+                if (!SVNLogBridge.IsShuttingDown)
+                {
+                    UnityMainThreadDispatcher.Enqueue(() =>
+                        SVNLogBridge.LogErrorToOutput("[SVN] Vacuum unsupported, fallback."));
+                }
                 t.ThrowIfCancellationRequested();
                 return await SvnRunner.RunAsync("cleanup", wd, false, t).ConfigureAwait(false);
             }
@@ -324,7 +403,7 @@ namespace SVN.Core
 
         public async Task DeepRepairAsync(CancellationToken t)
         {
-            var path = ValidatePath();
+            string path = ValidatePath();
             if (path == null) return;
 
             ClearLog();
@@ -352,7 +431,7 @@ namespace SVN.Core
 
         public async Task DiscardUnversionedAsync(CancellationToken t)
         {
-            var path = ValidatePath();
+            string path = ValidatePath();
             if (path == null) return;
 
             ClearLog();
@@ -369,13 +448,13 @@ namespace SVN.Core
 
         private async Task DiscardSelectedUnversionedAsync(List<string> selectedRelPaths, CancellationToken t)
         {
-            var path = ValidatePath();
+            string path = ValidatePath();
             if (path == null) return;
 
             ClearLog();
 
             var normalized = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var rel in selectedRelPaths)
+            foreach (string rel in selectedRelPaths)
             {
                 if (string.IsNullOrEmpty(rel)) continue;
                 if (rel == ".svn-root" || rel == ".") continue;
@@ -390,7 +469,7 @@ namespace SVN.Core
             }
 
             var topLevel = new List<string>(normalized.Count);
-            foreach (var rel in normalized)
+            foreach (string rel in normalized)
             {
                 bool hasSelectedParent = false;
                 string parent = rel;
@@ -408,7 +487,7 @@ namespace SVN.Core
             var verifiedSafe = new List<string>(topLevel.Count);
             int newlyVersioned = 0;
 
-            foreach (var rel in topLevel)
+            foreach (string rel in topLevel)
             {
                 t.ThrowIfCancellationRequested();
                 bool versioned = await IsVersionedAsync(path, rel, t).ConfigureAwait(false);
@@ -417,9 +496,12 @@ namespace SVN.Core
                 {
                     newlyVersioned++;
                     string capturedRel = rel;
-                    UnityMainThreadDispatcher.Enqueue(() =>
-                        SVNLogBridge.LogWarning(
-                            $"[SVNClean] Skipping '{capturedRel}' — now versioned (added between confirmation clicks)."));
+                    if (!SVNLogBridge.IsShuttingDown)
+                    {
+                        UnityMainThreadDispatcher.Enqueue(() =>
+                            SVNLogBridge.LogWarning(
+                                $"[SVNClean] Skipping '{capturedRel}' — now versioned (added between confirmation clicks)."));
+                    }
                 }
                 else
                 {
@@ -446,7 +528,7 @@ namespace SVN.Core
 
             await Task.Run(() =>
             {
-                foreach (var relPath in verifiedSafe)
+                foreach (string relPath in verifiedSafe)
                 {
                     t.ThrowIfCancellationRequested();
 
@@ -459,8 +541,11 @@ namespace SVN.Core
                     catch (Exception ex)
                     {
                         string capturedRel = relPath;
-                        UnityMainThreadDispatcher.Enqueue(() =>
-                            SVNLogBridge.LogWarning($"[SVNClean] Invalid path '{capturedRel}': {ex.Message}"));
+                        if (!SVNLogBridge.IsShuttingDown)
+                        {
+                            UnityMainThreadDispatcher.Enqueue(() =>
+                                SVNLogBridge.LogWarning($"[SVNClean] Invalid path '{capturedRel}': {ex.Message}"));
+                        }
                         failed++;
                         continue;
                     }
@@ -468,8 +553,11 @@ namespace SVN.Core
                     if (!fullPath.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase))
                     {
                         string capturedRel = relPath;
-                        UnityMainThreadDispatcher.Enqueue(() =>
-                            SVNLogBridge.LogWarning($"[SVNClean] Refused unsafe path: {capturedRel}"));
+                        if (!SVNLogBridge.IsShuttingDown)
+                        {
+                            UnityMainThreadDispatcher.Enqueue(() =>
+                                SVNLogBridge.LogWarning($"[SVNClean] Refused unsafe path: {capturedRel}"));
+                        }
                         skipped++;
                         continue;
                     }
@@ -496,8 +584,11 @@ namespace SVN.Core
                     catch (Exception ex)
                     {
                         string capturedRel = relPath;
-                        UnityMainThreadDispatcher.Enqueue(() =>
-                            SVNLogBridge.LogWarning($"[SVNClean] Failed to delete '{capturedRel}': {ex.Message}"));
+                        if (!SVNLogBridge.IsShuttingDown)
+                        {
+                            UnityMainThreadDispatcher.Enqueue(() =>
+                                SVNLogBridge.LogWarning($"[SVNClean] Failed to delete '{capturedRel}': {ex.Message}"));
+                        }
                         failed++;
                     }
                 }
@@ -516,7 +607,6 @@ namespace SVN.Core
         {
             const int MaxPasses = 20;
 
-            int previousCount = int.MaxValue;
             int lastCount = int.MaxValue;
 
             for (int pass = 1; pass <= MaxPasses; pass++)
@@ -548,8 +638,6 @@ namespace SVN.Core
                         "Some files may be locked by another process (Unity, IDE, antivirus). Aborting loop.");
                     return afterCount;
                 }
-
-                previousCount = afterCount;
             }
 
             return await CountUnversionedAsync(wcRoot, t).ConfigureAwait(false);
@@ -561,7 +649,7 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(output)) return 0;
 
             int count = 0;
-            foreach (var raw in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            foreach (string raw in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 if (raw.Length >= 1 && raw[0] == '?') count++;
             }
@@ -570,7 +658,7 @@ namespace SVN.Core
 
         public async Task HardResetAsync(CancellationToken t)
         {
-            var path = ValidatePath();
+            string path = ValidatePath();
             if (path == null) return;
 
             ClearLog();
@@ -590,13 +678,13 @@ namespace SVN.Core
 
         public async Task RepairStructureAsync(CancellationToken t)
         {
-            var path = ValidatePath();
+            string path = ValidatePath();
             if (path == null) return;
 
             ClearLog();
             LogClean("<b>[Repair Structure]</b>");
 
-            var url = (await SvnRunner.RunAsync("info --show-item url", path, true, t).ConfigureAwait(false))?.Trim();
+            string url = (await SvnRunner.RunAsync("info --show-item url", path, true, t).ConfigureAwait(false))?.Trim();
             if (string.IsNullOrWhiteSpace(url))
                 throw new InvalidOperationException("Failed to retrieve repository URL.");
 
@@ -624,7 +712,7 @@ namespace SVN.Core
 
         private string ValidatePath()
         {
-            var p = svnManager?.WorkingDir;
+            string p = svnManager?.WorkingDir;
             if (string.IsNullOrWhiteSpace(p))
             {
                 LogClean("<color=#FFAA00>Working directory is not set.</color>", false);
@@ -644,7 +732,7 @@ namespace SVN.Core
                 return null;
             }
 
-            var cur = p;
+            string cur = p;
             while (cur != null)
             {
                 if (Directory.Exists(Path.Combine(cur, ".svn")))
@@ -658,7 +746,7 @@ namespace SVN.Core
 
         private async Task RefreshStatusSafeAsync()
         {
-            if (Volatile.Read(ref _disposedFlag) == 1 || svnManager == null) return;
+            if (IsInactive() || svnManager == null) return;
 
             try
             {
@@ -667,29 +755,36 @@ namespace SVN.Core
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
-                SVNLogBridge.LogError($"Refresh failed: {ex.Message}");
+                if (!SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogError($"Refresh failed: {ex.Message}");
             }
         }
 
-        private void PostUIStart() => UnityMainThreadDispatcher.Enqueue(() =>
+        private void PostUIStart()
         {
-            try
+            if (SVNLogBridge.IsShuttingDown) return;
+
+            UnityMainThreadDispatcher.Enqueue(() =>
             {
-                if (svnUI?.CleanText != null)
+                try
                 {
-                    SVNLogBridge.UpdateUIField(
-                        svnUI.CleanText,
-                        "<color=yellow>Operation in progress...</color>",
-                        "CLEAN",
-                        append: false);
+                    if (SVNLogBridge.IsShuttingDown) return;
+
+                    if (svnUI?.CleanText != null)
+                    {
+                        SVNLogBridge.UpdateUIField(
+                            svnUI.CleanText,
+                            "<color=yellow>Operation in progress...</color>",
+                            "CLEAN",
+                            append: false);
+                    }
                 }
-            }
-            catch { }
-        });
+                catch { }
+            });
+        }
 
         private void PostUIFinish()
         {
-           
         }
 
         private static void TryCancel(CancellationTokenSource cts, ref bool flag)
@@ -711,7 +806,10 @@ namespace SVN.Core
 
         private (List<string> selectedUnversioned, int nonUnversionedSelected) SnapshotDiscardSelection()
         {
-            var statusModule = svnManager?.GetModule<SVNStatus>();
+            if (IsInactive())
+                return (new List<string>(), 0);
+
+            SVNStatus statusModule = svnManager?.GetModule<SVNStatus>();
             if (statusModule == null)
             {
                 SVNLogBridge.LogWarning(
@@ -743,13 +841,13 @@ namespace SVN.Core
 
         private static string BuildSelectionFingerprint(List<string> paths)
         {
-            if (paths == null || paths.Count == 0) return "";
+            if (paths == null || paths.Count == 0) return string.Empty;
 
             var sorted = new List<string>(paths);
             sorted.Sort(StringComparer.OrdinalIgnoreCase);
 
-            var sb = new System.Text.StringBuilder(sorted.Count * 32);
-            foreach (var p in sorted) sb.Append(p).Append('\n');
+            var sb = new StringBuilder(sorted.Count * 32);
+            foreach (string p in sorted) sb.Append(p).Append('\n');
             return sb.ToString();
         }
 
@@ -758,11 +856,11 @@ namespace SVN.Core
             try
             {
                 string kind = await SvnRunner.RunAsync(
-                    $"info --show-item kind \"{relPath}\"", root, false, t).ConfigureAwait(false);
+                    $"info --show-item kind {QuoteSvnArg(relPath)}", root, false, t).ConfigureAwait(false);
 
                 if (string.IsNullOrWhiteSpace(kind)) return false;
 
-                var k = kind.Trim();
+                string k = kind.Trim();
                 return k == "file" || k == "dir";
             }
             catch (OperationCanceledException) { throw; }
@@ -772,24 +870,32 @@ namespace SVN.Core
             }
         }
 
-        private static void ClearReadOnlyRecursive(string dir)
+        private static void ClearReadOnlyRecursive(string rootDir)
         {
-            try
+            var stack = new Stack<string>();
+            stack.Push(rootDir);
+
+            while (stack.Count > 0)
             {
-                foreach (var f in Directory.EnumerateFiles(dir))
+                string dir = stack.Pop();
+                try
                 {
-                    try
+                    foreach (string f in Directory.EnumerateFiles(dir))
                     {
-                        var attrs = File.GetAttributes(f);
-                        if ((attrs & FileAttributes.ReadOnly) != 0)
-                            File.SetAttributes(f, attrs & ~FileAttributes.ReadOnly);
+                        try
+                        {
+                            FileAttributes attrs = File.GetAttributes(f);
+                            if ((attrs & FileAttributes.ReadOnly) != 0)
+                                File.SetAttributes(f, attrs & ~FileAttributes.ReadOnly);
+                        }
+                        catch { }
                     }
-                    catch { }
+
+                    foreach (string subDir in Directory.EnumerateDirectories(dir))
+                        stack.Push(subDir);
                 }
-                foreach (var d in Directory.EnumerateDirectories(dir))
-                    ClearReadOnlyRecursive(d);
+                catch { }
             }
-            catch { }
         }
     }
 }

@@ -79,32 +79,49 @@ namespace SVN.Core
 
         private static string BuildSshEnvironmentString(string keyPath)
         {
-            // accept-new jest bezpieczniejsze niż StrictHostKeyChecking=no
-            string baseCmd = "ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o LogLevel=QUIET";
+            const string baseCmd = "ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o LogLevel=QUIET";
+            var sb = new StringBuilder(baseCmd);
 
-            if (!string.IsNullOrEmpty(keyPath))
+            if (!string.IsNullOrWhiteSpace(keyPath))
             {
-                string safeKeyPath = keyPath.Trim()
-                    .Replace("\"", "")
-                    .Replace('\\', '/');
+                string safeKeyPath = keyPath
+                    .Replace("\r", string.Empty)
+                    .Replace("\n", string.Empty)
+                    .Replace("\"", string.Empty)
+                    .Replace('\\', '/')
+                    .Trim();
 
-                baseCmd += $" -i \"{safeKeyPath}\"";
+                if (safeKeyPath.Length > 0)
+                    sb.Append(" -i \"").Append(safeKeyPath).Append('"');
             }
 
             if (!string.IsNullOrWhiteSpace(SshOptions))
-                baseCmd += " " + SshOptions.Trim();
+            {
+                string safeOptions = SshOptions
+                    .Replace("\r", " ")
+                    .Replace("\n", " ")
+                    .Trim();
 
-            return baseCmd;
+                if (safeOptions.Length > 0)
+                    sb.Append(' ').Append(safeOptions);
+            }
+
+            return sb.ToString();
         }
 
         private static void InvokeProcessingStateChanged(bool state)
         {
+            if (SVNLogBridge.IsShuttingDown) return;
             var handlers = OnProcessingStateChanged?.GetInvocationList();
             if (handlers == null) return;
             foreach (var h in handlers)
             {
                 try { ((Action<bool>)h).Invoke(state); }
-                catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN] Event handler error: {ex.Message}"); }
+                catch (Exception ex)
+                {
+                    if (!SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogErrorToOutput($"[SVN] Event handler error: {ex.Message}");
+                }
             }
         }
 
@@ -256,7 +273,7 @@ namespace SVN.Core
             var psi = new ProcessStartInfo
             {
                 FileName = "svn",
-                WorkingDirectory = Path.GetFullPath((workingDir ?? "").Trim()),
+                WorkingDirectory = Path.GetFullPath((workingDir ?? string.Empty).Trim()),
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
@@ -277,7 +294,9 @@ namespace SVN.Core
 
             try
             {
-                if (!process.Start()) throw new Exception("Failed to start SVN process.");
+                if (!process.Start())
+                    throw new Exception("Failed to start SVN process.");
+
                 using var killOnCancel = token.Register(() =>
                 {
                     try { SvnProcessTracker.Kill(process); } catch { }
@@ -288,6 +307,7 @@ namespace SVN.Core
                     stdoutSb, stdoutLock,
                     segment =>
                     {
+                        if (SVNLogBridge.IsShuttingDown) return;
                         try { stdoutCb?.Invoke(segment); }
                         catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN] stdout callback error: {ex.Message}"); }
                     },
@@ -299,7 +319,7 @@ namespace SVN.Core
                     stderrSb, stderrLock,
                     segment =>
                     {
-                        if (IsSshBannerNoise(segment)) return;
+                        if (IsSshBannerNoise(segment) || SVNLogBridge.IsShuttingDown) return;
                         try { stderrCb?.Invoke(segment); }
                         catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN] stderr callback error: {ex.Message}"); }
                     },
@@ -319,7 +339,7 @@ namespace SVN.Core
             }
             catch (OperationCanceledException)
             {
-                SvnProcessTracker.Kill(process);
+                try { SvnProcessTracker.Kill(process); } catch { }
                 throw;
             }
             finally
@@ -332,7 +352,8 @@ namespace SVN.Core
     List<string> argList, string workingDir, bool retryOnLock, Action<string> stdoutCb, Action<string> stderrCb, bool throwOnError, string logPrefix, CancellationToken token)
         {
             string safeArgs = BuildSafeArguments(argList);
-            SVNLogBridge.LogToOutput($"[SVN QUEUE]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} Waiting: svn {safeArgs}");
+            if (!SVNLogBridge.IsShuttingDown)
+                SVNLogBridge.LogToOutput($"[SVN QUEUE]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} Waiting: svn {safeArgs}");
 
             bool write = IsWriteCommand(argList);
             bool networkRetrySafe = IsNetworkRetrySafe(argList);
@@ -343,10 +364,13 @@ namespace SVN.Core
             try
             {
                 IncrementOperations();
-                SVNLogBridge.LogToOutput($"[SVN QUEUE]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} Acquired: svn {safeArgs}");
+                if (!SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogToOutput($"[SVN QUEUE]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} Acquired: svn {safeArgs}");
 
-                if (string.IsNullOrWhiteSpace(workingDir))
-                    workingDir = Path.GetTempPath();
+                bool hasExplicitWorkingDir = !string.IsNullOrWhiteSpace(workingDir);
+                string resolvedWorkingDir = hasExplicitWorkingDir
+                    ? Path.GetFullPath(workingDir.Trim())
+                    : Path.GetTempPath();
 
                 var finalArgs = new List<string>(argList);
                 if (!finalArgs.Contains("--non-interactive")) finalArgs.Add("--non-interactive");
@@ -360,32 +384,39 @@ namespace SVN.Core
                 {
                     token.ThrowIfCancellationRequested();
 
-                    var (output, error, exitCode) = await ExecuteRawProcessAsync(finalArgs, workingDir, stdoutCb, stderrCb, token).ConfigureAwait(false);
+                    var (output, error, exitCode) = await ExecuteRawProcessAsync(finalArgs, resolvedWorkingDir, stdoutCb, stderrCb, token).ConfigureAwait(false);
 
-                    if (exitCode == 0 && !string.IsNullOrWhiteSpace(error))
+                    if (exitCode == 0 && !string.IsNullOrWhiteSpace(error) && !SVNLogBridge.IsShuttingDown)
                         SVNLogBridge.LogToOutput($"[SvnRunner]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} svn warning: {NormalizeForLog(error.Trim())}");
 
                     if (exitCode == 0)
                     {
-                        SVNLogBridge.LogToOutput($"[SvnRunner]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} Completed (exit code {exitCode}).");
+                        if (!SVNLogBridge.IsShuttingDown)
+                            SVNLogBridge.LogToOutput($"[SvnRunner]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} Completed (exit code {exitCode}).");
                         return (output, error, exitCode);
                     }
 
-                    bool isLockError = error.Contains("E155004") || error.Contains("is locked");
+                    bool isLockError =
+                        error.IndexOf("E155004", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        error.IndexOf("E155037", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        error.IndexOf("is locked", StringComparison.OrdinalIgnoreCase) >= 0;
 
                     if (isLockError && retryOnLock && !lockRetryUsed)
                     {
                         lockRetryUsed = true;
-                        if (write)
+                        if (write && hasExplicitWorkingDir)
                         {
-                            SVNLogBridge.LogErrorToOutput("[SvnRunner] Lock detected. Running Cleanup...");
+                            if (!SVNLogBridge.IsShuttingDown)
+                                SVNLogBridge.LogErrorToOutput("[SvnRunner] Lock detected. Running Cleanup...");
                             var cleanupArgs = new List<string> { "cleanup", "--non-interactive", "--trust-server-cert" };
-                            await ExecuteRawProcessAsync(cleanupArgs, workingDir, null, null, token).ConfigureAwait(false);
-                            SVNLogBridge.LogToOutput("<color=green>[SVN]</color> Cleanup completed. Retrying...");
+                            await ExecuteRawProcessAsync(cleanupArgs, resolvedWorkingDir, null, null, token).ConfigureAwait(false);
+                            if (!SVNLogBridge.IsShuttingDown)
+                                SVNLogBridge.LogToOutput("<color=green>[SVN]</color> Cleanup completed. Retrying...");
                         }
                         else
                         {
-                            SVNLogBridge.LogToOutput("[SvnRunner] Lock detected on read-only op. Waiting 500ms before retry...");
+                            if (!SVNLogBridge.IsShuttingDown)
+                                SVNLogBridge.LogToOutput("[SvnRunner] Lock detected on read-only op. Waiting 500ms before retry...");
                             await Task.Delay(500, token).ConfigureAwait(false);
                         }
                         continue;
@@ -397,18 +428,21 @@ namespace SVN.Core
                         netRetries++;
                         int delayMs = 2000 * netRetries;
 
-                        SVNLogBridge.LogToOutput(
-                            $"<color=yellow><b>[SvnRunner]</b> Connection dropped — retry {netRetries}/{MaxNetworkRetries} in {delayMs / 1000}s" +
-                            (write ? " (svn resumes where it stopped)." : ".") + "</color>");
+                        if (!SVNLogBridge.IsShuttingDown)
+                        {
+                            SVNLogBridge.LogToOutput(
+                                $"<color=yellow><b>[SvnRunner]</b> Connection dropped — retry {netRetries}/{MaxNetworkRetries} in {delayMs / 1000}s" +
+                                (write ? " (svn resumes where it stopped)." : ".") + "</color>");
+                        }
 
                         await Task.Delay(delayMs, token).ConfigureAwait(false);
 
-                        if (write)
+                        if (write && hasExplicitWorkingDir)
                         {
                             try
                             {
                                 var cleanupArgs = new List<string> { "cleanup", "--non-interactive", "--trust-server-cert" };
-                                await ExecuteRawProcessAsync(cleanupArgs, workingDir, null, null, token).ConfigureAwait(false);
+                                await ExecuteRawProcessAsync(cleanupArgs, resolvedWorkingDir, null, null, token).ConfigureAwait(false);
                             }
                             catch { /* best-effort */ }
                         }
@@ -417,33 +451,44 @@ namespace SVN.Core
 
                     if (throwOnError)
                     {
-                        string diagnostic = error.Contains("E170013") || error.Contains("can't connect") ? " [Connection/URL issue]" : error.Contains("E215004") ? " [Authorization/Password error]" : "";
+                        string diagnostic =
+                            error.IndexOf("E170013", StringComparison.OrdinalIgnoreCase) >= 0 || error.IndexOf("can't connect", StringComparison.OrdinalIgnoreCase) >= 0
+                                ? " [Connection/URL issue]"
+                                : error.IndexOf("E215004", StringComparison.OrdinalIgnoreCase) >= 0
+                                    ? " [Authorization/Password error]"
+                                    : string.Empty;
 
                         string errText = string.IsNullOrWhiteSpace(error) ? "(no error output)" : error;
-
                         string fullError = $"SVN Error (Code {exitCode}): {NormalizeForLog(errText)}{diagnostic}";
 
-                        SVNLogBridge.LogErrorToOutput(fullError);
-
-
-                        InvokeOnOperationError(fullError);
+                        if (!SVNLogBridge.IsShuttingDown)
+                        {
+                            SVNLogBridge.LogErrorToOutput(fullError);
+                            InvokeOnOperationError(fullError);
+                        }
 
                         throw new Exception(fullError);
                     }
 
-                    SVNLogBridge.LogToOutput($"[SvnRunner]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} Completed (exit code {exitCode}).");
+                    if (!SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogToOutput($"[SvnRunner]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} Completed (exit code {exitCode}).");
                     return (output, error, exitCode);
                 }
             }
             catch (OperationCanceledException)
             {
-                SVNLogBridge.LogToOutput("<color=#FFD700>[CANCEL]</color> SVN operation canceled.");
+                if (!SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogToOutput("<color=#FFD700>[CANCEL]</color> SVN operation canceled.");
                 throw;
             }
             finally
             {
                 try { if (write) _svnLock.ExitWrite(); else _svnLock.ExitRead(); }
-                catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SvnRunner] Lock release failed: {ex.Message}"); }
+                catch (Exception ex)
+                {
+                    if (!SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogErrorToOutput($"[SvnRunner] Lock release failed: {ex.Message}");
+                }
                 DecrementOperations();
             }
         }
@@ -740,31 +785,27 @@ namespace SVN.Core
                 throw new ArgumentException("Working directory cannot be null or empty.", nameof(workingDir));
 
             string cleanWd = Path.GetFullPath(workingDir.Trim());
+            DateTime nowUtc = DateTime.UtcNow;
 
             lock (_infoCacheLock)
             {
                 if (_infoCache.Count > 32)
                 {
-                    var now = DateTime.UtcNow;
                     var keysToRemove = new List<string>();
-
                     foreach (var kvp in _infoCache)
                     {
-                        if (now - kvp.Value.time >= InfoCacheDuration)
-                        {
+                        if (nowUtc - kvp.Value.time >= InfoCacheDuration)
                             keysToRemove.Add(kvp.Key);
-                        }
                     }
 
-                    foreach (var key in keysToRemove)
-                    {
-                        _infoCache.Remove(key);
-                    }
+                    for (int i = 0; i < keysToRemove.Count; i++)
+                        _infoCache.Remove(keysToRemove[i]);
                 }
 
-                if (_infoCache.TryGetValue(cleanWd, out var cached) && DateTime.UtcNow - cached.time < InfoCacheDuration)
+                if (_infoCache.TryGetValue(cleanWd, out var cached) && nowUtc - cached.time < InfoCacheDuration)
                 {
-                    SVNLogBridge.LogLine($"<color={SVNColors.Header}>[SVN CACHE]</color> Using cached svn info", false);
+                    if (!SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogLine($"<color={SVNColors.Header}>[SVN CACHE]</color> Using cached svn info", false);
                     return cached.output;
                 }
             }
@@ -780,10 +821,17 @@ namespace SVN.Core
 
                 string result = await RunAsync("info", cleanWd, true, token).ConfigureAwait(false);
 
-                lock (_infoCacheLock) { _infoCache[cleanWd] = (result, DateTime.UtcNow); }
+                lock (_infoCacheLock)
+                {
+                    _infoCache[cleanWd] = (result, DateTime.UtcNow);
+                }
+
                 return result;
             }
-            finally { _infoFetchLock.Release(); }
+            finally
+            {
+                _infoFetchLock.Release();
+            }
         }
 
         private static readonly HashSet<string> WriteCommands = new(StringComparer.OrdinalIgnoreCase)
@@ -911,10 +959,15 @@ namespace SVN.Core
         {
             if (string.IsNullOrEmpty(path)) return string.Empty;
 
-            return new string(path
-                .Where(c => !char.IsControl(c) || c == ' ')
-                .ToArray())
-                .Trim();
+            var sb = new StringBuilder(path.Length);
+            for (int i = 0; i < path.Length; i++)
+            {
+                char c = path[i];
+                if (!char.IsControl(c) || c == ' ')
+                    sb.Append(c);
+            }
+
+            return sb.ToString().Trim();
         }
 
         public static void BuildTreeString(
@@ -1099,41 +1152,58 @@ namespace SVN.Core
         }
 
         public static async Task<HashSet<string>> GetProtectedPathsAsync(
-     string workingDir, CancellationToken token = default)
+    string workingDir, CancellationToken token = default)
         {
             var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (string.IsNullOrWhiteSpace(workingDir)) return set;
+            if (string.IsNullOrWhiteSpace(workingDir))
+                return set;
 
             string xml = await RunAsync("propget svn:needs-lock -R --xml .", workingDir, token: token)
                 .ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(xml)) return set;
+            if (string.IsNullOrWhiteSpace(xml))
+                return set;
 
             string wd = workingDir.Replace('\\', '/').TrimEnd('/');
 
             try
             {
+                var settings = new System.Xml.XmlReaderSettings
+                {
+                    DtdProcessing = System.Xml.DtdProcessing.Prohibit,
+                    XmlResolver = null
+                };
+
                 using var stringReader = new StringReader(xml);
-                using var reader = System.Xml.XmlReader.Create(stringReader);
+                using var reader = System.Xml.XmlReader.Create(stringReader, settings);
 
                 while (reader.Read())
                 {
+                    token.ThrowIfCancellationRequested();
+
                     if (reader.NodeType == System.Xml.XmlNodeType.Element && reader.Name == "target")
                     {
                         string p = reader.GetAttribute("path");
-                        if (string.IsNullOrWhiteSpace(p)) continue;
+                        if (string.IsNullOrWhiteSpace(p))
+                            continue;
 
                         string norm = p.Replace('\\', '/');
                         if (wd.Length > 0 && norm.StartsWith(wd + "/", StringComparison.OrdinalIgnoreCase))
                             norm = norm.Substring(wd.Length + 1);
 
+                        norm = norm.TrimStart('/');
                         if (!string.IsNullOrWhiteSpace(norm))
                             set.Add(norm);
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
-                SVNLogBridge.LogErrorToOutput("[SvnRunner] Protected-list parse error: " + ex.Message);
+                if (!SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogErrorToOutput("[SvnRunner] Protected-list parse error: " + ex.Message);
             }
 
             return set;
@@ -1142,7 +1212,8 @@ namespace SVN.Core
         public static async Task<Dictionary<string, (string status, string size)>>
     GetFullStatusDictionaryAsync(
         string workingDir,
-        bool includeIgnored = true)
+        bool includeIgnored = true,
+        CancellationToken token = default)
         {
             if (string.IsNullOrWhiteSpace(workingDir))
             {
@@ -1155,7 +1226,8 @@ namespace SVN.Core
 
             string output = await RunAsync(
                 "status --no-ignore",
-                cleanWorkingDir).ConfigureAwait(false);
+                cleanWorkingDir,
+                token: token).ConfigureAwait(false);
 
             var statusDict =
                 new Dictionary<string, (string status, string size)>(
@@ -1170,18 +1242,15 @@ namespace SVN.Core
 
             while ((rawLine = reader.ReadLine()) != null)
             {
-                if (string.IsNullOrWhiteSpace(rawLine))
+                token.ThrowIfCancellationRequested();
+
+                if (string.IsNullOrWhiteSpace(rawLine) || rawLine.Length < 9)
                     continue;
 
-                string line = rawLine;
-
-                if (line.Length < 9)
-                    continue;
-
-                char contentStatus = line[0];
-                char propertyStatus = line[1];
-                char treeConflictStatus = line.Length > 6
-                    ? line[6]
+                char contentStatus = rawLine[0];
+                char propertyStatus = rawLine[1];
+                char treeConflictStatus = rawLine.Length > 6
+                    ? rawLine[6]
                     : ' ';
 
                 string stat;
@@ -1201,8 +1270,14 @@ namespace SVN.Core
                     stat = propertyStatus.ToString();
                 }
 
-                string pathPart = line.Substring(8).TrimStart();
+                bool isRelevant =
+                    stat is "M" or "A" or "D" or "R" or "?" or "!" or "C" or "~" ||
+                    (includeIgnored && stat == "I");
 
+                if (!isRelevant)
+                    continue;
+
+                string pathPart = rawLine.Substring(8).TrimStart();
                 if (string.IsNullOrWhiteSpace(pathPart))
                     continue;
 
@@ -1223,36 +1298,30 @@ namespace SVN.Core
                 if (string.IsNullOrWhiteSpace(cleanPath))
                     continue;
 
-                bool isRelevant =
-                    "MADR?!C".Contains(stat) ||
-                    (includeIgnored && stat == "I");
+                string size = string.Empty;
 
-                if (!isRelevant)
-                    continue;
-
-                string fullPath = Path.Combine(
-                    cleanWorkingDir,
-                    rawPath);
-
-                string size = "";
-
-                if (File.Exists(fullPath))
+                if (stat is not ("D" or "!"))
                 {
+                    string fullPath = Path.Combine(cleanWorkingDir, rawPath);
                     try
                     {
-                        size = GetFileSizeSafe(fullPath);
+                        if (File.Exists(fullPath))
+                            size = GetFileSizeSafe(fullPath);
                     }
                     catch
                     {
-                        size = "";
+                        size = string.Empty;
                     }
                 }
 
                 statusDict[cleanPath] = (stat, size);
             }
 
-            SVNLogBridge.LogToOutput(
-                $"<color=green>[SVN]</color> Parser finished. Dictionary count: {statusDict.Count}");
+            if (!SVNLogBridge.IsShuttingDown)
+            {
+                SVNLogBridge.LogToOutput(
+                    $"<color=green>[SVN]</color> Parser finished. Dictionary count: {statusDict.Count}");
+            }
 
             return statusDict;
         }
@@ -1271,16 +1340,20 @@ namespace SVN.Core
 
         public static async Task<string[]> GetRepoListAsync(string workingDir, string subFolder, CancellationToken token = default)
         {
-            string targetUrl = "";
+            if (string.IsNullOrWhiteSpace(subFolder))
+                return Array.Empty<string>();
 
-            if (subFolder.Contains("://") || subFolder.StartsWith("^"))
+            string trimmedSub = subFolder.Trim();
+            string targetUrl;
+
+            if (trimmedSub.IndexOf("://", StringComparison.Ordinal) >= 0 || trimmedSub.StartsWith("^", StringComparison.Ordinal))
             {
-                targetUrl = subFolder;
+                targetUrl = trimmedSub;
             }
             else
             {
                 string repoUrl = await GetRepoUrlAsync(workingDir, token).ConfigureAwait(false);
-                repoUrl = repoUrl.TrimEnd('/');
+                repoUrl = (repoUrl ?? string.Empty).TrimEnd('/');
 
                 string projectRoot = repoUrl;
 
@@ -1297,17 +1370,27 @@ namespace SVN.Core
                     projectRoot = repoUrl.Substring(0, branchIdx);
                 else if (tagIdx != -1)
                     projectRoot = repoUrl.Substring(0, tagIdx);
-                else if (repoUrl.Contains("/"))
+                else if (repoUrl.IndexOf('/') >= 0)
                     projectRoot = repoUrl.Substring(0, repoUrl.LastIndexOf('/'));
 
-                targetUrl = $"{projectRoot}/{subFolder}";
+                targetUrl = $"{projectRoot}/{trimmedSub.TrimStart('/')}";
             }
 
             string output = await RunAsync(new List<string> { "ls", targetUrl }, workingDir, token: token).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(output))
+                return Array.Empty<string>();
 
-            return output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-                         .Select(s => s.TrimEnd('/'))
-                         .ToArray();
+            var lines = new List<string>();
+            using var reader = new StringReader(output);
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                string cleaned = line.Trim().TrimEnd('/');
+                if (cleaned.Length > 0)
+                    lines.Add(cleaned);
+            }
+
+            return lines.ToArray();
         }
 
         public static async Task<string> GetRepoUrlAsync(string workingDir, CancellationToken token = default)
@@ -1318,38 +1401,47 @@ namespace SVN.Core
             {
                 try
                 {
-                    var doc = XDocument.Parse(output);
+                    var settings = new System.Xml.XmlReaderSettings
+                    {
+                        DtdProcessing = System.Xml.DtdProcessing.Prohibit,
+                        XmlResolver = null
+                    };
+
+                    using var sr = new StringReader(output);
+                    using var xr = System.Xml.XmlReader.Create(sr, settings);
+                    var doc = XDocument.Load(xr, LoadOptions.None);
                     var urlElement = doc.Descendants("url").FirstOrDefault();
                     if (urlElement != null)
-                    {
                         return urlElement.Value.Trim();
-                    }
                 }
                 catch (Exception ex)
                 {
-                    SVNLogBridge.LogErrorToOutput($"[SVN] Failed to parse XML from svn info. Falling back. Error: {ex.Message}");
+                    if (!SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogErrorToOutput($"[SVN] Failed to parse XML from svn info. Falling back. Error: {ex.Message}");
                 }
             }
 
-            string errorMsg = "Failed to retrieve repository URL. Is this a valid SVN working copy?";
-            SVNLogBridge.LogError(errorMsg);
+            const string errorMsg = "Failed to retrieve repository URL. Is this a valid SVN working copy?";
+            if (!SVNLogBridge.IsShuttingDown)
+                SVNLogBridge.LogError(errorMsg);
             throw new Exception(errorMsg);
         }
 
         public static string CleanSvnPath(string path)
         {
-            if (string.IsNullOrEmpty(path)) return "";
+            if (string.IsNullOrEmpty(path))
+                return string.Empty;
 
             var sb = new StringBuilder(path.Length);
-            foreach (char c in path)
+            for (int i = 0; i < path.Length; i++)
             {
+                char c = path[i];
                 if (!char.IsControl(c))
-                    sb.Append(c);
+                    sb.Append(c == '\\' ? '/' : c);
             }
 
-            string p = sb.ToString().Replace('\\', '/').Trim(' ', '"', '/');
-
-            if (p.StartsWith("./"))
+            string p = sb.ToString().Trim(' ', '"', '/');
+            if (p.StartsWith("./", StringComparison.Ordinal))
                 p = p.Substring(2);
 
             return p;
@@ -1365,10 +1457,15 @@ namespace SVN.Core
         {
             if (string.IsNullOrEmpty(path)) return string.Empty;
 
-            return new string(path
-                .Where(c => !char.IsControl(c) && c != '\u00A0' && c != '\u200B')
-                .ToArray())
-                .Trim();
+            var sb = new StringBuilder(path.Length);
+            for (int i = 0; i < path.Length; i++)
+            {
+                char c = path[i];
+                if (!char.IsControl(c) && c != '\u00A0' && c != '\u200B')
+                    sb.Append(c);
+            }
+
+            return sb.ToString().Trim();
         }
 
         public static string SanitizeSvnPath(string path)
@@ -1376,35 +1473,35 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(path))
                 return string.Empty;
 
-            path = new string(path
-                .Where(c => !char.IsControl(c) && c != '\u00A0')
-                .ToArray());
-
-            path = path.Replace('\\', '/').Trim();
-
-            if (path.Length == 0) return string.Empty;
-
-            bool looksLikeUrl = path.IndexOf("://", StringComparison.Ordinal) > 0;
-
-            if (!looksLikeUrl)
+            var sb = new StringBuilder(path.Length);
+            for (int i = 0; i < path.Length; i++)
             {
-                return path.TrimStart('/');
+                char c = path[i];
+                if (!char.IsControl(c) && c != '\u00A0')
+                    sb.Append(c == '\\' ? '/' : c);
             }
 
-            string[] markers = { "/trunk/", "/branches/", "/tags/" };
+            string cleaned = sb.ToString().Trim();
+            if (cleaned.Length == 0)
+                return string.Empty;
 
+            bool looksLikeUrl = cleaned.IndexOf("://", StringComparison.Ordinal) > 0;
+            if (!looksLikeUrl)
+                return cleaned.TrimStart('/');
+
+            string[] markers = { "/trunk/", "/branches/", "/tags/" };
             int cut = int.MaxValue;
-            foreach (var marker in markers)
+            for (int i = 0; i < markers.Length; i++)
             {
-                int idx = path.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+                int idx = cleaned.IndexOf(markers[i], StringComparison.OrdinalIgnoreCase);
                 if (idx >= 0 && idx < cut)
                     cut = idx;
             }
 
             if (cut != int.MaxValue)
-                return path.Substring(cut + 1);
+                return cleaned.Substring(cut + 1);
 
-            return path.TrimStart('/');
+            return cleaned.TrimStart('/');
         }
 
         #endregion
@@ -1456,22 +1553,27 @@ namespace SVN.Core
 
         private static void InvokeOnOperationError(string message)
         {
+            if (SVNLogBridge.IsShuttingDown) return;
             var handlers = OnOperationError?.GetInvocationList();
             if (handlers == null) return;
             foreach (var h in handlers)
             {
                 try { ((Action<string>)h).Invoke(message); }
-                catch (Exception ex) { SVNLogBridge.LogErrorToOutput($"[SVN] OnOperationError handler error: {ex.Message}"); }
+                catch (Exception ex)
+                {
+                    if (!SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogErrorToOutput($"[SVN] OnOperationError handler error: {ex.Message}");
+                }
             }
         }
 
         private static async Task<(int exitCode, string error)> ExecuteRawProcessToFileAsync(
-            List<string> args, string workingDir, string destFilePath, CancellationToken token)
+    List<string> args, string workingDir, string destFilePath, CancellationToken token)
         {
             var psi = new ProcessStartInfo
             {
                 FileName = "svn",
-                WorkingDirectory = Path.GetFullPath((workingDir ?? "").Trim()),
+                WorkingDirectory = Path.GetFullPath((workingDir ?? string.Empty).Trim()),
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
@@ -1485,19 +1587,32 @@ namespace SVN.Core
 
             var stderrTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var stderrSb = new StringBuilder();
+            var stderrLock = new object();
+            int stderrClosed = 0;
 
-            process.ErrorDataReceived += (s, e) =>
+            DataReceivedEventHandler errorHandler = (s, e) =>
             {
-                if (e.Data == null) { stderrTcs.TrySetResult(true); return; }
+                if (e.Data == null)
+                {
+                    if (Interlocked.Exchange(ref stderrClosed, 1) == 0)
+                        stderrTcs.TrySetResult(true);
+                    return;
+                }
 
                 if (IsSshBannerNoise(e.Data)) return;
 
-                stderrSb.AppendLine(e.Data);
+                lock (stderrLock)
+                {
+                    stderrSb.AppendLine(e.Data);
+                }
             };
+
+            process.ErrorDataReceived += errorHandler;
 
             try
             {
-                if (!process.Start()) throw new Exception("Failed to start SVN process.");
+                if (!process.Start())
+                    throw new Exception("Failed to start SVN process.");
 
                 process.BeginErrorReadLine();
 
@@ -1506,6 +1621,10 @@ namespace SVN.Core
                     try { SvnProcessTracker.Kill(process); } catch { }
                 });
 
+                string destDir = Path.GetDirectoryName(destFilePath);
+                if (!string.IsNullOrEmpty(destDir))
+                    Directory.CreateDirectory(destDir);
+
                 using (var fs = new FileStream(destFilePath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
                 {
                     await process.StandardOutput.BaseStream.CopyToAsync(fs, 81920, token).ConfigureAwait(false);
@@ -1513,47 +1632,57 @@ namespace SVN.Core
                 }
 
                 await WaitForExitAsync(process, token).ConfigureAwait(false);
-                await stderrTcs.Task.ConfigureAwait(false);
 
-                return (process.ExitCode, stderrSb.ToString());
+                using var stderrTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, stderrTimeout.Token);
+                try
+                {
+                    await Task.WhenAny(stderrTcs.Task, Task.Delay(Timeout.Infinite, linked.Token)).ConfigureAwait(false);
+                }
+                catch { }
+
+                string stderr;
+                lock (stderrLock) stderr = stderrSb.ToString();
+
+                return (process.ExitCode, stderr);
             }
             catch (OperationCanceledException)
             {
-                SvnProcessTracker.Kill(process);
+                try { SvnProcessTracker.Kill(process); } catch { }
                 throw;
             }
             finally
             {
+                process.ErrorDataReceived -= errorHandler;
                 try { SvnProcessTracker.Unregister(process); } catch { }
             }
         }
 
-        private static Action<string> CreateSynchronizedCallback(
-    Action<string> callback)
+        private static Action<string> CreateSynchronizedCallback(Action<string> callback)
         {
             if (callback == null)
                 return null;
 
             SynchronizationContext context = SynchronizationContext.Current;
             int callerThreadId = Thread.CurrentThread.ManagedThreadId;
-
-            var callbackLock = new object();
+            var gate = new SemaphoreSlim(1, 1);
 
             return message =>
             {
-                lock (callbackLock)
+                gate.Wait();
+                try
                 {
-                    if (context == null ||
-                        Thread.CurrentThread.ManagedThreadId == callerThreadId)
+                    if (context == null || Thread.CurrentThread.ManagedThreadId == callerThreadId)
                     {
                         callback(message);
                         return;
                     }
 
-                    context.Send(_ =>
-                    {
-                        callback(message);
-                    }, null);
+                    context.Send(_ => callback(message), null);
+                }
+                finally
+                {
+                    gate.Release();
                 }
             };
         }
@@ -1561,6 +1690,7 @@ namespace SVN.Core
         #endregion
 
 #if UNITY_EDITOR
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         public static void ResetStaticState()
         {
             lock (_infoCacheLock)
@@ -1574,7 +1704,8 @@ namespace SVN.Core
                 if (_processingState)
                 {
                     _processingState = false;
-                    InvokeProcessingStateChanged(false);
+                    if (!SVNLogBridge.IsShuttingDown)
+                        InvokeProcessingStateChanged(false);
                 }
             }
 

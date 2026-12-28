@@ -16,33 +16,53 @@ namespace SVN.Core
         public static bool IsServerPath(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return false;
-            if (path[0] == '/') return true;
-            foreach (string prefix in SvnUrlPrefixes)
+
+            string trimmed = path.Trim();
+            if (trimmed.Length == 0) return false;
+            if (trimmed[0] == '/') return true;
+
+            for (int i = 0; i < SvnUrlPrefixes.Length; i++)
             {
-                if (path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                if (trimmed.StartsWith(SvnUrlPrefixes[i], StringComparison.OrdinalIgnoreCase))
                     return true;
             }
+
             return false;
         }
 
         public static bool TryGetRelativePath(string root, string input, out string safeRelative)
         {
             safeRelative = null;
-            if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(input)) return false;
+            if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(input))
+                return false;
+
             try
             {
-                string fullRoot = Path.GetFullPath(root).Replace('\\', '/').TrimEnd('/');
-                string fullInput = Path.GetFullPath(Path.Combine(fullRoot, input)).Replace('\\', '/');
+                string fullRoot = NormalizeDirectoryPath(Path.GetFullPath(root.Trim()));
+                if (fullRoot.Length == 0)
+                    return false;
+
+                string combined = Path.IsPathRooted(input.Trim())
+                    ? input.Trim()
+                    : Path.Combine(fullRoot, input.Trim());
+
+                string fullInput = NormalizeDirectoryPath(Path.GetFullPath(combined));
+                if (fullInput.Length == 0)
+                    return false;
 
                 if (fullInput.Equals(fullRoot, StringComparison.OrdinalIgnoreCase))
                 {
-                    safeRelative = "";
+                    safeRelative = string.Empty;
                     return true;
                 }
 
-                if (fullInput.StartsWith(fullRoot + "/", StringComparison.OrdinalIgnoreCase))
+                string prefix = fullRoot.EndsWith("/", StringComparison.Ordinal)
+                    ? fullRoot
+                    : fullRoot + "/";
+
+                if (fullInput.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 {
-                    safeRelative = fullInput.Substring(fullRoot.Length + 1);
+                    safeRelative = fullInput.Substring(prefix.Length);
                     return true;
                 }
 
@@ -62,27 +82,34 @@ namespace SVN.Core
 
         public static bool TryStartProcess(ProcessStartInfo psi, Action<Exception> onError = null)
         {
+            if (psi == null) return false;
+
             try
             {
-                using var process = Process.Start(psi);
+                using Process process = Process.Start(psi);
                 return process != null;
             }
             catch (Exception ex)
             {
-                onError?.Invoke(ex);
+                InvokeErrorCallback(onError, ex);
                 return false;
             }
         }
 
         public static Process TryStartProcessTracked(ProcessStartInfo psi, Action<Exception> onError = null)
         {
+            if (psi == null) return null;
+
             try
             {
-                return Process.Start(psi);
+                Process process = Process.Start(psi);
+                if (process != null)
+                    SvnProcessTracker.Register(process);
+                return process;
             }
             catch (Exception ex)
             {
-                onError?.Invoke(ex);
+                InvokeErrorCallback(onError, ex);
                 return null;
             }
         }
@@ -90,17 +117,49 @@ namespace SVN.Core
         public static void CancelAndDisposeLater(CancellationTokenSource cts)
         {
             if (cts == null) return;
-            try { cts.Cancel(); } catch { }
-            _ = Task.Delay(1000).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
+
+            try
+            {
+                if (!cts.IsCancellationRequested)
+                    cts.Cancel();
+            }
+            catch { }
+
+            if (SVNLogBridge.IsShuttingDown)
+            {
+                try { cts.Dispose(); } catch { }
+                return;
+            }
+
+            _ = DisposeAfterDelayAsync(cts);
+        }
+
+        private static async Task DisposeAfterDelayAsync(CancellationTokenSource cts)
+        {
+            try
+            {
+                await Task.Delay(1000).ConfigureAwait(false);
+            }
+            catch { }
+            finally
+            {
+                try { cts.Dispose(); } catch { }
+            }
         }
 
         public static void CleanupOldFiles(string folder, string searchPattern, TimeSpan maxAge)
         {
+            if (string.IsNullOrWhiteSpace(folder) || maxAge <= TimeSpan.Zero)
+                return;
+
+            string pattern = string.IsNullOrWhiteSpace(searchPattern) ? "*" : searchPattern;
+
             try
             {
-                if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) return;
+                if (!Directory.Exists(folder)) return;
+
                 DateTime threshold = DateTime.UtcNow - maxAge;
-                foreach (string file in Directory.EnumerateFiles(folder, searchPattern))
+                foreach (string file in Directory.EnumerateFiles(folder, pattern))
                 {
                     try
                     {
@@ -117,6 +176,24 @@ namespace SVN.Core
                 }
             }
             catch { }
+        }
+
+        private static string NormalizeDirectoryPath(string path)
+        {
+            string normalized = path.Replace('\\', '/');
+            while (normalized.Contains("//"))
+                normalized = normalized.Replace("//", "/");
+
+            if (normalized.Length > 1)
+                normalized = normalized.TrimEnd('/');
+
+            return normalized;
+        }
+
+        private static void InvokeErrorCallback(Action<Exception> onError, Exception ex)
+        {
+            if (onError == null || SVNLogBridge.IsShuttingDown) return;
+            try { onError(ex); } catch { }
         }
     }
 }

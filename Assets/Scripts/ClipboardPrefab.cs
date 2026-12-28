@@ -1,53 +1,63 @@
-using UnityEngine;
-using TMPro;
+using System;
 using System.Text;
 using System.Text.RegularExpressions;
-using System;
-using SVN.Core;
+using TMPro;
+using UnityEngine;
 
-public class ClipboardPrefab : MonoBehaviour
+namespace SVN.Core
 {
-    [Header("References")]
-    public TextMeshProUGUI summaryText;
-    public Transform scrollContent;
-
-    // === FIX K1: whitelist tagów TMP — goły '<.*?>' zjadał legalne znaki < >
-    // w treści (np. 'a < b' w komunikatach commitów).
-    private static readonly Regex RichTextTagRegex = new Regex(
-        @"</?(color|size|b|i|u|s|mark|noparse|mspace|sprite|sub|sup|br|pos|font|style|a|link|width|page|indent|line-height)(\s[^>]*)?/?>",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-    // UWAGA: GUIUtility.systemCopyBuffer wymaga main thread — klasa wołana
-    // wyłącznie z przycisków UI (gwarancja main). Nie wołać z modułów async.
-    public void Button_CopyEverythingToClipboard()
+    public class ClipboardPrefab : MonoBehaviour
     {
-        if (scrollContent == null)
+        [Header("References")]
+        [SerializeField] private TextMeshProUGUI summaryText;
+        [SerializeField] private Transform scrollContent;
+
+        // Whitelist tagów TMP — goły '<.*?>' zjadał legalne znaki < >
+        // w treści (np. 'a < b' w komunikatach commitów).
+        private static readonly Regex RichTextTagRegex = new Regex(
+            @"</?(color|size|b|i|u|s|mark|noparse|mspace|sprite|sub|sup|br|pos|font|style|a|link|width|page|indent|line-height)(\s[^>]*)?/?>",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(250));
+
+        // UWAGA: GUIUtility.systemCopyBuffer wymaga main thread — klasa wołana
+        // wyłącznie z przycisków UI (gwarancja main). Nie wołać z modułów async.
+        public void Button_CopyEverythingToClipboard()
         {
-            SVNLogBridge.LogError("Clipboard: 'Scroll Content' is not assigned!");
-            return;
-        }
+            if (SVNLogBridge.IsShuttingDown) return;
 
-        StringBuilder sb = new StringBuilder();
-
-        if (summaryText != null && !string.IsNullOrEmpty(summaryText.text))
-        {
-            string cleanSummary = RichTextTagRegex.Replace(summaryText.text, string.Empty).Trim();
-            sb.AppendLine("=== SUMMARY ===");
-            sb.AppendLine(cleanSummary);
-            sb.AppendLine("---------------------------");
-        }
-
-        SVNFileItem[] fileItems = scrollContent.GetComponentsInChildren<SVNFileItem>(true);
-        int fileCount = 0;
-
-        if (fileItems.Length > 0)
-        {
-            foreach (var item in fileItems)
+            if (scrollContent == null)
             {
-                TextMeshProUGUI tmp = item.GetComponentInChildren<TextMeshProUGUI>();
-                if (tmp != null)
+                LogErrorSafe("Clipboard: 'Scroll Content' is not assigned!");
+                return;
+            }
+
+            StringBuilder sb = new StringBuilder();
+
+            if (summaryText != null && !string.IsNullOrWhiteSpace(summaryText.text))
+            {
+                string cleanSummary = CleanRichText(summaryText.text);
+                if (!string.IsNullOrEmpty(cleanSummary))
                 {
-                    string cleanLine = RichTextTagRegex.Replace(tmp.text, string.Empty).Trim();
+                    sb.AppendLine("=== SUMMARY ===");
+                    sb.AppendLine(cleanSummary);
+                    sb.AppendLine("---------------------------");
+                }
+            }
+
+            int fileCount = 0;
+            SVNFileItem[] fileItems = scrollContent.GetComponentsInChildren<SVNFileItem>(true);
+
+            if (fileItems.Length > 0)
+            {
+                for (int i = 0; i < fileItems.Length; i++)
+                {
+                    SVNFileItem item = fileItems[i];
+                    if (item == null) continue;
+
+                    TextMeshProUGUI tmp = item.GetComponentInChildren<TextMeshProUGUI>(true);
+                    if (tmp == null || tmp == summaryText) continue;
+
+                    string cleanLine = CleanRichText(tmp.text);
                     if (!string.IsNullOrEmpty(cleanLine))
                     {
                         sb.AppendLine(cleanLine);
@@ -55,29 +65,70 @@ public class ClipboardPrefab : MonoBehaviour
                     }
                 }
             }
-        }
-        else
-        {
-            TextMeshProUGUI[] allTexts = scrollContent.GetComponentsInChildren<TextMeshProUGUI>(true);
-            foreach (var tmp in allTexts)
+            else
             {
-                if (tmp == summaryText) continue;
-
-                string cleanLine = RichTextTagRegex.Replace(tmp.text, string.Empty).Trim();
-                if (!string.IsNullOrEmpty(cleanLine))
+                TextMeshProUGUI[] allTexts = scrollContent.GetComponentsInChildren<TextMeshProUGUI>(true);
+                for (int i = 0; i < allTexts.Length; i++)
                 {
-                    sb.AppendLine(cleanLine);
-                    fileCount++;
+                    TextMeshProUGUI tmp = allTexts[i];
+                    if (tmp == null || tmp == summaryText) continue;
+
+                    string cleanLine = CleanRichText(tmp.text);
+                    if (!string.IsNullOrEmpty(cleanLine))
+                    {
+                        sb.AppendLine(cleanLine);
+                        fileCount++;
+                    }
                 }
             }
+
+            string finalResult = sb.ToString().Trim();
+            if (string.IsNullOrEmpty(finalResult)) return;
+
+            GUIUtility.systemCopyBuffer = finalResult;
+            LogLineSafe($"<color=green><b>SUCCESS!</b></color> Copied {fileCount} files to clipboard.");
         }
 
-        string finalResult = sb.ToString().Trim();
-
-        if (!string.IsNullOrEmpty(finalResult))
+        private static string CleanRichText(string input)
         {
-            GUIUtility.systemCopyBuffer = finalResult;
-            SVNLogBridge.LogLine($"<color=green><b>SUCCESS!</b></color> Copied {fileCount} files to clipboard.");
+            if (string.IsNullOrWhiteSpace(input)) return string.Empty;
+
+            string stripped;
+            try
+            {
+                stripped = RichTextTagRegex.Replace(input, string.Empty);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                stripped = input;
+            }
+
+            return DecodeEntities(stripped).Trim();
+        }
+
+        private static string DecodeEntities(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.IndexOf('&') < 0)
+                return text;
+
+            return text
+                .Replace("&lt;", "<")
+                .Replace("&gt;", ">")
+                .Replace("&amp;", "&")
+                .Replace("&quot;", "\"")
+                .Replace("&#39;", "'");
+        }
+
+        private static void LogLineSafe(string message)
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
+            try { SVNLogBridge.LogLine(message); } catch { }
+        }
+
+        private static void LogErrorSafe(string message)
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
+            try { SVNLogBridge.LogError(message); } catch { }
         }
     }
 }

@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
 using System.Xml.Linq;
 using TMPro;
 using UnityEngine;
@@ -16,19 +17,45 @@ namespace SVN.Core
 {
     public class SVNBlame : SVNBase, IDisposable
     {
+        private const int MaxReportBaseNameLength = 40;
+
+        private static readonly Regex TextBlameLineRegex = new Regex(
+            @"^\s*\d+\s+\S+\s*(.*)$",
+            RegexOptions.Compiled,
+            TimeSpan.FromSeconds(1));
+
+        private readonly object _reportLock = new object();
+
         private CancellationTokenSource _cts;
         private int _disposed;
         private string _lastReportPath = "";
         private string _lastTargetPath = "";
         private string _persistentDataPath = "";
 
-        public string LastReportPath => _lastReportPath;
-        public string LastTargetPath => _lastTargetPath;
+        public string LastReportPath
+        {
+            get
+            {
+                lock (_reportLock)
+                    return _lastReportPath;
+            }
+        }
+
+        public string LastTargetPath
+        {
+            get
+            {
+                lock (_reportLock)
+                    return _lastTargetPath;
+            }
+        }
 
         public SVNBlame(SVNUI ui, SVNManager manager) : base(ui, manager)
         {
             _persistentDataPath = GetSafePersistentDataPath();
         }
+
+        private bool IsInactive() => Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown;
 
         private string ResolveBlameReportDirectory()
         {
@@ -61,6 +88,12 @@ namespace SVN.Core
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
             SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _cts, null));
+
+            lock (_reportLock)
+            {
+                _lastReportPath = string.Empty;
+                _lastTargetPath = string.Empty;
+            }
         }
 
         public void Cancel()
@@ -71,32 +104,48 @@ namespace SVN.Core
 
         private bool TryEnterProcessing()
         {
-            if (Volatile.Read(ref _disposed) == 1) return false;
+            if (IsInactive()) return false;
             return TryStart();
         }
 
         private void ExitProcessing() => End();
 
-        private void PostLog(string msg) => PostToMainThread(() => LogBoth(msg));
+        private void PostLog(string msg)
+        {
+            if (IsInactive()) return;
+            PostToMainThread(() => LogBoth(msg));
+        }
 
-        private void SafeFireAndForget(Func<Task> operation) => _ = FireAndForget(operation);
+        private void SafeFireAndForget(Func<Task> operation)
+        {
+            if (operation == null || IsInactive()) return;
+            _ = FireAndForget(operation);
+        }
 
         private async Task FireAndForget(Func<Task> operation)
         {
             try { await operation().ConfigureAwait(false); }
             catch (OperationCanceledException) { }
-            catch (Exception ex) { PostLog($"<color=#FFAA00>Unhandled:</color> {EscapeRichText(ex.Message)}"); }
+            catch (Exception ex)
+            {
+                if (!IsInactive())
+                    PostLog($"<color=#FFAA00>Unhandled:</color> {EscapeRichText(ex.Message)}");
+            }
         }
 
         private void LogBoth(string msg)
         {
+            if (SVNLogBridge.IsShuttingDown) return;
             SVNLogBridge.LogLine(msg);
         }
 
         private void ClearBlamePanel()
         {
+            if (IsInactive()) return;
+
             PostToMainThread(() =>
             {
+                if (IsInactive()) return;
                 try
                 {
                     if (svnUI?.BlameConsoleText != null)
@@ -121,6 +170,8 @@ namespace SVN.Core
 
         public void ExecuteBlame()
         {
+            if (IsInactive()) return;
+
             string relativePath = svnUI?.BlameTargetFileInput?.text?.Trim();
             string uiTextEditorPath = svnUI?.SettingsMergeToolPathInput?.text;
             SafeFireAndForget(() => RunBlameAsync(relativePath, new BlameOptions
@@ -151,7 +202,13 @@ namespace SVN.Core
 
         public void OpenLastReport()
         {
-            if (string.IsNullOrWhiteSpace(_lastReportPath) || !File.Exists(_lastReportPath))
+            if (IsInactive()) return;
+
+            string reportPath;
+            lock (_reportLock)
+                reportPath = _lastReportPath;
+
+            if (string.IsNullOrWhiteSpace(reportPath) || !File.Exists(reportPath))
             {
                 PostLog("<color=#FFAA00>[Blame]</color> No saved report available yet.");
                 return;
@@ -159,12 +216,16 @@ namespace SVN.Core
 
             string editor = ResolveTextEditorPath(svnUI?.SettingsMergeToolPathInput?.text);
             var psi = !string.IsNullOrEmpty(editor) && File.Exists(editor)
-                ? new ProcessStartInfo(editor, $"\"{_lastReportPath}\"") { UseShellExecute = true }
-                : new ProcessStartInfo(_lastReportPath) { UseShellExecute = true };
+                ? new ProcessStartInfo(editor, $"\"{reportPath}\"") { UseShellExecute = true }
+                : new ProcessStartInfo(reportPath) { UseShellExecute = true };
 
-            PostToMainThread(() => SVNShared.TryStartProcess(
-                psi,
-                ex => LogBoth($"<color=#FFAA00>[Blame] Failed to open report:</color> {EscapeRichText(ex.Message)}")));
+            PostToMainThread(() =>
+            {
+                if (IsInactive()) return;
+                SVNShared.TryStartProcess(
+                    psi,
+                    ex => LogBoth($"<color=#FFAA00>[Blame] Failed to open report:</color> {EscapeRichText(ex.Message)}"));
+            });
         }
 
         private sealed class BlameOptions
@@ -182,6 +243,8 @@ namespace SVN.Core
 
         private async Task RunBlameAsync(string relativePath, BlameOptions options, CancellationToken externalToken = default)
         {
+            if (IsInactive()) return;
+
             if (!TryEnterProcessing())
             {
                 PostLog("<color=yellow>Blame already in progress – cancelling it. Try again in a moment.</color>");
@@ -192,7 +255,10 @@ namespace SVN.Core
             CancellationTokenSource cts = externalToken.CanBeCanceled
                 ? CancellationTokenSource.CreateLinkedTokenSource(externalToken)
                 : new CancellationTokenSource();
-            Interlocked.Exchange(ref _cts, cts);
+
+            CancellationTokenSource previousCts = Interlocked.Exchange(ref _cts, cts);
+            if (previousCts != null && !ReferenceEquals(previousCts, cts))
+                SVNShared.CancelAndDisposeLater(previousCts);
 
             try
             {
@@ -227,8 +293,10 @@ namespace SVN.Core
 
                 ClearBlamePanel();
 
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
-                await ShowBlameInternal(relativePath, isServer, options, cts.Token).ConfigureAwait(false);
+                if (svnManager != null)
+                    await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+
+                await ShowBlameInternal(relativePath, isServer, options ?? new BlameOptions(), cts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -248,8 +316,10 @@ namespace SVN.Core
 
         private async Task ShowBlameInternal(string safePath, bool isServer, BlameOptions options, CancellationToken token)
         {
-            string workDir = svnManager.WorkingDir;
-            string fullLocalPath = isServer ? "" : Path.GetFullPath(Path.Combine(workDir, safePath));
+            string workDir = svnManager?.WorkingDir;
+            string fullLocalPath = (!isServer && !string.IsNullOrWhiteSpace(workDir))
+                ? Path.GetFullPath(Path.Combine(workDir, safePath))
+                : "";
 
             string svnTarget;
             if (isServer)
@@ -260,13 +330,14 @@ namespace SVN.Core
                 }
                 else
                 {
-                    string repoUrl = svnManager.RepositoryUrl?.TrimEnd('/');
+                    string repoUrl = svnManager?.RepositoryUrl?.TrimEnd('/');
                     if (string.IsNullOrEmpty(repoUrl))
                     {
                         PostLog("<color=#FFAA00>Error:</color> Cannot blame server path, Repository URL is empty.");
                         return;
                     }
-                    svnTarget = repoUrl + safePath;
+                    string normalizedRel = safePath.StartsWith("/", StringComparison.Ordinal) ? safePath : "/" + safePath;
+                    svnTarget = repoUrl + normalizedRel;
                 }
             }
             else
@@ -276,19 +347,21 @@ namespace SVN.Core
 
             string revArg = string.IsNullOrWhiteSpace(options.Revision)
                 ? ""
-                : $"-r {SVNShared.EscapeSvnArg(options.Revision)} ";
+                : $"-r {FormatSvnArg(options.Revision)} ";
             string revLabel = string.IsNullOrWhiteSpace(options.Revision)
                 ? ""
                 : $" (r{EscapeRichText(options.Revision)})";
 
             PostLog($"Fetching Annotations{revLabel} for: <color=green>{EscapeRichText(safePath)}</color>...");
 
+            string targetArg = FormatSvnArg(svnTarget);
+
             // ===== KROK 1: XML blame → metadane (rev + author) =====
             string xmlRaw;
             try
             {
                 xmlRaw = await SvnRunner.RunAsync(
-                    $"blame --xml {revArg}\"{SVNShared.EscapeSvnArg(svnTarget)}\"",
+                    $"blame --xml {revArg}{targetArg}",
                     workDir, false, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { throw; }
@@ -305,7 +378,8 @@ namespace SVN.Core
             }
 
             string xmlTrimmed = xmlRaw.TrimStart();
-            if (xmlTrimmed.StartsWith("svn: E") || xmlTrimmed.StartsWith("svn: W"))
+            if (xmlTrimmed.StartsWith("svn: E", StringComparison.Ordinal) ||
+                xmlTrimmed.StartsWith("svn: W", StringComparison.Ordinal))
             {
                 PostLog($"<color=#FF4444>SVN Error:</color> {EscapeRichText(xmlRaw.Trim())}");
                 return;
@@ -317,7 +391,7 @@ namespace SVN.Core
                 int xmlStart = xmlRaw.IndexOf("<?xml", StringComparison.OrdinalIgnoreCase);
                 if (xmlStart < 0) xmlStart = xmlRaw.IndexOf("<blame", StringComparison.OrdinalIgnoreCase);
                 string xmlOnly = xmlStart > 0 ? xmlRaw.Substring(xmlStart) : xmlRaw;
-                doc = XDocument.Parse(xmlOnly);
+                doc = ParseXmlSafe(xmlOnly);
             }
             catch (Exception ex)
             {
@@ -418,7 +492,7 @@ namespace SVN.Core
                     try
                     {
                         textRaw = await SvnRunner.RunAsync(
-                            $"blame {revArg}\"{SVNShared.EscapeSvnArg(svnTarget)}\"",
+                            $"blame {revArg}{targetArg}",
                             workDir, false, token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) { throw; }
@@ -437,7 +511,7 @@ namespace SVN.Core
                     PostLog($"<color=#FFAA00>[Blame] Line count mismatch: XML={xmlEntries.Count}, content={contents.Count}.</color>");
                 }
 
-                var finalEntries = new List<(int LineNum, string Rev, string Author, string Content)>();
+                var finalEntries = new List<(int LineNum, string Rev, string Author, string Content)>(xmlEntries.Count);
                 foreach (var e in xmlEntries)
                 {
                     int idx = e.LineNum - 1;
@@ -449,7 +523,7 @@ namespace SVN.Core
                 return;
             }
 
-            var result = new List<(int LineNum, string Rev, string Author, string Content)>();
+            var result = new List<(int LineNum, string Rev, string Author, string Content)>(xmlEntries.Count);
             for (int i = 0; i < xmlEntries.Count; i++)
             {
                 result.Add((xmlEntries[i].LineNum, xmlEntries[i].Rev, xmlEntries[i].Author, contents[i]));
@@ -458,16 +532,41 @@ namespace SVN.Core
             await BuildReportAsync(result, safePath, isServer, svnTarget, fullLocalPath, options, token).ConfigureAwait(false);
         }
 
+        private static string FormatSvnArg(string value)
+        {
+            string escaped = SVNShared.EscapeSvnArg(value) ?? string.Empty;
+            if (escaped.Length >= 2 && escaped[0] == '"' && escaped[escaped.Length - 1] == '"')
+                return escaped;
+            return $"\"{escaped}\"";
+        }
+
+        private static XDocument ParseXmlSafe(string xml)
+        {
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null
+            };
+
+            using var sr = new StringReader(xml);
+            using var reader = XmlReader.Create(sr, settings);
+            return XDocument.Load(reader, LoadOptions.None);
+        }
+
         // ===================================================================
         //  Helper: pojedynczy plik — status SVN (short form)
         // ===================================================================
         private async Task<string> GetFileWcStatusAsync(string safePath, CancellationToken token)
         {
+            string workDir = svnManager?.WorkingDir;
+            if (string.IsNullOrWhiteSpace(workDir))
+                return "?";
+
             try
             {
                 string statusRaw = await SvnRunner.RunAsync(
-                    $"status --xml \"{SVNShared.EscapeSvnArg(safePath)}\"",
-                    svnManager.WorkingDir, false, token).ConfigureAwait(false);
+                    $"status --xml {FormatSvnArg(safePath)}",
+                    workDir, false, token).ConfigureAwait(false);
 
                 if (string.IsNullOrWhiteSpace(statusRaw))
                     return "?";
@@ -476,7 +575,7 @@ namespace SVN.Core
                 if (xmlStart < 0) xmlStart = statusRaw.IndexOf("<status", StringComparison.OrdinalIgnoreCase);
                 string xmlOnly = xmlStart > 0 ? statusRaw.Substring(xmlStart) : statusRaw;
 
-                var statusDoc = XDocument.Parse(xmlOnly);
+                var statusDoc = ParseXmlSafe(xmlOnly);
                 var wcStatus = statusDoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "wc-status");
                 string item = wcStatus?.Attribute("item")?.Value ?? "?";
 
@@ -499,9 +598,9 @@ namespace SVN.Core
         }
 
         private async Task BuildReportAsync(
-    List<(int LineNum, string Rev, string Author, string Content)> entries,
-    string safePath, bool isServer, string svnTarget, string fullLocalPath,
-    BlameOptions options, CancellationToken token)
+            List<(int LineNum, string Rev, string Author, string Content)> entries,
+            string safePath, bool isServer, string svnTarget, string fullLocalPath,
+            BlameOptions options, CancellationToken token)
         {
             if (entries == null || entries.Count == 0)
             {
@@ -565,12 +664,21 @@ namespace SVN.Core
             string reportPath = "";
             try
             {
-                reportPath = Path.GetFullPath(Path.Combine(cacheFolder,
-                    $"Blame_{Path.GetFileNameWithoutExtension(safePath)}_{Guid.NewGuid().ToString("N").Substring(0, 8)}.txt"));
+                string safeBaseName = SanitizeReportBaseName(Path.GetFileNameWithoutExtension(safePath));
+                string suffix = Guid.NewGuid().ToString("N").Substring(0, 8);
+                reportPath = Path.GetFullPath(Path.Combine(cacheFolder, $"Blame_{safeBaseName}_{suffix}.txt"));
+
                 await File.WriteAllTextAsync(reportPath, plainReport.ToString(), new UTF8Encoding(false), token).ConfigureAwait(false);
                 SVNShared.CleanupOldFiles(cacheFolder, "Blame_*.txt", TimeSpan.FromHours(24));
-                _lastReportPath = reportPath;
-                _lastTargetPath = safePath;
+
+                lock (_reportLock)
+                {
+                    if (!IsInactive())
+                    {
+                        _lastReportPath = reportPath;
+                        _lastTargetPath = safePath;
+                    }
+                }
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
@@ -587,6 +695,7 @@ namespace SVN.Core
 
             PostToMainThread(() =>
             {
+                if (IsInactive()) return;
                 SetBlameReport(finalReport, forceMain);
 
                 SVNLogBridge.LogLine(
@@ -605,6 +714,7 @@ namespace SVN.Core
 
                 PostToMainThread(() =>
                 {
+                    if (IsInactive()) return;
                     if (SVNShared.TryStartProcess(new ProcessStartInfo
                     {
                         FileName = tool,
@@ -629,6 +739,7 @@ namespace SVN.Core
                     string fileToOpen = reportPath;
                     PostToMainThread(() =>
                     {
+                        if (IsInactive()) return;
                         if (!SVNShared.TryStartProcess(new ProcessStartInfo
                         {
                             FileName = editor,
@@ -644,11 +755,33 @@ namespace SVN.Core
                 else if (options.AllowDefaultOpen)
                 {
                     string fileToOpen = reportPath;
-                    PostToMainThread(() => SVNShared.TryStartProcess(
-                        new ProcessStartInfo { FileName = fileToOpen, UseShellExecute = true },
-                        ex => LogBoth($"<color=#FFAA00>[Blame] Failed to open report:</color> {EscapeRichText(ex.Message)}")));
+                    PostToMainThread(() =>
+                    {
+                        if (IsInactive()) return;
+                        SVNShared.TryStartProcess(
+                            new ProcessStartInfo { FileName = fileToOpen, UseShellExecute = true },
+                            ex => LogBoth($"<color=#FFAA00>[Blame] Failed to open report:</color> {EscapeRichText(ex.Message)}"));
+                    });
                 }
             }
+        }
+
+        private static string SanitizeReportBaseName(string rawName)
+        {
+            if (string.IsNullOrWhiteSpace(rawName))
+                return "File";
+
+            char[] invalid = Path.GetInvalidFileNameChars();
+            var sb = new StringBuilder(Math.Min(rawName.Length, MaxReportBaseNameLength));
+
+            for (int i = 0; i < rawName.Length && sb.Length < MaxReportBaseNameLength; i++)
+            {
+                char ch = rawName[i];
+                sb.Append(Array.IndexOf(invalid, ch) >= 0 ? '_' : ch);
+            }
+
+            string cleaned = sb.ToString().Trim(' ', '.');
+            return string.IsNullOrEmpty(cleaned) ? "File" : cleaned;
         }
 
         // ===================================================================
@@ -684,8 +817,6 @@ namespace SVN.Core
             var result = new List<string>();
             if (string.IsNullOrEmpty(textRaw)) return result;
 
-            var regex = new Regex(@"^\s*\d+\s+\S+\s*(.*)$", RegexOptions.Compiled);
-
             foreach (string rawLine in textRaw.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None))
             {
                 string line = rawLine.TrimEnd('\r');
@@ -694,8 +825,15 @@ namespace SVN.Core
                 string trimmedStart = line.TrimStart();
                 if (trimmedStart.Length == 0 || !char.IsDigit(trimmedStart[0])) continue;
 
-                var m = regex.Match(line);
-                result.Add(m.Success ? m.Groups[1].Value : "");
+                try
+                {
+                    var m = TextBlameLineRegex.Match(line);
+                    result.Add(m.Success ? m.Groups[1].Value : "");
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    result.Add("");
+                }
             }
 
             return result;
@@ -720,7 +858,7 @@ namespace SVN.Core
 
             try
             {
-                if (File.Exists(fullLocalPath))
+                if (!string.IsNullOrEmpty(fullLocalPath) && File.Exists(fullLocalPath))
                 {
                     exists = true;
                     var fi = new FileInfo(fullLocalPath);
@@ -820,6 +958,8 @@ namespace SVN.Core
 
         private void SetBlameReport(string report, bool forceMainConsole)
         {
+            if (IsInactive()) return;
+
             TMP_Text target = forceMainConsole
                 ? (svnUI?.LogText ?? svnUI?.BlameConsoleText ?? svnUI?.BlameDisplayArea)
                 : (svnUI?.BlameConsoleText ?? svnUI?.BlameDisplayArea ?? svnUI?.LogText);
@@ -837,7 +977,7 @@ namespace SVN.Core
                 return;
             }
 
-            SVNLogBridge.LogLine(report);
+            LogBoth(report);
         }
 
         private string ResolveBlameToolPath()

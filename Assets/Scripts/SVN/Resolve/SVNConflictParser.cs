@@ -77,8 +77,11 @@ namespace SVN.Core
                                 {
                                     try
                                     {
-                                        string content = await reader.ReadContentAsStringAsync().ConfigureAwait(false);
-                                        if (!string.IsNullOrWhiteSpace(content)) tcReason = content.Trim();
+                                        string content = await reader.ReadElementContentAsStringAsync().ConfigureAwait(false);
+                                        if (!string.IsNullOrWhiteSpace(content))
+                                            tcReason = content.Trim();
+                                        // ReadElementContentAsStringAsync konsumuje EndElement <reason>
+                                        continue;
                                     }
                                     catch { }
                                 }
@@ -117,22 +120,17 @@ namespace SVN.Core
                                     if (isTree)
                                     {
                                         type = SVNConflictType.Tree;
-                                        // Tree conflicts are never "manual editing" — reset stale state.
                                         state = (cached == null || cached.State == SVNConflictState.Resolving)
                                             ? SVNConflictState.Pending
                                             : cached.State;
                                     }
                                     else
                                     {
-                                        // Non-tree: decide binary vs text from the actual file.
                                         string fullPath = Path.Combine(root, path.Replace('/', Path.DirectorySeparatorChar));
                                         bool isBinary = SVNPathUtilities.IsBinaryFile(fullPath);
 
                                         if (isBinary)
                                         {
-                                            // Binary files cannot be text-edited — force Binary type
-                                            // and reset any stale ManualEditing (which would otherwise
-                                            // re-classify the DLL as "Manual" on the next parse).
                                             type = SVNConflictType.Binary;
                                             state = SVNConflictState.Pending;
                                         }
@@ -173,8 +171,9 @@ namespace SVN.Core
                 }
             }
 
+            result.Sort((a, b) => string.CompareOrdinal(a.Path, b.Path));
             _cache.SynchronizeFrom(result);
-            return result.OrderBy(x => x.Path).ToList();
+            return result;
         }
 
         private static string BuildFallbackTreeReason(SVNConflictData data)

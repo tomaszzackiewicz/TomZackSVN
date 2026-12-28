@@ -310,20 +310,15 @@ namespace SVN.Core
 
         public Task AutoCleanupIfNeededAsync(CancellationToken token = default)
         {
-            if (!AutoCleanEnabled) return Task.CompletedTask;
-
-            long lastTicks = 0;
-            long.TryParse(SVNPrefs.GetString(KEY_LAST_AUTOCLEAN, "0"), out lastTicks);
-            var last = new DateTime(lastTicks, DateTimeKind.Utc);
-            if (DateTime.UtcNow - last < AutoCleanInterval)
+            if (!AutoCleanEnabled || token.IsCancellationRequested)
                 return Task.CompletedTask;
 
             lock (AutoCleanLock)
             {
-                long recheckTicks = 0;
-                long.TryParse(SVNPrefs.GetString(KEY_LAST_AUTOCLEAN, "0"), out recheckTicks);
-                var recheckLast = new DateTime(recheckTicks, DateTimeKind.Utc);
-                if (DateTime.UtcNow - recheckLast < AutoCleanInterval)
+                long lastTicks = 0;
+                long.TryParse(SVNPrefs.GetString(KEY_LAST_AUTOCLEAN, "0"), out lastTicks);
+                var last = new DateTime(lastTicks, DateTimeKind.Utc);
+                if (DateTime.UtcNow - last < AutoCleanInterval)
                     return Task.CompletedTask;
 
                 SVNPrefs.SetString(KEY_LAST_AUTOCLEAN,
@@ -403,17 +398,11 @@ namespace SVN.Core
 
                 foreach (var dir in topDirs)
                 {
+                    token.ThrowIfCancellationRequested();
                     if (IsTimestampFolder(Path.GetFileName(dir), out DateTime ts))
-                        events.Add((dir, ts, 0));
+                        events.Add((dir, ts, GetTreeSizeBytes(dir)));
                     else
                         legacyDirs.Add(dir);
-                }
-
-                for (int i = 0; i < events.Count; i++)
-                {
-                    token.ThrowIfCancellationRequested();
-                    var e = events[i];
-                    events[i] = (e.path, e.ts, GetTreeSizeBytes(e.path));
                 }
 
                 foreach (var ld in legacyDirs)
@@ -477,12 +466,12 @@ namespace SVN.Core
 
                 if (capBytes > 0 && total > capBytes)
                 {
-                    units.Sort((a, b) => a.timeUtc.CompareTo(b.timeUtc));
+                    units.Sort(static (a, b) => a.timeUtc.CompareTo(b.timeUtc));
 
                     foreach (var u in units)
                     {
+                        token.ThrowIfCancellationRequested();
                         if (total <= capBytes) break;
-
                         if (nowUtc - u.timeUtc < MinProtectedAge) break;
 
                         if (u.isEvent)
@@ -618,14 +607,23 @@ namespace SVN.Core
 
         private static void CollectLegacyFiles(string dir, List<(string path, long size, DateTime createdUtc)> into)
         {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+                return;
+
             try
             {
-                foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                var options = new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    IgnoreInaccessible = true,
+                    AttributesToSkip = FileAttributes.ReparsePoint
+                };
+
+                foreach (var f in Directory.EnumerateFiles(dir, "*", options))
                 {
                     try
                     {
                         var fi = new FileInfo(f);
-                        if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
                         into.Add((f, fi.Length, fi.CreationTimeUtc));
                     }
                     catch { }
@@ -638,14 +636,22 @@ namespace SVN.Core
         {
             long total = 0;
             if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return 0;
+
             try
             {
-                foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                var options = new EnumerationOptions
+                {
+                    RecurseSubdirectories = true,
+                    AttributesToSkip = FileAttributes.ReparsePoint
+                };
+
+                foreach (var f in Directory.EnumerateFiles(dir, "*", options))
                 {
                     try { total += new FileInfo(f).Length; } catch { }
                 }
             }
             catch { }
+
             return total;
         }
 
@@ -724,17 +730,14 @@ namespace SVN.Core
             try { dirs = Directory.GetDirectories(rootFull, "*", SearchOption.AllDirectories); }
             catch { return 0; }
 
-            Array.Sort(dirs, (a, b) =>
-            {
-                int depthA = a.Count(c => c == Path.DirectorySeparatorChar);
-                int depthB = b.Count(c => c == Path.DirectorySeparatorChar);
-                if (depthA != depthB) return depthB.CompareTo(depthA);
-                return string.CompareOrdinal(b, a);
-            });
+            if (dirs.Length == 0) return 0;
+
+            Array.Sort(dirs, static (a, b) => string.CompareOrdinal(b, a));
 
             int pruned = 0;
-            foreach (var d in dirs)
+            for (int i = 0; i < dirs.Length; i++)
             {
+                string d = dirs[i];
                 try
                 {
                     if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) != 0) continue;

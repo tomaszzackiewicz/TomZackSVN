@@ -580,7 +580,7 @@ RectTransform:
   m_AnchorMin: {x: 0, y: 0}
   m_AnchorMax: {x: 0, y: 0}
   m_AnchoredPosition: {x: 0, y: 0}
-  m_SizeDelta: {x: 792.63, y: 60}
+  m_SizeDelta: {x: 725, y: 60}
   m_Pivot: {x: 0.5, y: 0.5}
 --- !u!222 &6746318502541993745
 CanvasRenderer:
@@ -644,7 +644,7 @@ MonoBehaviour:
   m_fontSizeMin: 18
   m_fontSizeMax: 72
   m_fontStyle: 0
-  m_HorizontalAlignment: 2
+  m_HorizontalAlignment: 1
   m_VerticalAlignment: 512
   m_textAlignment: 65535
   m_characterSpacing: 0
@@ -654,9 +654,9 @@ MonoBehaviour:
   m_lineSpacingMax: 0
   m_paragraphSpacing: 0
   m_charWidthMaxAdj: 0
-  m_TextWrappingMode: 1
+  m_TextWrappingMode: 0
   m_wordWrappingRatios: 0.4
-  m_overflowMode: 0
+  m_overflowMode: 1
   m_linkedTextComponent: {fileID: 0}
   parentLinkedComponent: {fileID: 0}
   m_enableKerning: 0
@@ -717,7 +717,7 @@ RectTransform:
   m_AnchorMin: {x: 0, y: 0}
   m_AnchorMax: {x: 0, y: 0}
   m_AnchoredPosition: {x: 0, y: 0}
-  m_SizeDelta: {x: 200, y: 60}
+  m_SizeDelta: {x: 100, y: 60}
   m_Pivot: {x: 0.5, y: 0.5}
 --- !u!222 &4025154607078793723
 CanvasRenderer:
@@ -900,6 +900,7 @@ MonoBehaviour:
   dateText: {fileID: 8464914534320502486}
   descText: {fileID: 4943311830511725201}
   sizeText: {fileID: 689822378712612281}
+  sourceBadgeText: {fileID: 0}
   rowButton: {fileID: 1855658385703408783}
   diffButton: {fileID: 2143212865002737680}
   deleteButton: {fileID: 2154100123756226091}

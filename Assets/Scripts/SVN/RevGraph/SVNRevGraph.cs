@@ -12,26 +12,38 @@ namespace SVN.Core
 {
     public class SVNRevGraph : SVNBase
     {
-        private const int MaxPoolSize = 300;
-        private const long MaxFrameBudgetMs = 16;
-        private const int ItemsPerFrame = 50;
-
         private static readonly Regex HtmlTagRegex = new Regex("<.*?>", RegexOptions.Compiled);
         private static readonly StringBuilder SharedSb = new StringBuilder(512);
 
-        private readonly List<GameObject> _instantiatedItems = new();
-        private readonly Stack<GameObject> _graphItemPool = new();
-        private readonly List<SVNGraphItem> _cachedGraphItems = new();
+        // Regex do analizy message
+        private static readonly Regex RevertRegex = new Regex(
+            @"(?:revert(?:ing|ed)?)\s+(?:revision\s+)?r?(\d+)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex CherryPickRegex = new Regex(
+            @"cherry[-\s]?pick(?:ed)?\s+(?:revision\s+)?r?(\d+)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex TagRegex = new Regex(
+            @"(?:tag|release|version)\s*:?\s*([v\d][\w\.\-]+)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-        private Transform _poolContainer;
-        private Coroutine _renderCoroutine;
-        private Coroutine _enableLayoutCoroutine;
+        private SVNVirtualList _virtualList;
 
-        private float _renderYPosition;
-        private float _renderItemHeight = -1f;
-        private float _renderSpacing;
+        private List<SVNRevisionNode> _sortedNodes;
         private GraphData _graphData;
-        private bool _showGraph = false;
+        private List<RenderItemData> _renderData;
+
+        // Analiza commit message
+        private struct CommitAnalysis
+        {
+            public bool IsRevert;
+            public string RevertedRevision;
+            public bool IsCherryPick;
+            public string CherryPickRevision;
+            public bool HasPropsChange;
+            public string PropsType;
+            public bool IsTag;
+            public string TagVersion;
+        }
 
         private struct RenderItemData
         {
@@ -44,57 +56,66 @@ namespace SVN.Core
             public GraphData.NodeInfo Details;
         }
 
-        public IReadOnlyList<GameObject> InstantiatedItems => _instantiatedItems;
         public GraphData CurrentGraphData => _graphData;
 
-        public void SetShowGraph(bool show) => _showGraph = show;
+        public IReadOnlyList<GameObject> InstantiatedItems
+        {
+            get
+            {
+                if (_virtualList == null || _virtualList.ActiveItems == null)
+                    return Array.Empty<GameObject>();
+
+                var activeItems = _virtualList.ActiveItems;
+                var result = new List<GameObject>(activeItems.Count);
+                for (int i = 0; i < activeItems.Count; i++)
+                {
+                    if (activeItems[i] != null)
+                        result.Add(activeItems[i].gameObject);
+                }
+                return result;
+            }
+        }
 
         public SVNRevGraph(SVNUI ui, SVNManager manager) : base(ui, manager)
         {
-            InitPoolContainer();
+            InitVirtualList();
         }
 
-        private void InitPoolContainer()
+        private void InitVirtualList()
         {
-            if (_poolContainer == null && svnUI?.GraphContainer != null)
-            {
-                var poolGo = new GameObject("[SVNGraphItem_Pool]");
-                _poolContainer = poolGo.transform;
-                _poolContainer.SetParent(svnUI.GraphContainer.parent, false);
-                poolGo.SetActive(false);
-            }
-        }
+            if (_virtualList != null || svnUI?.GraphContainer == null) return;
 
-        public void RenderGraphWithData(GraphData graphData, List<SVNRevisionNode> nodes)
-        {
-            if (graphData == null || nodes == null || nodes.Count == 0)
+            _virtualList = svnUI.GraphContainer.GetComponent<SVNVirtualList>();
+            if (_virtualList == null)
+                _virtualList = svnUI.GraphContainer.gameObject.AddComponent<SVNVirtualList>();
+
+            if (svnUI.GraphItemPrefab != null)
             {
-                SVNLogBridge.LogToOutput("[SVN] No data to render.");
-                return;
+                _virtualList.SetItemPrefab(svnUI.GraphItemPrefab);
+            }
+            else
+            {
+                SVNLogBridge.LogErrorToOutput("[SVNRevGraph] svnUI.GraphItemPrefab is NULL!");
             }
 
-            if (svnUI?.GraphContainer == null)
+            if (svnManager != null)
             {
-                SVNLogBridge.LogErrorToOutput("[SVN] GraphContainer is not assigned.");
-                return;
+                _virtualList.SetSVNManager(svnManager);
+            }
+            else
+            {
+                SVNLogBridge.LogErrorToOutput("[SVNRevGraph] svnManager is NULL!");
             }
 
-            // === FIX: zatrzymaj OBA — główny render i wiszący EnableLayoutSafely
-            // z poprzedniego renderu. Bez tego handler z poprzedniego renderu mógł
-            // włączyć layout w środku nowego renderu (glitch).
-            if (_renderCoroutine != null)
-            {
-                svnUI.StopCoroutine(_renderCoroutine);
-                _renderCoroutine = null;
-            }
-            if (_enableLayoutCoroutine != null)
-            {
-                svnUI.StopCoroutine(_enableLayoutCoroutine);
-                _enableLayoutCoroutine = null;
-            }
+            _virtualList.GetNodeAtIndex = i => _renderData[i].Node;
+            _virtualList.GetBranchNameAtIndex = i => _renderData[i].BranchName;
+            _virtualList.GetBranchColorAtIndex = i => _renderData[i].BranchColor;
+            _virtualList.GetContextLabelAtIndex = i => _renderData[i].ContextLabel;
+            _virtualList.GetNodeTypeAtIndex = i => _renderData[i].Type;
+            _virtualList.GetIsBranchPointAtIndex = i => _renderData[i].IsBranchPoint;
+            _virtualList.GetDetailsAtIndex = i => _renderData[i].Details;
 
-            InitPoolContainer();
-            _renderCoroutine = svnUI.StartCoroutine(RenderGraphRoutineWithData(nodes, graphData));
+            SVNLogBridge.LogToOutput($"[SVNRevGraph] VirtualList initialized successfully");
         }
 
         public void RenderGraph(List<SVNRevisionNode> nodes)
@@ -105,7 +126,12 @@ namespace SVN.Core
                 return;
             }
 
-            GraphData data = SVNGraphRenderer.AnalyzeBranches(nodes);
+            SVNLogBridge.LogToOutput($"[SVN] RenderGraph: {nodes.Count} revisions. Analyzing...");
+
+            var sw = Stopwatch.StartNew();
+            var data = SVNGraphRenderer.AnalyzeBranches(nodes);
+            SVNLogBridge.LogToOutput($"[SVN] AnalyzeBranches took {sw.ElapsedMilliseconds}ms");
+
             if (data == null)
             {
                 SVNLogBridge.LogErrorToOutput("[SVN] Failed to analyze branches.");
@@ -115,90 +141,53 @@ namespace SVN.Core
             RenderGraphWithData(data, nodes);
         }
 
-        private IEnumerator RenderGraphRoutineWithData(List<SVNRevisionNode> nodes, GraphData graphData)
+        public void RenderGraphWithData(GraphData graphData, List<SVNRevisionNode> nodes)
         {
-            var working = new List<SVNRevisionNode>(nodes);
-            working.Sort((a, b) => b.Revision.CompareTo(a.Revision));
+            SVNLogBridge.LogToOutput($"[SVNRevGraph] RenderGraphWithData called - nodes: {nodes?.Count}, graphData: {graphData != null}");
+
+            if (graphData == null || nodes == null || nodes.Count == 0)
+            {
+                SVNLogBridge.LogErrorToOutput("[SVNRevGraph] No data to render!");
+                return;
+            }
+            if (svnUI?.GraphContainer == null)
+            {
+                SVNLogBridge.LogErrorToOutput("[SVNRevGraph] GraphContainer is NULL!");
+                return;
+            }
+
+            InitVirtualList();
+            SVNLogBridge.LogToOutput($"[SVNRevGraph] VirtualList initialized: {_virtualList != null}");
+
+            if (_virtualList == null)
+            {
+                SVNLogBridge.LogErrorToOutput("[SVNRevGraph] VirtualList is NULL after init!");
+                return;
+            }
+
+            var sw = Stopwatch.StartNew();
+
+            _sortedNodes = new List<SVNRevisionNode>(nodes);
+            _sortedNodes.Sort((a, b) => b.Revision.CompareTo(a.Revision));
 
             _graphData = graphData;
-            var renderData = BuildRenderData(working, graphData);
+            _renderData = BuildRenderData(_sortedNodes, graphData);
 
-            DisableAutoLayout();
-            ReleaseActiveItemsToPool();
+            SVNLogBridge.LogToOutput($"[SVNRevGraph] BuildRenderData took {sw.ElapsedMilliseconds}ms, renderData count: {_renderData.Count}");
 
-            _instantiatedItems.Clear();
-            _instantiatedItems.Capacity = Math.Max(_instantiatedItems.Capacity, renderData.Count);
+            _virtualList.SetTotalItems(_renderData.Count);
 
-            _cachedGraphItems.Clear();
-            _cachedGraphItems.Capacity = Math.Max(_cachedGraphItems.Capacity, renderData.Count);
-
-            var layoutGroup = svnUI.GraphContainer?.GetComponent<VerticalLayoutGroup>();
-            _renderSpacing = layoutGroup != null ? layoutGroup.spacing : 0f;
-            _renderYPosition = 0f;
-
-            if (_renderItemHeight <= 0f && svnUI.GraphItemPrefab != null)
-            {
-                var prefabRect = svnUI.GraphItemPrefab.GetComponent<RectTransform>();
-                if (prefabRect != null)
-                    _renderItemHeight = prefabRect.rect.height;
-
-                if (_renderItemHeight <= 0f)
-                {
-                    var le = svnUI.GraphItemPrefab.GetComponent<LayoutElement>();
-                    if (le != null) _renderItemHeight = le.preferredHeight;
-                }
-
-                if (_renderItemHeight <= 0f) _renderItemHeight = 40f;
-            }
-
-            SVNLogBridge.LogToOutput($"[SVN] Rendering {renderData.Count} items (optimized)...");
-
-            var stopwatch = Stopwatch.StartNew();
-            int processedThisFrame = 0;
-
-            for (int i = 0; i < renderData.Count; i++)
-            {
-                var data = renderData[i];
-
-                InstantiateGraphItem(
-                    data.Node,
-                    data.BranchName,
-                    data.BranchColor,
-                    data.ContextLabel,
-                    data.Type,
-                    data.IsBranchPoint,
-                    data.Details
-                );
-
-                processedThisFrame++;
-
-                if (processedThisFrame >= ItemsPerFrame || stopwatch.ElapsedMilliseconds >= MaxFrameBudgetMs)
-                {
-                    processedThisFrame = 0;
-                    stopwatch.Restart();
-                    yield return null;
-                }
-            }
-
-            if (svnUI.GraphContainer is RectTransform containerRect)
-            {
-                containerRect.sizeDelta = new Vector2(containerRect.sizeDelta.x, _renderYPosition);
-            }
-
-            _enableLayoutCoroutine = svnUI.StartCoroutine(EnableLayoutSafely());
-
-            SVNLogBridge.LogToOutput($"[SVN] Render complete. {_instantiatedItems.Count} revisions, {_graphData.ColumnCount} branches tracked.");
-            _renderCoroutine = null;
+            SVNLogBridge.LogToOutput($"[SVNRevGraph] Render complete. {_renderData.Count} revisions, " +
+                                     $"{_graphData.ColumnCount} branches. " +
+                                     $"Visible items: {_virtualList.ActiveItems.Count}");
         }
 
         private List<RenderItemData> BuildRenderData(List<SVNRevisionNode> nodes, GraphData graphData)
         {
             var renderData = new List<RenderItemData>(nodes.Count);
-
             for (int i = 0; i < nodes.Count; i++)
             {
                 var node = nodes[i];
-
                 if (!graphData.NodeDetails.TryGetValue(node.Revision, out var details))
                     continue;
 
@@ -209,268 +198,241 @@ namespace SVN.Core
                     graphData.NodeDetails[node.Revision] = details;
                 }
 
-                string branchColor = graphData.BranchColors.TryGetValue(details.BranchName, out var c) ? c : "#555555";
-                string contextLabel = BuildContextLabel(details, graphData);
-
                 renderData.Add(new RenderItemData
                 {
                     Node = node,
                     BranchName = details.BranchName,
-                    BranchColor = branchColor,
-                    ContextLabel = contextLabel,
+                    BranchColor = graphData.BranchColors.TryGetValue(details.BranchName, out var c) ? c : "#555555",
+                    ContextLabel = BuildContextLabel(details, graphData, node),
                     Type = details.Type,
                     IsBranchPoint = details.IsBranchPoint,
                     Details = details
                 });
             }
-
             return renderData;
         }
 
-        private string BuildContextLabel(GraphData.NodeInfo details, GraphData graphData)
+        // Analizuje message commita i wyciąga dodatkowe informacje
+        private CommitAnalysis AnalyzeCommitMessage(SVNRevisionNode node)
         {
-            if (details.IsBranchPoint)
+            var analysis = new CommitAnalysis();
+            string msg = node?.Message ?? "";
+            if (string.IsNullOrEmpty(msg)) return analysis;
+
+            string lower = msg.ToLowerInvariant();
+
+            // 1. Revert: "Revert r275", "Reverting r275", "Revert of r275"
+            var revertMatch = RevertRegex.Match(msg);
+            if (revertMatch.Success)
             {
-                string parentColor = graphData.BranchColors.TryGetValue(details.ParentBranch, out var pc) ? pc : "yellow";
-                SharedSb.Clear();
-                SharedSb.Append("<color=").Append(parentColor).Append("><size=90%>+ from ").Append(details.ParentBranch);
-                if (details.CopyFromRev > 0)
-                    SharedSb.Append(" r").Append(details.CopyFromRev);
-                SharedSb.Append("</size></color>");
-                return SharedSb.ToString();
+                analysis.IsRevert = true;
+                analysis.RevertedRevision = "r" + revertMatch.Groups[1].Value;
             }
 
-            if (!string.IsNullOrEmpty(details.MergeSource))
+            // 2. Cherry-pick: "Cherry-pick r280", "Cherry picked r280"
+            var cpMatch = CherryPickRegex.Match(msg);
+            if (cpMatch.Success)
             {
-                string srcColor = graphData.BranchColors.TryGetValue(details.MergeSource, out var sc) ? sc : "#FFFFFF";
-                return string.Concat("<color=", srcColor, "><size=90%>↓ merged from ", details.MergeSource, "</size></color>");
+                analysis.IsCherryPick = true;
+                analysis.CherryPickRevision = "r" + cpMatch.Groups[1].Value;
             }
 
-            return string.Empty;
-        }
-
-        private IEnumerator EnableLayoutSafely()
-        {
-            yield return null;
-            EnableAutoLayout();
-            _enableLayoutCoroutine = null;
-        }
-
-        private void InstantiateGraphItem(
-            SVNRevisionNode node,
-            string branchName,
-            string branchColor,
-            string contextLabel,
-            NodeType branchType,
-            bool isBranchPoint,
-            GraphData.NodeInfo details)
-        {
-            if (svnUI.GraphItemPrefab == null || svnUI.GraphContainer == null)
-                return;
-
-            GameObject itemGo;
-
-            if (_graphItemPool.Count > 0)
+            // 3. Zmiany właściwości (bez plików lub tylko .svn/props)
+            if (node.ChangedPaths != null && node.ChangedPaths.Count > 0)
             {
-                itemGo = _graphItemPool.Pop();
-                if (itemGo == null)
+                bool onlyProps = true;
+                foreach (string path in node.ChangedPaths)
                 {
-                    itemGo = UnityEngine.Object.Instantiate(svnUI.GraphItemPrefab, svnUI.GraphContainer);
+                    string p = path.Trim();
+                    if (p.Length >= 2 && p[1] == ' ') p = p.Substring(2).Trim();
+                    int fromIdx = p.IndexOf(" (from ");
+                    if (fromIdx > 0) p = p.Substring(0, fromIdx).Trim();
+
+                    if (!p.EndsWith(".svn/props", StringComparison.OrdinalIgnoreCase) &&
+                        !p.EndsWith(".svn/entry", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrEmpty(p))
+                    {
+                        onlyProps = false;
+                        break;
+                    }
                 }
-                else
-                {
-                    itemGo.transform.SetParent(svnUI.GraphContainer, false);
-                    itemGo.SetActive(true);
-                }
-            }
-            else
-            {
-                itemGo = UnityEngine.Object.Instantiate(svnUI.GraphItemPrefab, svnUI.GraphContainer);
+                analysis.HasPropsChange = onlyProps;
+
+                if (lower.Contains("externals")) analysis.PropsType = "externals";
+                else if (lower.Contains("ignore")) analysis.PropsType = "ignore";
+                else if (lower.Contains("needs-lock") || lower.Contains("lock")) analysis.PropsType = "lock";
+                else analysis.PropsType = "props";
             }
 
-            _instantiatedItems.Add(itemGo);
-
-            if (itemGo.TryGetComponent<RectTransform>(out var rt))
+            // 4. Tag/Release
+            var tagMatch = TagRegex.Match(msg);
+            if (tagMatch.Success)
             {
-                rt.anchorMin = new Vector2(0f, 1f);
-                rt.anchorMax = new Vector2(0f, 1f);
-                rt.pivot = new Vector2(0f, 1f);
-                rt.anchoredPosition = new Vector2(0f, -_renderYPosition);
-                _renderYPosition += _renderItemHeight + _renderSpacing;
+                analysis.IsTag = true;
+                analysis.TagVersion = tagMatch.Groups[1].Value;
             }
 
-            if (itemGo.TryGetComponent<SVNGraphItem>(out var item))
-            {
-                _cachedGraphItems.Add(item);
-                item.Setup("", node, branchName, branchColor, svnManager,
-                    contextLabel, branchType, isBranchPoint, details);
-            }
+            return analysis;
         }
 
-        private void DisableAutoLayout()
+        // Bogaty, jednoliniowy context label
+        private string BuildContextLabel(GraphData.NodeInfo details, GraphData graphData, SVNRevisionNode node)
         {
-            if (svnUI.GraphContainer == null) return;
-            var lg = svnUI.GraphContainer.GetComponent<VerticalLayoutGroup>();
-            if (lg != null) lg.enabled = false;
-            var csf = svnUI.GraphContainer.GetComponent<ContentSizeFitter>();
-            if (csf != null) csf.enabled = false;
-        }
+            var analysis = AnalyzeCommitMessage(node);
 
-        private void EnableAutoLayout()
-        {
-            if (svnUI.GraphContainer == null) return;
-            var lg = svnUI.GraphContainer.GetComponent<VerticalLayoutGroup>();
-            if (lg != null) lg.enabled = true;
-            var csf = svnUI.GraphContainer.GetComponent<ContentSizeFitter>();
-            if (csf != null) csf.enabled = true;
-        }
+            SharedSb.Clear();
 
-        private void ReleaseActiveItemsToPool()
-        {
-            if (svnUI.GraphContainer == null) return;
+            // === CZĘŚĆ 1: Typ operacji ===
+            string typePart = "";
+            string typeColor = "#CCCCCC";
 
-            for (int i = svnUI.GraphContainer.childCount - 1; i >= 0; i--)
+            if (analysis.IsRevert)
             {
-                var child = svnUI.GraphContainer.GetChild(i);
-                if (child == null) continue;
-
-                var go = child.gameObject;
-
-                // === FIX: kasuj TYLKO item-prefab bez SVNGraphItem (uszkodzony); obce
-                // dzieci (spacer/label spoza pipeline'u graf) ZOSTAW w spokoju.
-                if (!go.TryGetComponent<SVNGraphItem>(out _))
-                {
-                    // nie ruszamy — to nie nasze dziecko, mogło być dodane przez inny system
-                    continue;
-                }
-
-                go.SetActive(false);
-
-                if (_poolContainer != null)
-                    go.transform.SetParent(_poolContainer, false);
-
-                if (_graphItemPool.Count < MaxPoolSize)
-                    _graphItemPool.Push(go);
-                else
-                    UnityEngine.Object.Destroy(go);
+                typeColor = "#FF6666";
+                typePart = "R:" + analysis.RevertedRevision;
             }
+            else if (analysis.IsCherryPick)
+            {
+                typeColor = "#AA88FF";
+                typePart = "C:" + analysis.CherryPickRevision;
+            }
+            else if (details.IsBranchPoint)
+            {
+                typeColor = graphData.BranchColors.TryGetValue(details.ParentBranch, out var c) ? c : "#55FF55";
+                typePart = "B:" + details.ParentBranch;
+                if (details.CopyFromRev > 0) typePart += "@r" + details.CopyFromRev;
+            }
+            else if (!string.IsNullOrEmpty(details.MergeSource))
+            {
+                typeColor = graphData.BranchColors.TryGetValue(details.MergeSource, out var c) ? c : "#FF88FF";
+                typePart = "I:" + details.MergeSource;
+            }
+            else if (analysis.IsTag)
+            {
+                typeColor = graphData.BranchColors.TryGetValue(details.BranchName, out var c) ? c : "#FFFFFF";
+                typePart = "T:" + (analysis.TagVersion ?? details.BranchName);
+            }
+            else if (details.HasMergeInfoChange)
+            {
+                typeColor = "#FFAA00";
+                typePart = "M:merge-info";
+            }
+            else if (analysis.HasPropsChange)
+            {
+                typeColor = "#88AACC";
+                typePart = "P:" + analysis.PropsType;
+            }
+
+            if (!string.IsNullOrEmpty(typePart))
+            {
+                SharedSb.Append("<color=").Append(typeColor).Append("><b>").Append(typePart).Append("</b></color>");
+            }
+
+            // === CZĘŚĆ 2: Separator i statystyki plików ===
+            int totalFiles = details.AddedCount + details.ModifiedCount + details.DeletedCount;
+
+            if (totalFiles > 0)
+            {
+                if (SharedSb.Length > 0) SharedSb.Append(" <color=#555555>|</color> ");
+                SharedSb.Append("<size=85%>");
+                if (details.AddedCount > 0)
+                    SharedSb.Append("<color=#55FF55>+</color>").Append(details.AddedCount).Append(" ");
+                if (details.ModifiedCount > 0)
+                    SharedSb.Append("<color=#FFFF55>~</color>").Append(details.ModifiedCount).Append(" ");
+                if (details.DeletedCount > 0)
+                    SharedSb.Append("<color=#FF9900>-</color>").Append(details.DeletedCount);
+                SharedSb.Append(" <color=#888888>(").Append(totalFiles).Append(")</color>");
+                SharedSb.Append("</size>");
+            }
+            else if (SharedSb.Length == 0)
+            {
+                // Brak typu i brak plików - pusty commit
+                SharedSb.Append("<size=85%><color=#666666>no changes</color></size>");
+            }
+            else if (analysis.HasPropsChange && totalFiles == 0)
+            {
+                // Typ to props, ale nie pokazaliśmy statystyk - dodaj info o props
+                SharedSb.Append(" <color=#555555>|</color> <size=85%><color=#88AACC>props</color></size>");
+            }
+
+            return SharedSb.ToString();
         }
 
         public void ClearGraph()
         {
-            if (_renderCoroutine != null)
-            {
-                svnUI.StopCoroutine(_renderCoroutine);
-                _renderCoroutine = null;
-            }
-
-            if (_enableLayoutCoroutine != null)
-            {
-                svnUI.StopCoroutine(_enableLayoutCoroutine);
-                _enableLayoutCoroutine = null;
-            }
-
-            ReleaseActiveItemsToPool();
-            _instantiatedItems.Clear();
-            _cachedGraphItems.Clear();
+            _virtualList?.Clear();
+            _sortedNodes = null;
             _graphData = null;
-
-            EnableAutoLayout();   // === FIX: po Clear graf jest pusty — bezpiecznie włączamy layout
+            _renderData = null;
         }
 
-        public void CollapseAll() => ToggleAll(false);
-        public void ExpandAll() => ToggleAll(true);
-
-        private void ToggleAll(bool expanded)
+        public void CollapseAll()
         {
-            for (int i = 0; i < _cachedGraphItems.Count; i++)
-            {
-                if (_cachedGraphItems[i] != null)
-                    _cachedGraphItems[i].SetExpanded(expanded);
-            }
-
-            RefreshLayout();
+            if (_virtualList == null) return;
+            for (int i = 0; i < _virtualList.ActiveItems.Count; i++)
+                if (_virtualList.ActiveItems[i] != null)
+                    _virtualList.ActiveItems[i].SetExpanded(false);
         }
 
-        private void RefreshLayout()
+        public void ExpandAll()
         {
-            if (svnUI.GraphContainer != null)
-                LayoutRebuilder.MarkLayoutForRebuild(svnUI.GraphContainer as RectTransform);
+            if (_virtualList == null) return;
+            for (int i = 0; i < _virtualList.ActiveItems.Count; i++)
+                if (_virtualList.ActiveItems[i] != null)
+                    _virtualList.ActiveItems[i].SetExpanded(true);
         }
 
         public void ExportHistoryToTxt()
         {
-            if (_cachedGraphItems == null || _cachedGraphItems.Count == 0)
+            if (_renderData == null || _renderData.Count == 0)
             {
                 SVNLogBridge.LogErrorToOutput("[SVN] Graph is empty.");
                 return;
             }
 
-            // === FIX D3: sort na KOPII — wcześniej Sort() in-place na _cachedGraphItems
-            // trwale zmieniał kolejność cache'u (efekt uboczny "getteru raportu";
-            // nieszkodliwe dla działania, ale nieoczekiwany side-effect).
-            var items = new List<SVNGraphItem>(_cachedGraphItems);
-            items.Sort((a, b) => b.GetRevision().CompareTo(a.GetRevision()));
-
             var authorStats = new Dictionary<string, (int Commits, int FileChanges)>(StringComparer.OrdinalIgnoreCase);
-
-            for (int i = 0; i < items.Count; i++)
+            for (int i = 0; i < _renderData.Count; i++)
             {
-                var item = items[i];
-                if (item == null) continue;
-
-                string author = string.IsNullOrWhiteSpace(item.GetAuthor()) ? "Unknown" : item.GetAuthor();
-                int changes = item.GetChangedPaths()?.Count ?? 0;
-
-                if (authorStats.TryGetValue(author, out var cur))
-                    authorStats[author] = (cur.Commits + 1, cur.FileChanges + changes);
-                else
-                    authorStats[author] = (1, changes);
+                var node = _renderData[i].Node;
+                string author = string.IsNullOrWhiteSpace(node?.Author) ? "Unknown" : node.Author;
+                int changes = node?.ChangedPaths?.Count ?? 0;
+                authorStats[author] = authorStats.TryGetValue(author, out var cur)
+                    ? (cur.Commits + 1, cur.FileChanges + changes)
+                    : (1, changes);
             }
 
             SharedSb.Clear();
             SharedSb.AppendLine("=== SVN REVISION HISTORY REPORT ===");
-            SharedSb.AppendLine(string.Concat("Generated: ", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)));
-            SharedSb.AppendLine(string.Concat("Total Revisions: ", items.Count));
-            SharedSb.AppendLine("===================================");
-            SharedSb.AppendLine();
+            SharedSb.AppendLine("Generated: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+            SharedSb.AppendLine("Total Revisions: " + _renderData.Count);
+            SharedSb.AppendLine("===================================").AppendLine();
             SharedSb.AppendLine("=== AUTHOR STATISTICS ===");
 
-            var sortedStats = new List<KeyValuePair<string, (int Commits, int FileChanges)>>(authorStats);
-            sortedStats.Sort((a, b) => b.Value.Commits != a.Value.Commits
+            var sorted = new List<KeyValuePair<string, (int Commits, int FileChanges)>>(authorStats);
+            sorted.Sort((a, b) => b.Value.Commits != a.Value.Commits
                 ? b.Value.Commits.CompareTo(a.Value.Commits)
                 : string.Compare(a.Key, b.Key, StringComparison.Ordinal));
 
-            for (int i = 0; i < sortedStats.Count; i++)
+            foreach (var kvp in sorted)
+                SharedSb.AppendLine(string.Format(" {0,-25} | Commits: {1,-6} | Files: {2,-6}",
+                                                  kvp.Key, kvp.Value.Commits, kvp.Value.FileChanges));
+
+            SharedSb.AppendLine("==============================").AppendLine();
+
+            foreach (var rd in _renderData)
             {
-                var kvp = sortedStats[i];
-                SharedSb.AppendLine(string.Format(" {0,-25} | Commits: {1,-6} | Files: {2,-6}", kvp.Key, kvp.Value.Commits, kvp.Value.FileChanges));
-            }
+                var node = rd.Node;
+                SharedSb.Append("[r").Append(node.Revision).AppendLine("]");
+                SharedSb.Append("Author: ").AppendLine(node.Author ?? "Unknown");
+                SharedSb.Append("Branch: [").Append(rd.BranchName).AppendLine("]");
+                SharedSb.Append("Message: ").AppendLine(node.Message ?? "");
 
-            SharedSb.AppendLine("==============================");
-            SharedSb.AppendLine();
-
-            for (int i = 0; i < items.Count; i++)
-            {
-                var item = items[i];
-                if (item == null) continue;
-
-                SharedSb.Append("[r").Append(item.GetRevision()).AppendLine("]");
-                SharedSb.Append("Date: ").AppendLine(item.GetDate());
-                SharedSb.Append("Author: ").AppendLine(item.GetAuthor());
-                SharedSb.Append("Branch: [").Append(item.GetBranchName()).AppendLine("]");
-                SharedSb.Append("Message: ").AppendLine(item.GetMessage());
-
-                var paths = item.GetChangedPaths();
-                if (paths != null && paths.Count > 0)
+                if (node.ChangedPaths != null && node.ChangedPaths.Count > 0)
                 {
                     SharedSb.AppendLine("Changes:");
-                    for (int j = 0; j < paths.Count; j++)
-                    {
-                        SharedSb.Append(" ").AppendLine(HtmlTagRegex.Replace(paths[j], ""));
-                    }
+                    for (int j = 0; j < node.ChangedPaths.Count; j++)
+                        SharedSb.Append(" ").AppendLine(HtmlTagRegex.Replace(node.ChangedPaths[j], ""));
                 }
-
                 SharedSb.AppendLine("-----------------------------------");
             }
 

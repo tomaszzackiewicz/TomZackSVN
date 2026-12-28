@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using SVN.Core;
 using TMPro;
 using UnityEngine;
@@ -13,21 +15,27 @@ public sealed class FileSnapshotPanel : MonoBehaviour
 
     [SerializeField] private TextMeshProUGUI titleText;
     [SerializeField] private TMP_InputField descriptionInput;
+    [SerializeField] private Transform listContainer;
+    [SerializeField] private SnapshotRowController rowPrefab;
+    [SerializeField] private Toggle backupBeforeRestoreToggle;
+    [SerializeField] private Toggle includeSvnRevisionsToggle;
     [SerializeField] private Button saveSnapshotButton;
     [SerializeField] private Button openFolderButton;
     [SerializeField] private Button diffButton;
     [SerializeField] private Button blameButton;
     [SerializeField] private Button logButton;
     [SerializeField] private Button svnRevisionButton;
-    [SerializeField] private Transform listContainer;
-    [SerializeField] private SnapshotRowController rowPrefab;
-    [SerializeField] private Toggle backupBeforeRestoreToggle;
+    [SerializeField] private Button propertiesButton;
+    [SerializeField] private Button infoButton;
+    [SerializeField] private Button diffHeadButton;
+    [SerializeField] private Button updateFileButton;
 
     private FileSnapshotService _service;
     private string _boundWorkingDir;
     private string _boundProjectName;
     private SvnTreeElement _currentElement;
     private readonly List<SnapshotRowController> _spawnedRows = new();
+    private CancellationTokenSource _listCts;
     private bool _listenersBound;
 
     public static FileSnapshotPanel GetOrFind()
@@ -56,8 +64,15 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         EnsureInitialized();
     }
 
+    private void OnDisable()
+    {
+        CancelListLoad();
+    }
+
     private void OnDestroy()
     {
+        CancelListLoad();
+
         if (Instance == this)
             Instance = null;
 
@@ -78,6 +93,21 @@ public sealed class FileSnapshotPanel : MonoBehaviour
 
         if (svnRevisionButton != null)
             svnRevisionButton.onClick.RemoveListener(OnRestoreFromRevisionClicked);
+
+        if (propertiesButton != null)
+            propertiesButton.onClick.RemoveListener(OnPropertiesClicked);
+
+        if (infoButton != null)
+            infoButton.onClick.RemoveListener(OnInfoClicked);
+
+        if (diffHeadButton != null)
+            diffHeadButton.onClick.RemoveListener(OnDiffHeadClicked);
+
+        if (updateFileButton != null)
+            updateFileButton.onClick.RemoveListener(OnUpdateFileClicked);
+
+        if (includeSvnRevisionsToggle != null)
+            includeSvnRevisionsToggle.onValueChanged.RemoveListener(OnIncludeSvnRevisionsChanged);
 
         _listenersBound = false;
     }
@@ -130,13 +160,59 @@ public sealed class FileSnapshotPanel : MonoBehaviour
                 boundAny = true;
             }
 
+            if (propertiesButton != null)
+            {
+                propertiesButton.onClick.RemoveListener(OnPropertiesClicked);
+                propertiesButton.onClick.AddListener(OnPropertiesClicked);
+                boundAny = true;
+            }
+
+            if (infoButton != null)
+            {
+                infoButton.onClick.RemoveListener(OnInfoClicked);
+                infoButton.onClick.AddListener(OnInfoClicked);
+                boundAny = true;
+            }
+
+            if (diffHeadButton != null)
+            {
+                diffHeadButton.onClick.RemoveListener(OnDiffHeadClicked);
+                diffHeadButton.onClick.AddListener(OnDiffHeadClicked);
+                boundAny = true;
+            }
+
+            if (updateFileButton != null)
+            {
+                updateFileButton.onClick.RemoveListener(OnUpdateFileClicked);
+                updateFileButton.onClick.AddListener(OnUpdateFileClicked);
+                boundAny = true;
+            }
+
             if (backupBeforeRestoreToggle != null)
                 backupBeforeRestoreToggle.isOn = true;
+
+            if (includeSvnRevisionsToggle != null)
+            {
+                includeSvnRevisionsToggle.isOn = true;
+                includeSvnRevisionsToggle.onValueChanged.RemoveListener(OnIncludeSvnRevisionsChanged);
+                includeSvnRevisionsToggle.onValueChanged.AddListener(OnIncludeSvnRevisionsChanged);
+                boundAny = true;
+            }
 
             _listenersBound = boundAny;
         }
 
         EnsureServiceInitialized();
+    }
+
+    private void OnIncludeSvnRevisionsChanged(bool _) => RebuildList();
+
+    private void CancelListLoad()
+    {
+        if (_listCts == null) return;
+        try { _listCts.Cancel(); } catch { }
+        _listCts.Dispose();
+        _listCts = null;
     }
 
     private void EnsureServiceInitialized()
@@ -231,26 +307,84 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         rt.localPosition = new Vector3(0f, 0f, rt.localPosition.z);
     }
 
-    public void Hide() => gameObject.SetActive(false);
+    public void Hide()
+    {
+        CancelListLoad();
+        gameObject.SetActive(false);
+    }
 
     private void RebuildList()
     {
+        CancelListLoad();
+
         foreach (var row in _spawnedRows)
         {
             if (row != null) Destroy(row.gameObject);
         }
         _spawnedRows.Clear();
 
-        string targetPath = ResolveTargetFilePath(_currentElement);
+        SvnTreeElement element = _currentElement;
+        string targetPath = ResolveTargetFilePath(element);
         if (_service == null || string.IsNullOrEmpty(targetPath) || rowPrefab == null || listContainer == null)
             return;
 
-        List<FileSnapshotEntry> entries = _service.GetSnapshots(targetPath);
-        foreach (var entry in entries)
+        List<FileSnapshotEntry> localEntries = _service.GetSnapshots(targetPath);
+        foreach (var entry in localEntries)
         {
+            if (entry == null) continue;
+            entry.Source = SnapshotSource.Local;
             SnapshotRowController row = Instantiate(rowPrefab, listContainer);
-            row.Bind(entry, OnRestoreClicked, OnDeleteClicked, OnDiffClicked);
+            row.Bind(entry, OnRestoreClicked, OnDeleteClicked, OnDiffClicked, canDiff: true);
             _spawnedRows.Add(row);
+        }
+
+        bool loadRevisions = includeSvnRevisionsToggle == null || includeSvnRevisionsToggle.isOn;
+        string workingDir = SVNManager.Instance?.WorkingDir;
+        if (!loadRevisions || string.IsNullOrWhiteSpace(workingDir))
+            return;
+
+        _listCts = new CancellationTokenSource();
+        CancellationToken token = _listCts.Token;
+        string relPath = ResolveRelativeTargetPath(SVNManager.Instance, targetPath);
+
+        _ = LoadRevisionEntriesAsync(element, workingDir, targetPath, relPath, token);
+    }
+
+    private async Task LoadRevisionEntriesAsync(
+        SvnTreeElement boundElement,
+        string workingDir,
+        string targetPath,
+        string relativePath,
+        CancellationToken token)
+    {
+        try
+        {
+            List<FileSnapshotEntry> revisions = await _service
+                .GetSvnRevisionSnapshotsAsync(workingDir, relativePath, limit: 15, token: token)
+                .ConfigureAwait(true);
+
+            if (token.IsCancellationRequested || this == null || !gameObject.activeInHierarchy)
+                return;
+
+            if (_currentElement != boundElement || rowPrefab == null || listContainer == null)
+                return;
+
+            foreach (var revEntry in revisions)
+            {
+                if (revEntry == null) continue;
+                revEntry.TargetFullPath = targetPath;
+                revEntry.Source = SnapshotSource.SvnRevision;
+
+                SnapshotRowController row = Instantiate(rowPrefab, listContainer);
+                row.Bind(revEntry, OnRestoreClicked, onDelete: null, onDiff: OnDiffClicked, canDiff: true);
+                _spawnedRows.Add(row);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested)
+                SVNLogBridge.LogWarning($"[Snapshot] SVN revision history unavailable: {ex.Message}");
         }
     }
 
@@ -276,7 +410,7 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         string targetPath = ResolveTargetFilePath(_currentElement);
         if (string.IsNullOrEmpty(targetPath))
         {
-            SVNLogBridge.LogWarning($"[Snapshot] Action aborted: no target file selected.");
+            SVNLogBridge.LogWarning("[Snapshot] Action aborted: no target file selected.");
             return;
         }
 
@@ -301,11 +435,89 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         }
         else
         {
-            SVNLogBridge.LogWarning($"[Snapshot] RevisionPanel not found in scene.");
+            SVNLogBridge.LogWarning("[Snapshot] RevisionPanel not found in scene.");
         }
     }
 
     private void OnRestoreFromRevisionClicked() => OpenRevisionPanelForCurrentFile();
+
+    private void OnPropertiesClicked()
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath))
+        {
+            SVNLogBridge.LogWarning("[Snapshot] Properties aborted: no target file selected.");
+            return;
+        }
+
+        var manager = SVNManager.Instance;
+        var propsModule = manager?.GetModule<SVNProperties>();
+        if (propsModule == null)
+        {
+            SVNLogBridge.LogWarning("[Snapshot] SVNProperties module is not available.");
+            return;
+        }
+
+        string relativePath = ResolveRelativeTargetPath(manager, targetPath);
+
+        Hide();
+        _ = LoadPropertiesSafelyAsync(propsModule, relativePath);
+    }
+
+    private static async Task LoadPropertiesSafelyAsync(
+        SVNProperties propsModule,
+        string relativePath)
+    {
+        try
+        {
+            await propsModule.ShowPropertiesInConsoleAsync(relativePath);
+        }
+        catch (Exception ex)
+        {
+            SVNLogBridge.LogError($"[Snapshot] Properties failed for '{relativePath}': {ex.Message}");
+        }
+    }
+
+    private void OnInfoClicked()
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath))
+        {
+            SVNLogBridge.LogWarning("[Snapshot] Info aborted: no target file selected.");
+            return;
+        }
+
+        var manager = SVNManager.Instance;
+        var infoModule = manager?.GetModule<SVNInfo>();
+        if (infoModule == null)
+        {
+            SVNLogBridge.LogWarning("[Snapshot] SVNInfo module is not available.");
+            return;
+        }
+
+        string relativePath = ResolveRelativeTargetPath(manager, targetPath);
+
+        Hide();
+        _ = LoadInfoSafelyAsync(infoModule, relativePath);
+    }
+
+    private static async Task LoadInfoSafelyAsync(
+        SVNInfo infoModule,
+        string relativePath)
+    {
+        try
+        {
+            await infoModule.ShowInfoInConsoleAsync(relativePath);
+        }
+        catch (Exception ex)
+        {
+            SVNLogBridge.LogError($"[Snapshot] Info failed for '{relativePath}': {ex.Message}");
+        }
+    }
 
     private void OnLogWorkingFileClicked()
     {
@@ -456,19 +668,25 @@ public sealed class FileSnapshotPanel : MonoBehaviour
             return;
         }
 
-        string snapDir = _service.GetFileSnapshotDirectory(targetPath);
-        string snapPath = Path.Combine(snapDir, entry.StoredFileName);
-        if (!File.Exists(snapPath))
-        {
-            SVNLogBridge.LogError($"[Snapshot] Snapshot file missing: {snapPath}");
-            return;
-        }
-
         var manager = SVNManager.Instance;
         var diffModule = manager?.GetModule<SVNDiff>();
         if (diffModule == null)
         {
             SVNLogBridge.LogWarning("[Snapshot] SVNDiff module is not available.");
+            return;
+        }
+
+        if (entry.Source == SnapshotSource.SvnRevision && !string.IsNullOrWhiteSpace(entry.Revision))
+        {
+            _ = DiffRevisionAsync(manager, diffModule, targetPath, entry);
+            return;
+        }
+
+        string snapDir = _service.GetFileSnapshotDirectory(targetPath);
+        string snapPath = Path.Combine(snapDir, entry.StoredFileName);
+        if (!File.Exists(snapPath))
+        {
+            SVNLogBridge.LogError($"[Snapshot] Snapshot file missing: {snapPath}");
             return;
         }
 
@@ -481,6 +699,38 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         Hide();
 
         _ = diffModule.ShowFileDiffAsync(snapPath, targetPath, entry.CreatedAtIso, openExternal: true);
+    }
+
+    private async Task DiffRevisionAsync(
+        SVNManager manager,
+        SVNDiff diffModule,
+        string targetPath,
+        FileSnapshotEntry entry)
+    {
+        try
+        {
+            string workingDir = manager?.WorkingDir;
+            string relPath = ResolveRelativeTargetPath(manager, targetPath);
+            string revFilePath = await _service.MaterializeRevisionToTempAsync(workingDir, relPath, entry.Revision);
+
+            if (SVNUI.Instance?.DiffTargetFileInput != null)
+                SVNUI.Instance.DiffTargetFileInput.text = targetPath;
+
+            diffModule.SetSnapshotDiffContext(targetPath);
+            ShowDiffWindowInApp(manager);
+            DiffPanel.GetOrFind()?.SyncSnapshotButtonState();
+            Hide();
+
+            await diffModule.ShowFileDiffAsync(
+                revFilePath,
+                targetPath,
+                $"r{entry.Revision} ({entry.CreatedAtIso})",
+                openExternal: true);
+        }
+        catch (Exception ex)
+        {
+            SVNLogBridge.LogError($"[Snapshot] Revision diff failed for r{entry.Revision}: {ex.Message}");
+        }
     }
 
     private static void ShowDiffWindowInApp(SVNManager manager)
@@ -527,6 +777,12 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         if (string.IsNullOrEmpty(targetPath) || entry == null)
         {
             SVNLogBridge.LogWarning("[Snapshot] Delete aborted: missing target file or entry.");
+            return;
+        }
+
+        if (entry.Source == SnapshotSource.SvnRevision)
+        {
+            SVNLogBridge.LogWarning("[Snapshot] SVN revisions cannot be deleted locally.");
             return;
         }
 
@@ -587,14 +843,59 @@ public sealed class FileSnapshotPanel : MonoBehaviour
             return;
         }
 
+        bool makeBackup = backupBeforeRestoreToggle == null || backupBeforeRestoreToggle.isOn;
+
+        if (entry.Source == SnapshotSource.SvnRevision && !string.IsNullOrWhiteSpace(entry.Revision))
+        {
+            _ = RestoreRevisionAsync(targetPath, entry, makeBackup);
+            return;
+        }
+
+        string snapDir = _service.GetFileSnapshotDirectory(targetPath);
+        string snapPath = Path.Combine(snapDir, entry.StoredFileName);
+
+        if (!_service.RestoreSnapshot(snapPath, targetPath, makeBackup, out string backupPath, out string error))
+        {
+            SVNLogBridge.LogError($"Snapshot restore failed: {error}");
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(backupPath))
+            SVNLogBridge.LogLine($"<color={SVNColors.Dim}>Pre-restore backup:</color> {backupPath}");
+
+        SVNLogBridge.LogLine($"<color={SVNColors.Header}>Snapshot restored:</color> {_currentElement.Name} ({entry.CreatedAtIso})");
+
+        var manager = SVNManager.Instance;
+        if (manager != null)
+        {
+            manager.DiskChangesDetected = true;
+            _ = manager.RefreshStatus(force: true);
+        }
+
+        Hide();
+    }
+
+    private async Task RestoreRevisionAsync(string targetPath, FileSnapshotEntry entry, bool makeBackup)
+    {
         try
         {
-            bool makeBackup = backupBeforeRestoreToggle == null || backupBeforeRestoreToggle.isOn;
-            _service.RestoreSnapshot(targetPath, entry.Id, makeBackup);
-
-            SVNLogBridge.LogLine($"<color={SVNColors.Header}>Snapshot restored:</color> {_currentElement.Name} ({entry.CreatedAtIso})");
-
             var manager = SVNManager.Instance;
+            string workingDir = manager?.WorkingDir;
+            string relPath = ResolveRelativeTargetPath(manager, targetPath);
+
+            string revFilePath = await _service.MaterializeRevisionToTempAsync(workingDir, relPath, entry.Revision);
+
+            if (!_service.RestoreSnapshot(revFilePath, targetPath, makeBackup, out string backupPath, out string error))
+            {
+                SVNLogBridge.LogError($"Revision restore failed (r{entry.Revision}): {error}");
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(backupPath))
+                SVNLogBridge.LogLine($"<color={SVNColors.Dim}>Pre-restore backup:</color> {backupPath}");
+
+            SVNLogBridge.LogLine($"<color={SVNColors.Header}>Restored from SVN r{entry.Revision}:</color> {_currentElement.Name} ({entry.CreatedAtIso})");
+
             if (manager != null)
             {
                 manager.DiskChangesDetected = true;
@@ -605,7 +906,7 @@ public sealed class FileSnapshotPanel : MonoBehaviour
         }
         catch (Exception ex)
         {
-            SVNLogBridge.LogError($"Snapshot restore failed: {ex.Message}");
+            SVNLogBridge.LogError($"Revision restore failed (r{entry.Revision}): {ex.Message}");
         }
     }
 
@@ -613,27 +914,112 @@ public sealed class FileSnapshotPanel : MonoBehaviour
     {
         EnsureInitialized();
 
-        string targetPath = ResolveTargetFilePath(_currentElement);
-        if (string.IsNullOrEmpty(targetPath))
+        string dir = Application.persistentDataPath;
+        if (string.IsNullOrWhiteSpace(dir))
         {
-            SVNLogBridge.LogWarning("[Snapshot] Cannot open folder: no target file selected.");
+            SVNLogBridge.LogWarning("[Snapshot] Cannot open folder: persistent data path is empty.");
             return;
         }
 
-        string dir = _service.GetFileSnapshotDirectory(targetPath);
         Directory.CreateDirectory(dir);
 
         try
         {
             Process.Start(new ProcessStartInfo
             {
-                FileName = dir,
+                FileName = Path.GetFullPath(dir),
                 UseShellExecute = true
             });
         }
         catch (Exception ex)
         {
             SVNLogBridge.LogError($"[Snapshot] Failed to open folder '{dir}': {ex.Message}");
+        }
+    }
+
+    private void OnDiffHeadClicked()
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath))
+        {
+            SVNLogBridge.LogWarning("[Snapshot] Diff vs HEAD aborted: no target file selected.");
+            return;
+        }
+
+        var manager = SVNManager.Instance;
+        var diffModule = manager?.GetModule<SVNDiff>();
+        if (diffModule == null)
+        {
+            SVNLogBridge.LogWarning("[Snapshot] SVNDiff module is not available.");
+            return;
+        }
+
+        string svnRelativePath = ResolveRelativeTargetPath(manager, targetPath);
+
+        if (SVNUI.Instance?.DiffTargetFileInput != null)
+            SVNUI.Instance.DiffTargetFileInput.text = svnRelativePath;
+
+        diffModule.SetDiffTargetPath(svnRelativePath);
+
+        ShowDiffWindowInApp(manager);
+        DiffPanel.GetOrFind()?.SyncSnapshotButtonState();
+        Hide();
+
+        var diffConsole = SVNUI.Instance?.DiffConsoleText;
+        if (diffConsole != null)
+            diffConsole.text = $"<color=#00D0FF>Loading SVN diff vs HEAD...</color> {svnRelativePath}";
+
+        _ = LoadDiffHeadSafelyAsync(diffModule, svnRelativePath);
+    }
+
+    private static async Task LoadDiffHeadSafelyAsync(SVNDiff diffModule, string relativePath)
+    {
+        try
+        {
+            await diffModule.ShowDiffAgainstHeadAsync(relativePath);
+        }
+        catch (Exception ex)
+        {
+            SVNLogBridge.LogError($"[Snapshot] Diff vs HEAD failed for '{relativePath}': {ex.Message}");
+        }
+    }
+
+    private void OnUpdateFileClicked()
+    {
+        EnsureInitialized();
+
+        string targetPath = ResolveTargetFilePath(_currentElement);
+        if (string.IsNullOrEmpty(targetPath))
+        {
+            SVNLogBridge.LogWarning("[Snapshot] Update file aborted: no target file selected.");
+            return;
+        }
+
+        var manager = SVNManager.Instance;
+        var updateModule = manager?.GetModule<SVNUpdate>();
+        if (updateModule == null)
+        {
+            SVNLogBridge.LogWarning("[Snapshot] SVNUpdate module is not available.");
+            return;
+        }
+
+        string relativePath = ResolveRelativeTargetPath(manager, targetPath);
+
+        Hide();
+        _ = UpdateFileSafelyAsync(updateModule, relativePath);
+    }
+
+    private static async Task UpdateFileSafelyAsync(SVNUpdate updateModule, string relativePath)
+    {
+        try
+        {
+            await updateModule.UpdateSingleFileAsync(relativePath);
+        }
+        catch (Exception ex)
+        {
+            SVNLogBridge.LogError($"[Snapshot] Update file failed for '{relativePath}': {ex.Message}");
         }
     }
 }

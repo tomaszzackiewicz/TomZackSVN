@@ -47,7 +47,7 @@ namespace SVN.Core
             if (key.Length == 0)
             {
                 Cache[SessionKey] = Clone();
-                //SVNLogBridge.LogLine("<color=#FFAA00>[Paths]</color> No project loaded — settings kept for this session only.");
+                // SVNLogBridge.LogLine("<color=#FFAA00>[Paths]</color> No project loaded — settings kept for this session only.");
                 return;
             }
 
@@ -104,18 +104,21 @@ namespace SVN.Core
             if (anchor.Split('/').Any(s => s == ".." || s == "."))
                 throw new SvnPathException("WC anchor must not contain '.' or '..'.");
 
-            string root = Path.GetFullPath(workingDir);
+            char sep = Path.DirectorySeparatorChar;
+            string root = Path.GetFullPath(workingDir).TrimEnd('\\', '/') + sep;
             string full = Path.GetFullPath(
-                Path.Combine(root, anchor.Replace('/', Path.DirectorySeparatorChar)));
+                Path.Combine(root, anchor.Replace('/', sep)));
 
-            if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+            string fullComparable = full.TrimEnd('\\', '/') + sep;
+            if (!fullComparable.StartsWith(root, StringComparison.OrdinalIgnoreCase))
                 throw new SvnPathException("WC anchor points outside the working copy.");
 
             if (!Directory.Exists(full))
                 throw new SvnPathException($"WC anchor does not exist: {anchor}");
 
+            string rootTrimmed = root.TrimEnd('\\', '/');
             if (!Directory.Exists(Path.Combine(full, ".svn")) &&
-                !Directory.Exists(Path.Combine(root, ".svn")))
+                !Directory.Exists(Path.Combine(rootTrimmed, ".svn")))
                 throw new SvnPathException("Neither anchor nor root is an SVN working copy.");
 
             return full.Replace('\\', '/');
@@ -135,7 +138,7 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                //SVNLogBridge.LogLine($"<color=#FFAA00>[Paths]</color> Failed to read ProjectSettings: {ex.Message}");
+                // SVNLogBridge.LogLine($"<color=#FFAA00>[Paths]</color> Failed to read ProjectSettings: {ex.Message}");
                 return null;
             }
         }
@@ -153,7 +156,7 @@ namespace SVN.Core
             if (project != null)
                 settings.ReadFrom(project);
 
-            // === AUTO-DETECT: jeśli kluczowe pola są puste, wykryj automatycznie
+            // === AUTO-DETECT: if key fields are empty, detect automatically
             if (string.IsNullOrWhiteSpace(settings.WcAnchorLocalPath) ||
                 string.IsNullOrWhiteSpace(settings.RepoRootUrl))
             {
@@ -164,7 +167,7 @@ namespace SVN.Core
             return settings;
         }
 
-        // Zachowaj synchroniczną wersję dla kompatybilności
+        // Keep synchronous version for compatibility
         public static SvnPathSettings LoadFor(string workingDir)
         {
             string key = Norm(workingDir);
@@ -182,24 +185,28 @@ namespace SVN.Core
             return settings;
         }
 
-        private static async Task AutoDetectSettingsAsync(SvnPathSettings settings, string workingDir)
+        private static async Task AutoDetectSettingsAsync(
+            SvnPathSettings settings,
+            string workingDir,
+            CancellationToken token = default)
         {
             if (string.IsNullOrWhiteSpace(workingDir))
                 return;
 
             try
             {
-                // Krok 1: Pobierz info o working copy
+                token.ThrowIfCancellationRequested();
+
                 string infoXml = await SvnRunner.RunAsync(
                     "info --xml --non-interactive",
                     workingDir,
                     false,
-                    CancellationToken.None).ConfigureAwait(false);
+                    token).ConfigureAwait(false);
 
                 if (string.IsNullOrWhiteSpace(infoXml))
                     return;
 
-                var doc = new System.Xml.XmlDocument();
+                var doc = new System.Xml.XmlDocument { XmlResolver = null };
                 doc.LoadXml(infoXml);
 
                 string relativeUrl = doc.SelectSingleNode("info/entry/relative-url")?.InnerText?.Trim();
@@ -208,25 +215,25 @@ namespace SVN.Core
                 if (!string.IsNullOrWhiteSpace(repoRoot))
                     settings.RepoRootUrl = repoRoot.TrimEnd('/');
 
-                // Krok 2: Sprawdź czy working copy jest w rootcie repo
                 if (relativeUrl == "^/" || string.IsNullOrWhiteSpace(relativeUrl))
                 {
-                    // Working copy jest w rootcie repo - wykryj strukturę
                     await DetectRepoStructureAsync(settings, workingDir).ConfigureAwait(false);
                 }
                 else
                 {
-                    // Working copy jest już w branchu/trunku - nie potrzebujemy anchora
                     settings.WcAnchorLocalPath = "";
                 }
 
-                // Krok 3: Zapisz wykryte ustawienia
                 settings.SaveFor(workingDir);
 
                 SVNLogBridge.LogLine(
                     $"<color=green>[Paths]</color> Auto-detected: Repo root='{settings.RepoRootUrl}', " +
                     $"WC anchor='{settings.WcAnchorLocalPath}', " +
                     $"Trunk='{settings.TrunkPath}', Branches='{settings.BranchesPath}', Tags='{settings.TagsPath}'");
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -243,30 +250,30 @@ namespace SVN.Core
             settings.WcAnchorLocalPath = "trunk"; // Default assumption
 
             // 2. Check local folders (only as a hint)
-            string trunkPath = System.IO.Path.Combine(workingDir, "trunk");
-            string mainPath = System.IO.Path.Combine(workingDir, "main");
-            string branchesPath = System.IO.Path.Combine(workingDir, "branches");
-            string tagsPath = System.IO.Path.Combine(workingDir, "tags");
+            string trunkPath = Path.Combine(workingDir, "trunk");
+            string mainPath = Path.Combine(workingDir, "main");
+            string branchesPath = Path.Combine(workingDir, "branches");
+            string tagsPath = Path.Combine(workingDir, "tags");
 
-            if (System.IO.Directory.Exists(mainPath))
+            if (Directory.Exists(mainPath))
             {
                 settings.TrunkPath = "main";
                 settings.WcAnchorLocalPath = "main";
             }
-            else if (System.IO.Directory.Exists(trunkPath))
+            else if (Directory.Exists(trunkPath))
             {
                 settings.TrunkPath = "trunk";
                 settings.WcAnchorLocalPath = "trunk";
             }
 
-            if (System.IO.Directory.Exists(branchesPath))
+            if (Directory.Exists(branchesPath))
                 settings.BranchesPath = "branches";
 
-            if (System.IO.Directory.Exists(tagsPath))
+            if (Directory.Exists(tagsPath))
                 settings.TagsPath = "tags";
 
             // 3. If trunk/main doesn't exist locally, check via svn list in repo
-            if (!System.IO.Directory.Exists(trunkPath) && !System.IO.Directory.Exists(mainPath))
+            if (!Directory.Exists(trunkPath) && !Directory.Exists(mainPath))
             {
                 await DetectTrunkBySvnListAsync(settings, workingDir).ConfigureAwait(false);
             }
@@ -275,20 +282,32 @@ namespace SVN.Core
             await DetectCustomLayoutAsync(settings, workingDir).ConfigureAwait(false);
         }
 
-        private static async Task DetectTrunkBySvnListAsync(SvnPathSettings settings, string workingDir)
+        private static async Task DetectTrunkBySvnListAsync(
+            SvnPathSettings settings,
+            string workingDir,
+            CancellationToken token = default)
         {
             try
             {
-                // Sprawdź co jest w repozytorium
+                token.ThrowIfCancellationRequested();
+
+                if (settings == null || string.IsNullOrWhiteSpace(settings.RepoRootUrl))
+                {
+                    if (settings != null)
+                        settings.WcAnchorLocalPath = "trunk";
+                    return;
+                }
+
+                string escapedRoot = SvnMergeUrlResolver.EscapeSvnArg(settings.RepoRootUrl);
                 string listOutput = await SvnRunner.RunAsync(
-                    $"list \"{settings.RepoRootUrl}\" --non-interactive",
+                    $"list {escapedRoot} --non-interactive",
                     workingDir,
                     false,
-                    CancellationToken.None).ConfigureAwait(false);
+                    token).ConfigureAwait(false);
 
                 if (string.IsNullOrWhiteSpace(listOutput))
                 {
-                    settings.WcAnchorLocalPath = "trunk"; // fallback
+                    settings.WcAnchorLocalPath = "trunk";
                     return;
                 }
 
@@ -298,7 +317,6 @@ namespace SVN.Core
                     .Where(x => !string.IsNullOrWhiteSpace(x))
                     .ToList();
 
-                // Szukaj typowych nazw trunka
                 string[] trunkNames = { "trunk", "main", "master", "src", "code", "source" };
 
                 foreach (string name in trunkNames)
@@ -311,8 +329,8 @@ namespace SVN.Core
                     }
                 }
 
-                // Jeśli nie znaleziono typowego trunka, sprawdź czy jest tylko jeden folder
-                if (entries.Count == 1 && !entries[0].Equals("branches", StringComparison.OrdinalIgnoreCase) &&
+                if (entries.Count == 1 &&
+                    !entries[0].Equals("branches", StringComparison.OrdinalIgnoreCase) &&
                     !entries[0].Equals("tags", StringComparison.OrdinalIgnoreCase))
                 {
                     settings.WcAnchorLocalPath = entries[0];
@@ -320,22 +338,28 @@ namespace SVN.Core
                 }
                 else
                 {
-                    settings.WcAnchorLocalPath = "trunk"; // fallback
+                    settings.WcAnchorLocalPath = "trunk";
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch
             {
-                settings.WcAnchorLocalPath = "trunk"; // fallback
+                if (settings != null)
+                    settings.WcAnchorLocalPath = "trunk";
             }
         }
 
         private static async Task DetectCustomLayoutAsync(SvnPathSettings settings, string workingDir)
         {
-            // Sprawdź czy repo ma niestandardowy layout (np. wiele projektów w jednym repo)
+            // Check whether the repo uses a custom layout (e.g., multiple projects in a single repo)
             try
             {
+                string escapedRoot = SvnMergeUrlResolver.EscapeSvnArg(settings.RepoRootUrl);
                 string listOutput = await SvnRunner.RunAsync(
-                    $"list \"{settings.RepoRootUrl}\" --non-interactive",
+                    $"list {escapedRoot} --non-interactive",
                     workingDir,
                     false,
                     CancellationToken.None).ConfigureAwait(false);
@@ -349,28 +373,34 @@ namespace SVN.Core
                     .Where(x => !string.IsNullOrWhiteSpace(x))
                     .ToList();
 
-                // Jeśli w repo jest więcej niż typowe trunk/branches/tags, to jest layout z projektami
+                // If the repo has more than standard trunk/branches/tags, treat it as a multi-project layout
                 bool hasTrunk = entries.Any(e => e.Equals("trunk", StringComparison.OrdinalIgnoreCase) ||
                                                  e.Equals("main", StringComparison.OrdinalIgnoreCase) ||
                                                  e.Equals("master", StringComparison.OrdinalIgnoreCase));
                 bool hasBranches = entries.Contains("branches", StringComparer.OrdinalIgnoreCase);
                 bool hasTags = entries.Contains("tags", StringComparer.OrdinalIgnoreCase);
 
-                // Jeśli nie ma typowej struktury, może to być layout z projektami
+                // Without a standard structure, it may be a multi-project layout
                 if (!hasTrunk && !hasBranches && !hasTags && entries.Count > 1)
                 {
-                    // Znajdź który projekt to nasz working copy
+                    // Find which project corresponds to our working copy
                     string currentUrl = await SvnRunner.GetRepoUrlAsync(workingDir, CancellationToken.None)
                         .ConfigureAwait(false);
 
-                    if (!string.IsNullOrWhiteSpace(currentUrl))
+                    string rootNorm = (settings.RepoRootUrl ?? string.Empty).Trim().TrimEnd('/');
+                    string curNorm = (currentUrl ?? string.Empty).Trim().TrimEnd('/');
+
+                    if (!string.IsNullOrWhiteSpace(rootNorm) &&
+                        !string.IsNullOrWhiteSpace(curNorm) &&
+                        curNorm.StartsWith(rootNorm, StringComparison.OrdinalIgnoreCase) &&
+                        curNorm.Length > rootNorm.Length)
                     {
-                        string relativePath = currentUrl.Substring(settings.RepoRootUrl.Length).Trim('/');
-                        string[] parts = relativePath.Split('/');
+                        string relativePath = curNorm.Substring(rootNorm.Length).Trim('/');
+                        string[] parts = relativePath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
 
                         if (parts.Length >= 2)
                         {
-                            // Pierwszy segment to nazwa projektu w repo
+                            // First segment is the project name in the repo
                             settings.LayoutRoot = parts[0];
                             SVNLogBridge.LogLine(
                                 $"<color=green>[Paths]</color> Detected custom layout: project='{parts[0]}'");
@@ -378,9 +408,13 @@ namespace SVN.Core
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch
             {
-                // Ignoruj błędy
+                // Ignore errors
             }
         }
 
@@ -397,6 +431,4 @@ namespace SVN.Core
     {
         public SvnPathException(string message) : base(message) { }
     }
-
-
 }

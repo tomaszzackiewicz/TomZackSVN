@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using UnityEngine;
 
@@ -7,36 +8,33 @@ namespace SVN.Core
 {
     public class UnityMainThreadDispatcher : MonoBehaviour
     {
-        // === FIX (allocation): LinkedList zamiast Queue. Re-queue "reszty" przy
-        // przekroczeniu budżetu klatki wcześniej alokował 2 kolekcje + 2 iteracje.
-        // LinkedList pozwala AddFirst w O(1) bez realokacji.
+        // LinkedList pozwala na AddFirst w O(1) bez realokacji całej kolejki
+        // przy odkładaniu niewykonanych akcji z bieżącego budżetu klatki.
         private static readonly LinkedList<Action> ExecutionQueue = new LinkedList<Action>();
+        private static readonly List<Action> BatchBuffer = new List<Action>(512);
+        private static readonly long MaxProcessingTicks = (long)(Stopwatch.Frequency * 0.008); // 8 ms
+
         private static UnityMainThreadDispatcher _instance;
-
-        // === ID wątku głównego złapane w bootstrap — dla IsMainThread.
         private static int _mainThreadId = -1;
+        private static volatile bool _isQuitting;
 
-        // === Budżet CZASOWY zamiast sztywnej liczby akcji.
-        private const float MaxProcessingMsPerFrame = 8f;
-
-        // === Edge-triggered raportowanie backlogu (start + resolved).
-        // Komunikaty idą TYLKO do pliku logu (LogToFile), nie do konsoli UI —
-        // to diagnostyka techniczna, nie informacja dla użytkownika.
-        private static bool _backlogReported;
+        private const int MaxBatchSize = 512;
         private const int BacklogThreshold = 100;
+        private static bool _backlogReported;
 
-        // === Bootstrap w RuntimeInitializeOnLoadMethod — ZAWSZE main thread,
-        // ZAWSZE przed pierwszym Enqueue.
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         private static void Bootstrap()
         {
+            _isQuitting = false;
             _mainThreadId = Thread.CurrentThread.ManagedThreadId;
+            Application.quitting -= OnApplicationQuitting;
+            Application.quitting += OnApplicationQuitting;
             CreateInstance();
         }
 
         /// <summary>
-        /// Czy bieżący wątek to main thread Unity. Przed Bootstrap (teoretycznie
-        /// tylko poza play mode) — bezpieczne 'true'.
+        /// Czy bieżący wątek to main thread Unity. Przed Bootstrap (np. poza play mode)
+        /// zwraca bezpieczne true.
         /// </summary>
         public static bool IsMainThread =>
             _mainThreadId == -1 ||
@@ -44,95 +42,137 @@ namespace SVN.Core
 
         public static void Enqueue(Action action)
         {
-            if (action == null) return;
+            if (action == null || _isQuitting || SVNLogBridge.IsShuttingDown)
+                return;
+
             lock (ExecutionQueue)
             {
+                if (_isQuitting || SVNLogBridge.IsShuttingDown)
+                    return;
+
                 ExecutionQueue.AddLast(action);
             }
         }
 
         private void Update()
         {
-            if (ExecutionQueue.Count == 0)
+            if (_instance != this)
+                return;
+
+            if (_isQuitting || SVNLogBridge.IsShuttingDown)
             {
-                if (_backlogReported)
-                {
-                    _backlogReported = false;
-                    SVNLogBridge.LogToFile("[Dispatcher] Queue backlog resolved.", "WARN");
-                }
+                ClearQueuesLocked();
                 return;
             }
 
-            var actionsToExecute = new List<Action>(Math.Min(ExecutionQueue.Count, 512));
-            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-
             int pendingTotal;
+            int countToTake;
+
             lock (ExecutionQueue)
             {
-                int count = Math.Min(ExecutionQueue.Count, 512);
-                for (int i = 0; i < count; i++)
+                int currentCount = ExecutionQueue.Count;
+                if (currentCount == 0)
                 {
-                    var node = ExecutionQueue.First;
-                    if (node == null) break;
+                    if (_backlogReported)
+                    {
+                        _backlogReported = false;
+                        LogToFileSafe("[Dispatcher] Queue backlog resolved.", "WARN");
+                    }
+                    return;
+                }
 
-                    actionsToExecute.Add(node.Value);
+                countToTake = currentCount < MaxBatchSize ? currentCount : MaxBatchSize;
+                BatchBuffer.Clear();
+
+                for (int i = 0; i < countToTake; i++)
+                {
+                    LinkedListNode<Action> node = ExecutionQueue.First;
+                    if (node == null)
+                        break;
+
+                    BatchBuffer.Add(node.Value);
                     ExecutionQueue.RemoveFirst();
                 }
 
-                pendingTotal = actionsToExecute.Count + ExecutionQueue.Count;
+                pendingTotal = BatchBuffer.Count + ExecutionQueue.Count;
             }
 
             if (pendingTotal > BacklogThreshold && !_backlogReported)
             {
                 _backlogReported = true;
-                SVNLogBridge.LogToFile(
+                LogToFileSafe(
                     $"[Dispatcher] Queue backlog: {pendingTotal} pending actions — UI updates lagging (slow actions or throttled main loop).",
                     "WARN");
             }
 
+            long startTicks = Stopwatch.GetTimestamp();
             int executed = 0;
-            foreach (var action in actionsToExecute)
+            int batchCount = BatchBuffer.Count;
+
+            for (int i = 0; i < batchCount; i++)
             {
-                // === Budżet czasowy; resztę ODŁÓŻ na POCZĄTEK kolejki
-                // (FIFO zachowane, brak utraty akcji).
-                if (executed > 0 && stopwatch.ElapsedMilliseconds > MaxProcessingMsPerFrame)
+                if (_isQuitting || SVNLogBridge.IsShuttingDown)
                 {
-                    // === FIX (allocation): AddFirst w odwrotnej kolejności — bez
-                    // budowania pośredniej listy ani nowej Queue. O(rest.Count) zamiast
-                    // O(rest.Count + ExecutionQueue.Count).
+                    ClearQueuesLocked();
+                    return;
+                }
+
+                if (executed > 0 && (Stopwatch.GetTimestamp() - startTicks) >= MaxProcessingTicks)
+                {
                     lock (ExecutionQueue)
                     {
-                        for (int i = actionsToExecute.Count - 1; i >= executed; i--)
-                            ExecutionQueue.AddFirst(actionsToExecute[i]);
+                        for (int j = batchCount - 1; j >= i; j--)
+                        {
+                            Action deferred = BatchBuffer[j];
+                            if (deferred != null)
+                                ExecutionQueue.AddFirst(deferred);
+                        }
                     }
                     break;
                 }
 
+                Action action = BatchBuffer[i];
+                executed++;
+
+                if (action == null)
+                    continue;
+
                 try
                 {
-                    action?.Invoke();
-                    executed++;
+                    action.Invoke();
                 }
                 catch (Exception ex)
                 {
-                    executed++;
-                    Debug.LogError($"[UnityMainThreadDispatcher] Action failed: {ex}");
+                    if (!_isQuitting && !SVNLogBridge.IsShuttingDown)
+                    {
+                        try { UnityEngine.Debug.LogError($"[UnityMainThreadDispatcher] Action failed: {ex}"); }
+                        catch { }
+                    }
                 }
+            }
+
+            lock (ExecutionQueue)
+            {
+                BatchBuffer.Clear();
             }
         }
 
         public static void EnsureExists()
         {
-            if (_instance != null) return;
+            if (_instance != null)
+                return;
 
 #if UNITY_EDITOR
             if (!Application.isPlaying)
                 return;
 #endif
 
+            if (_isQuitting || SVNLogBridge.IsShuttingDown)
+                return;
+
             if (Application.isPlaying && _instance == null)
             {
-                var ctx = SynchronizationContext.Current;
+                SynchronizationContext ctx = SynchronizationContext.Current;
                 if (ctx != null && ctx.GetType().Name.Contains("Unity"))
                     CreateInstance();
             }
@@ -140,23 +180,35 @@ namespace SVN.Core
 
         private static void CreateInstance()
         {
-            if (_instance != null) return;
+            if (_instance != null || _isQuitting || SVNLogBridge.IsShuttingDown)
+                return;
+
             var go = new GameObject("SVN_MainThreadDispatcher");
             _instance = go.AddComponent<UnityMainThreadDispatcher>();
             DontDestroyOnLoad(go);
         }
 
-        // === NIE niszczymy hosta — dispatcher często siedzi na GŁÓWNYM obiekcie UI
-        // razem z SVNManager/SVNUI/PanelHandler. Redundantna kopia ze sceny jest
-        // neutralizowana (komponent off), bootstrapowa pompa działa.
+        // Nie niszczymy hosta — dispatcher może siedzieć na współdzielonym obiekcie UI.
+        // Redundantna kopia jest neutralizowana przez wyłączenie komponentu.
         private void Awake()
         {
+            if (_mainThreadId == -1)
+                _mainThreadId = Thread.CurrentThread.ManagedThreadId;
+
             if (_instance != null && _instance != this)
             {
-                enabled = false;   // wyłącz KOMPONENT, nie obiekt!
+                enabled = false;
                 return;
             }
+
             _instance = this;
+            _isQuitting = false;
+        }
+
+        private void OnApplicationQuit()
+        {
+            _isQuitting = true;
+            ClearQueuesLocked();
         }
 
         private void OnDestroy()
@@ -164,12 +216,34 @@ namespace SVN.Core
             if (_instance == this)
             {
                 _instance = null;
-
-                lock (ExecutionQueue)
-                {
-                    ExecutionQueue.Clear();
-                }
+                _isQuitting = true;
+                ClearQueuesLocked();
             }
+        }
+
+        private static void OnApplicationQuitting()
+        {
+            _isQuitting = true;
+            ClearQueuesLocked();
+        }
+
+        private static void ClearQueuesLocked()
+        {
+            lock (ExecutionQueue)
+            {
+                _backlogReported = false;
+                ExecutionQueue.Clear();
+                BatchBuffer.Clear();
+            }
+        }
+
+        private static void LogToFileSafe(string message, string level)
+        {
+            if (_isQuitting || SVNLogBridge.IsShuttingDown)
+                return;
+
+            try { SVNLogBridge.LogToFile(message, level); }
+            catch { }
         }
     }
 }

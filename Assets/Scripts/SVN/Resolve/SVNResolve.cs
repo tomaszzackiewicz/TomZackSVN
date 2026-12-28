@@ -145,6 +145,9 @@ namespace SVN.Core
 
         public async Task OpenSingle(string path)
         {
+            if (IsDisposed || SVNLogBridge.IsShuttingDown || svnManager == null)
+                return;
+
             if (!SVNPathUtilities.TryGetRelativePath(svnManager.WorkingDir, path, out string relativePath))
             {
                 LogBoth($"<color=#FFAA00>Invalid path (outside working copy):</color> {path}");
@@ -267,6 +270,9 @@ namespace SVN.Core
 
         public async Task AutoRefreshConflictListAsync(CancellationToken externalToken)
         {
+            if (IsDisposed || SVNLogBridge.IsShuttingDown || svnManager == null)
+                return;
+
             await RunWithLockAsync(async internalToken =>
             {
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(internalToken, externalToken);
@@ -274,9 +280,11 @@ namespace SVN.Core
 
                 LogOverwrite("<color=yellow>Scanning for conflicts...</color>");
                 var conflicts = await _parser.GetConflictsAsync(svnManager.WorkingDir, combinedToken).ConfigureAwait(false);
-                if (combinedToken.IsCancellationRequested) return;
+                if (combinedToken.IsCancellationRequested || IsDisposed) return;
 
                 await RefreshConflictUIAsync(combinedToken).ConfigureAwait(false);
+
+                if (combinedToken.IsCancellationRequested || IsDisposed) return;
 
                 if (conflicts.Count == 0)
                     LogOverwrite("<color=green>No conflicts found.</color>");
@@ -285,84 +293,15 @@ namespace SVN.Core
             });
         }
 
-        public async Task RefreshConflictUIAsync(CancellationToken token = default)
-        {
-            if (svnUI?.ResolveConsoleContent == null || svnUI.ConflictPrefab == null || IsDisposed) return;
-            if (!TryEnterUiRefresh()) return;
-
-            try
-            {
-                var root = svnManager.WorkingDir;
-                var conflicts = await _parser.GetConflictsAsync(root, token).ConfigureAwait(false);
-                if (token.IsCancellationRequested) return;
-
-                var infos = new List<(string path, SVNConflictItem.ConflictType type, bool markers, string treeReason)>();
-
-                foreach (var c in conflicts)
-                {
-                    token.ThrowIfCancellationRequested();
-
-                    bool markers = await _resolver.HasConflictMarkersAsync(Path.Combine(root, c.Path), token).ConfigureAwait(false);
-                    infos.Add((c.Path, ConvertConflictType(c), markers, c.TreeConflictReason));
-                }
-
-                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-                UnityMainThreadDispatcher.Enqueue(() =>
-                {
-                    try
-                    {
-                        if (token.IsCancellationRequested || svnUI?.ResolveConsoleContent == null)
-                        {
-                            tcs.TrySetResult(false);
-                            return;
-                        }
-
-                        var parent = svnUI.ResolveConsoleContent.transform;
-                        for (int i = parent.childCount - 1; i >= 0; i--)
-                        {
-                            var child = parent.GetChild(i).gameObject;
-                            UnityEngine.Object.DestroyImmediate(child);
-                        }
-
-                        foreach (var info in infos)
-                        {
-                            var obj = UnityEngine.Object.Instantiate(svnUI.ConflictPrefab, parent);
-                            obj.SetActive(true);
-                            var item = obj.GetComponent<SVNConflictItem>();
-                            item?.Setup(info.path, info.type, info.markers, info.treeReason);
-                        }
-
-                        tcs.TrySetResult(true);
-                    }
-                    catch (Exception ex)
-                    {
-                        LogBoth($"<color=#FFAA00>[Resolve UI] Render error:</color> {ex.Message}");
-                        tcs.TrySetResult(false);
-                    }
-                });
-
-                Task completed = await Task.WhenAny(tcs.Task, Task.Delay(2000)).ConfigureAwait(false);
-                if (completed != tcs.Task && !token.IsCancellationRequested)
-                    LogBoth("<color=#FFAA00>UI Refresh timeout (main thread unresponsive).</color>");
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                LogBoth($"<color=#FFAA00>UI Refresh error:</color> {ex.Message}");
-            }
-            finally
-            {
-                ExitUiRefresh();
-            }
-        }
-
         #endregion
 
         #region Private Helpers
 
         private async Task OpenInEditorAsync()
         {
+            if (IsDisposed || SVNLogBridge.IsShuttingDown || svnManager == null)
+                return;
+
             string textEditorPath = ResolveTextEditorPath();
             string targetFromUI = svnUI?.ResolveTargetFileInput?.text;
             string resolveToolPath = GetResolveToolPath();
@@ -370,13 +309,19 @@ namespace SVN.Core
             await RunWithLockAsync(async token =>
             {
                 string root = svnManager.WorkingDir;
+                if (string.IsNullOrWhiteSpace(root))
+                {
+                    LogBoth("<color=#FFAA00>Working directory is not set.</color>");
+                    return;
+                }
+
                 string targetFile = !string.IsNullOrWhiteSpace(targetFromUI) ? targetFromUI.Trim() : null;
 
                 if (string.IsNullOrEmpty(targetFile))
                 {
                     targetFile = _conflictCache.Values
                         .Where(x => x.State != SVNConflictState.Resolved && x.Type != SVNConflictType.Binary)
-                        .OrderBy(x => x.Path)
+                        .OrderBy(x => x.Path, StringComparer.OrdinalIgnoreCase)
                         .FirstOrDefault()?.Path;
 
                     if (string.IsNullOrEmpty(targetFile))
@@ -387,7 +332,8 @@ namespace SVN.Core
 
                         targetFile = conflicts
                             .Where(c => c.Type != SVNConflictType.Binary)
-                            .FirstOrDefault()?.Path;
+                            .Select(c => c.Path)
+                            .FirstOrDefault();
 
                         if (string.IsNullOrEmpty(targetFile) && conflicts.Count > 0)
                         {
@@ -409,6 +355,7 @@ namespace SVN.Core
                     return;
                 }
 
+                string normalizedCacheKey = SVNPathUtilities.NormalizePath(normalizedTarget);
                 string full = Path.Combine(root, normalizedTarget);
                 if (!File.Exists(full))
                 {
@@ -433,10 +380,13 @@ namespace SVN.Core
                     }
                 }
 
-                var existing = _conflictCache.Get(normalizedTarget) ?? new SVNConflictData { Path = normalizedTarget };
+                var existing = _conflictCache.Get(normalizedCacheKey)
+                               ?? _conflictCache.Get(normalizedTarget)
+                               ?? new SVNConflictData { Path = normalizedCacheKey };
+
                 _conflictCache.AddOrUpdate(new SVNConflictData
                 {
-                    Path = existing.Path,
+                    Path = normalizedCacheKey,
                     Type = existing.Type == SVNConflictType.Tree ? SVNConflictType.Tree : SVNConflictType.Manual,
                     State = SVNConflictState.ManualEditing,
                     TreeConflictReason = existing.TreeConflictReason,
@@ -473,15 +423,6 @@ namespace SVN.Core
             await RefreshAfterResolveAsync().ConfigureAwait(false);
         }
 
-        private async Task RefreshAfterResolveAsync()
-        {
-            await svnManager.RefreshStatus().ConfigureAwait(false);
-            svnManager.GetModule<SVNExternal>()?.RefreshWindowsShellIcons(svnManager.WorkingDir);
-            await RefreshConflictUIAsync(CancellationToken.None).ConfigureAwait(false);
-
-            _ = _backup.AutoCleanupIfNeededAsync();
-        }
-
         #endregion
 
         #region Utility
@@ -516,7 +457,7 @@ namespace SVN.Core
 
         private async Task RunWithLockAsync(Func<CancellationToken, Task> action)
         {
-            if (IsDisposed) return;
+            if (IsDisposed || SVNLogBridge.IsShuttingDown) return;
 
             if (!TryEnterProcessing())
             {
@@ -524,41 +465,162 @@ namespace SVN.Core
                 return;
             }
 
-            var cts = new CancellationTokenSource();
-            var previousCts = Interlocked.Exchange(ref _activeCts, cts);
-            if (previousCts != null)
-            {
-                previousCts.Cancel();
-                _ = Task.Delay(1000).ContinueWith(_ => { try { previousCts.Dispose(); } catch { } });
-            }
-
-            _activeTask = action(cts.Token);
-
+            CancellationTokenSource cts = null;
             try
             {
-                await _activeTask.ConfigureAwait(false);
+                cts = new CancellationTokenSource();
+                var previousCts = Interlocked.Exchange(ref _activeCts, cts);
+                if (previousCts != null)
+                {
+                    try { previousCts.Cancel(); } catch { }
+                    _ = Task.Run(async () =>
+                    {
+                        try { await Task.Delay(1000).ConfigureAwait(false); } catch { }
+                        try { previousCts.Dispose(); } catch { }
+                    });
+                }
+
+                var task = action(cts.Token);
+                _activeTask = task;
+                await task.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                LogBoth("<color=#8B0000>><b>[Resolve]</b> Operation canceled.</color>");
+                if (!IsDisposed && !SVNLogBridge.IsShuttingDown)
+                    LogBoth("<color=#8B0000>><b>[Resolve]</b> Operation canceled.</color>");
             }
             catch (Exception ex)
             {
-                LogBoth($"<color=#FF4444>Unhandled exception in RunWithLock:</color> {ex.Message}");
+                if (!IsDisposed && !SVNLogBridge.IsShuttingDown)
+                    LogBoth($"<color=#FF4444>Unhandled exception in RunWithLock:</color> {ex.Message}");
             }
             finally
             {
-                if (Interlocked.CompareExchange(ref _activeCts, null, cts) == cts)
-                    _ = Task.Delay(1000).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
+                if (cts != null && Interlocked.CompareExchange(ref _activeCts, null, cts) == cts)
+                {
+                    var toDispose = cts;
+                    _ = Task.Run(async () =>
+                    {
+                        try { await Task.Delay(500).ConfigureAwait(false); } catch { }
+                        try { toDispose.Dispose(); } catch { }
+                    });
+                }
 
                 _activeTask = null;
                 ExitProcessing();
             }
         }
 
+        public async Task RefreshConflictUIAsync(CancellationToken token = default)
+        {
+            if (svnUI?.ResolveConsoleContent == null || svnUI.ConflictPrefab == null || IsDisposed || SVNLogBridge.IsShuttingDown)
+                return;
+            if (!TryEnterUiRefresh()) return;
+
+            CancellationTokenSource delayCts = null;
+            try
+            {
+                var root = svnManager.WorkingDir;
+                var conflicts = await _parser.GetConflictsAsync(root, token).ConfigureAwait(false);
+                if (token.IsCancellationRequested || IsDisposed) return;
+
+                using var gate = new SemaphoreSlim(4, 4);
+                var markerTasks = conflicts.Select(async c =>
+                {
+                    await gate.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        bool markers = await _resolver.HasConflictMarkersAsync(Path.Combine(root, c.Path), token).ConfigureAwait(false);
+                        return (c.Path, Type: ConvertConflictType(c), markers, c.TreeConflictReason);
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                });
+
+                var infos = await Task.WhenAll(markerTasks).ConfigureAwait(false);
+
+                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    try
+                    {
+                        if (token.IsCancellationRequested || IsDisposed || svnUI?.ResolveConsoleContent == null)
+                        {
+                            tcs.TrySetResult(false);
+                            return;
+                        }
+
+                        var parent = svnUI.ResolveConsoleContent.transform;
+                        for (int i = parent.childCount - 1; i >= 0; i--)
+                        {
+                            var child = parent.GetChild(i).gameObject;
+                            child.SetActive(false);
+                            UnityEngine.Object.Destroy(child);
+                        }
+
+                        foreach (var info in infos)
+                        {
+                            var obj = UnityEngine.Object.Instantiate(svnUI.ConflictPrefab, parent);
+                            obj.SetActive(true);
+                            var item = obj.GetComponent<SVNConflictItem>();
+                            item?.Setup(info.Path, info.Type, info.markers, info.TreeConflictReason);
+                        }
+
+                        tcs.TrySetResult(true);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogBoth($"<color=#FFAA00>[Resolve UI] Render error:</color> {ex.Message}");
+                        tcs.TrySetResult(false);
+                    }
+                });
+
+                delayCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                delayCts.CancelAfter(TimeSpan.FromMilliseconds(2000));
+
+                Task delayTask = Task.Delay(Timeout.Infinite, delayCts.Token);
+                Task completed = await Task.WhenAny(tcs.Task, delayTask).ConfigureAwait(false);
+
+                if (completed == tcs.Task)
+                {
+                    delayCts.Cancel();
+                    try { await delayTask.ConfigureAwait(false); } catch (OperationCanceledException) { }
+                    await tcs.Task.ConfigureAwait(false);
+                }
+                else if (!token.IsCancellationRequested)
+                {
+                    LogBoth("<color=#FFAA00>UI Refresh timeout (main thread unresponsive).</color>");
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                LogBoth($"<color=#FFAA00>UI Refresh error:</color> {ex.Message}");
+            }
+            finally
+            {
+                delayCts?.Dispose();
+                ExitUiRefresh();
+            }
+        }
+
+        private async Task RefreshAfterResolveAsync()
+        {
+            if (IsDisposed || SVNLogBridge.IsShuttingDown) return;
+
+            await svnManager.RefreshStatus().ConfigureAwait(false);
+            svnManager.GetModule<SVNExternal>()?.RefreshWindowsShellIcons(svnManager.WorkingDir);
+            await RefreshConflictUIAsync(CancellationToken.None).ConfigureAwait(false);
+
+            SafeFireAndForget(() => _backup.AutoCleanupIfNeededAsync());
+        }
+
         private async Task<T> RunWithLockAsync<T>(Func<CancellationToken, Task<T>> action)
         {
-            if (IsDisposed) return default;
+            if (IsDisposed || SVNLogBridge.IsShuttingDown) return default;
 
             if (!TryEnterProcessing())
             {
@@ -566,35 +628,48 @@ namespace SVN.Core
                 return default;
             }
 
-            var cts = new CancellationTokenSource();
-            var previousCts = Interlocked.Exchange(ref _activeCts, cts);
-            if (previousCts != null)
-            {
-                previousCts.Cancel();
-                _ = Task.Delay(1000).ContinueWith(_ => { try { previousCts.Dispose(); } catch { } });
-            }
-
-            var task = action(cts.Token);
-            _activeTask = task;
-
+            CancellationTokenSource cts = null;
             try
             {
+                cts = new CancellationTokenSource();
+                var previousCts = Interlocked.Exchange(ref _activeCts, cts);
+                if (previousCts != null)
+                {
+                    try { previousCts.Cancel(); } catch { }
+                    _ = Task.Run(async () =>
+                    {
+                        try { await Task.Delay(1000).ConfigureAwait(false); } catch { }
+                        try { previousCts.Dispose(); } catch { }
+                    });
+                }
+
+                var task = action(cts.Token);
+                _activeTask = task;
                 return await task.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                LogBoth("<color=#8B0000>><b>[Resolve]</b> Operation canceled.</color>");
+                if (!IsDisposed && !SVNLogBridge.IsShuttingDown)
+                    LogBoth("<color=#8B0000>><b>[Resolve]</b> Operation canceled.</color>");
                 return default;
             }
             catch (Exception ex)
             {
-                LogBoth($"<color=#FF4444>Unhandled exception in RunWithLock:</color> {ex.Message}");
+                if (!IsDisposed && !SVNLogBridge.IsShuttingDown)
+                    LogBoth($"<color=#FF4444>Unhandled exception in RunWithLock:</color> {ex.Message}");
                 return default;
             }
             finally
             {
-                if (Interlocked.CompareExchange(ref _activeCts, null, cts) == cts)
-                    _ = Task.Delay(1000).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
+                if (cts != null && Interlocked.CompareExchange(ref _activeCts, null, cts) == cts)
+                {
+                    var toDispose = cts;
+                    _ = Task.Run(async () =>
+                    {
+                        try { await Task.Delay(500).ConfigureAwait(false); } catch { }
+                        try { toDispose.Dispose(); } catch { }
+                    });
+                }
 
                 _activeTask = null;
                 ExitProcessing();
@@ -896,15 +971,15 @@ namespace SVN.Core
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
 
-            try { CancelResolve(); } catch { }
-
-            _conflictCache.Clear();
-
             var cts = Interlocked.Exchange(ref _activeCts, null);
             if (cts != null)
             {
-                _ = Task.Delay(1000).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
+                try { cts.Cancel(); } catch { }
+                try { cts.Dispose(); } catch { }
             }
+
+            _activeTask = null;
+            _conflictCache.Clear();
 
             GC.SuppressFinalize(this);
         }

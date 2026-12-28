@@ -1,4 +1,5 @@
-﻿using System;
+﻿using NUnit.Framework.Internal;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -9,6 +10,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml;
+using TMPro;
 using UnityEngine;
 
 namespace SVN.Core
@@ -124,7 +126,7 @@ namespace SVN.Core
 
         public void Update()
         {
-            if (Volatile.Read(ref _disposed) == 1) return;
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown || svnManager == null) return;
             if (!ValidateWorkingCopy()) return;
 
             bool updateBusy = _runningTask != null && !_runningTask.IsCompleted;
@@ -136,7 +138,7 @@ namespace SVN.Core
                 svnManager.OperationInfo = NewOperationInfo(UpdatingMsg("Starting update (remote check cancelled)..."));
                 svnManager.WasUpdateCanceled = false;
                 _sessionId = Guid.NewGuid();
-                _runningTask = RunUpdateAfterRemoteCheckAsync(remote, null);
+                _runningTask = RunUpdateAfterRemoteCheckAsync(remote, null, _sessionId);
                 return;
             }
 
@@ -154,7 +156,7 @@ namespace SVN.Core
 
         public void UpdateToRevision(string revision)
         {
-            if (Volatile.Read(ref _disposed) == 1) return;
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown || svnManager == null) return;
             if (string.IsNullOrWhiteSpace(revision)) { Update(); return; }
             if (!ValidateWorkingCopy()) return;
 
@@ -168,7 +170,7 @@ namespace SVN.Core
                     UpdatingMsg($"Starting update to revision {revision} (remote check cancelled)..."));
                 svnManager.WasUpdateCanceled = false;
                 _sessionId = Guid.NewGuid();
-                _runningTask = RunUpdateAfterRemoteCheckAsync(remote, revision);
+                _runningTask = RunUpdateAfterRemoteCheckAsync(remote, revision, _sessionId);
                 return;
             }
 
@@ -193,21 +195,24 @@ namespace SVN.Core
 
         public void CancelUpdate()
         {
+            var manager = svnManager;
             var cts = Volatile.Read(ref _updateCTS);
-            if (cts == null || !svnManager.IsUpdateRunning) return;
+            if (cts == null || manager == null || !manager.IsUpdateRunning) return;
 
-            SVNLogBridge.LogToOutput("<color=#8B0000>><b>[SVN]</b> Cancel requested...</color>");
-            svnManager.WasUpdateCanceled = true;
-            svnManager.LastUpdateSucceeded = false;
+            if (!SVNLogBridge.IsShuttingDown)
+                SVNLogBridge.LogToOutput("<color=#8B0000>><b>[SVN]</b> Cancel requested...</color>");
+
+            manager.WasUpdateCanceled = true;
+            manager.LastUpdateSucceeded = false;
             try { cts.Cancel(); } catch (ObjectDisposedException) { }
             _sessionId = Guid.NewGuid();
 
-            svnManager.OperationInfo = NewOperationInfo(new SVNOperationInfo
+            manager.OperationInfo = NewOperationInfo(new SVNOperationInfo
             {
                 State = SVNOperationState.Canceled,
                 Message = "Cancel requested...",
                 Duration = 0,
-                Repo = svnManager.RepositoryUrl
+                Repo = manager.RepositoryUrl
             });
         }
 
@@ -217,21 +222,27 @@ namespace SVN.Core
 
         private async Task RunUpdateAfterRemoteCheckAsync(
     Task remoteCheck,
-    string revision)
+    string revision,
+    Guid expectedSession)
         {
             try
             {
-                await remoteCheck;
+                if (remoteCheck != null)
+                    await remoteCheck.ConfigureAwait(false);
             }
             catch
             {
                 // Update has priority over remote check.
             }
 
-            await ExecuteUpdateCoreAsync(
-                svnManager.WorkingDir,
-                revision,
-                _sessionId);
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+            if (expectedSession != _sessionId) return;
+
+            var manager = svnManager;
+            string workingDir = manager?.WorkingDir;
+            if (manager == null || string.IsNullOrWhiteSpace(workingDir)) return;
+
+            await ExecuteUpdateCoreAsync(workingDir, revision, expectedSession).ConfigureAwait(false);
         }
 
         private void CancelRemoteCheck()
@@ -251,22 +262,29 @@ namespace SVN.Core
 
         private async Task ExecuteUpdateCoreAsync(string targetPath, string targetRevision, Guid session)
         {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             if (session != _sessionId) return;
 
-            var statusModule = svnManager.GetModule<SVNStatus>();
+            var manager = svnManager;
+            if (manager == null) return;
+
+            var statusModule = manager.GetModule<SVNStatus>();
             statusModule?.CancelCurrentRefresh();
 
             var localCts = new CancellationTokenSource();
             CancellationToken token = localCts.Token;
 
-            _updateCTS = localCts;
-            svnManager.IsUpdateRunning = true;
-            svnManager.LastUpdateSucceeded = false;
+            var prevCts = Interlocked.Exchange(ref _updateCTS, localCts);
+            if (prevCts != null && !ReferenceEquals(prevCts, localCts))
+                ScheduleCtsDispose(prevCts);
+
+            manager.IsUpdateRunning = true;
+            manager.LastUpdateSucceeded = false;
             IsProcessing = true;
 
             SVNBar svnBar = null;
             var stopwatch = Stopwatch.StartNew();
-            var oldSnapshot = svnManager.CurrentSnapshot;
+            var oldSnapshot = manager.CurrentSnapshot;
             string oldRevision = oldSnapshot?.Revision ?? "Unknown";
             bool svnCommandCompleted = false;
 
@@ -279,12 +297,13 @@ namespace SVN.Core
 
             try
             {
-                if (session != _sessionId) throw new OperationCanceledException(token);
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown || session != _sessionId)
+                    throw new OperationCanceledException(token);
 
                 int waitCount = 0;
                 while (statusModule != null && statusModule.IsProcessing && waitCount < 50)
                 {
-                    await Task.Delay(20, token);
+                    await Task.Delay(20, token).ConfigureAwait(false);
                     waitCount++;
                 }
 
@@ -306,8 +325,8 @@ namespace SVN.Core
                 string commandLabel = isRevisionTarget ? $"update to revision {targetRevision}" : "update";
 
                 // Pre-update rewizja WC (marker interrupted ma priorytet)
-                string markerReason = svnManager.GetUpdateInterruptedReason(svnManager.WorkingDir);
-                string markerPreRev = svnManager.GetUpdateInterruptedPreRev(svnManager.WorkingDir);
+                string markerReason = manager.GetUpdateInterruptedReason(targetPath);
+                string markerPreRev = manager.GetUpdateInterruptedPreRev(targetPath);
 
                 if (!string.IsNullOrEmpty(markerReason) && !string.IsNullOrEmpty(markerPreRev) && markerPreRev != "Unknown")
                 {
@@ -320,7 +339,7 @@ namespace SVN.Core
                 {
                     try
                     {
-                        string infoBefore = await SvnRunner.GetInfoAsync(targetPath, token);
+                        string infoBefore = await SvnRunner.GetInfoAsync(targetPath, token).ConfigureAwait(false);
                         token.ThrowIfCancellationRequested();
                         string probedRev = ParseRevisionFromInfo(infoBefore);
                         if (!string.IsNullOrEmpty(probedRev) && probedRev != "Unknown")
@@ -334,21 +353,21 @@ namespace SVN.Core
                     }
                 }
 
-                if (svnManager.CurrentSnapshot != null && !string.IsNullOrEmpty(oldRevision) && oldRevision != "Unknown")
-                    svnManager.CurrentSnapshot.Revision = oldRevision;
+                if (manager.CurrentSnapshot != null && !string.IsNullOrEmpty(oldRevision) && oldRevision != "Unknown")
+                    manager.CurrentSnapshot.Revision = oldRevision;
 
-                svnManager.MarkUpdateRunning();
+                manager.MarkUpdateRunning();
 
-                svnBar = svnManager.GetModule<SVNBar>();
-                string projectName = svnManager.CurrentProject?.projectName ?? Path.GetFileName(targetPath);
+                svnBar = manager.GetModule<SVNBar>();
+                string projectName = manager.CurrentProject?.projectName ?? Path.GetFileName(targetPath);
                 svnBar?.BeginUpdate(projectName);
 
-                svnManager.OperationInfo = NewOperationInfo(UpdatingMsg($"Running SVN {commandLabel}..."));
+                manager.OperationInfo = NewOperationInfo(UpdatingMsg($"Running SVN {commandLabel}..."));
 
-                await svnManager.CancelBackgroundTasksAsync();
+                await manager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
                 SVNLogBridge.LogToOutput("<b>[SVN]</b> Waiting for free SVN command queue...");
-                await SvnRunner.WaitForSemaphoreFreeAsync(token);
+                await SvnRunner.WaitForSemaphoreFreeAsync(token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (session != _sessionId) throw new OperationCanceledException(token);
                 SVNLogBridge.LogToOutput("<b>[SVN]</b> Queue free - proceeding with update.");
@@ -356,7 +375,7 @@ namespace SVN.Core
                 if (preUpdateCleanup)
                 {
                     SVNLogBridge.LogToOutput("<b>[SVN]</b> Pre-update cleanup...");
-                    await SVNClean.CleanupAsync(targetPath, token);
+                    await SVNClean.CleanupAsync(targetPath, token).ConfigureAwait(false);
                     SVNLogBridge.LogToOutput("<b>[SVN]</b> Cleanup completed.");
                 }
 
@@ -366,7 +385,7 @@ namespace SVN.Core
                 {
                     try
                     {
-                        string statusOutput = await SvnRunner.RunAsync("status -u", targetPath, token: token);
+                        string statusOutput = await SvnRunner.RunAsync("status -u", targetPath, token: token).ConfigureAwait(false);
                         token.ThrowIfCancellationRequested();
                         if (!string.IsNullOrWhiteSpace(statusOutput))
                         {
@@ -402,15 +421,15 @@ namespace SVN.Core
                     try
                     {
                         string listUrl = null;
-                        try { listUrl = await SvnRunner.GetRepoUrlAsync(targetPath); }
+                        try { listUrl = await SvnRunner.GetRepoUrlAsync(targetPath).ConfigureAwait(false); }
                         catch (OperationCanceledException) { throw; }
                         catch { }
-                        if (string.IsNullOrWhiteSpace(listUrl)) listUrl = svnManager.RepositoryUrl;
+                        if (string.IsNullOrWhiteSpace(listUrl)) listUrl = manager.RepositoryUrl;
 
                         if (!string.IsNullOrWhiteSpace(listUrl))
                         {
                             SVNLogBridge.LogToOutput("<b>[SVN]</b> Fetching file sizes for byte-weighted progress...");
-                            incomingSizes = await FetchIncomingSizesAsync(targetPath, listUrl, token);
+                            incomingSizes = await FetchIncomingSizesAsync(targetPath, listUrl, token).ConfigureAwait(false);
                             token.ThrowIfCancellationRequested();
                             foreach (var p in outOfDatePaths)
                                 if (incomingSizes.TryGetValue(p, out long s)) totalBytes += s;
@@ -474,7 +493,7 @@ namespace SVN.Core
                         (line) => OnSvnLiveLine(line, token, session,
                             ref uCount, ref gCount, ref aCount, ref dCount, ref cCount, ref rCount,
                             ref processed, totalUpdates, svnErrors, seenErrors, deletedPaths),
-                        token);
+                        token).ConfigureAwait(false);
 
                     token.ThrowIfCancellationRequested();
                     if (session != _sessionId) throw new OperationCanceledException(token);
@@ -488,10 +507,10 @@ namespace SVN.Core
                             SVNLogBridge.LogToOutput(
                                 "<color=yellow><b>[SVN]</b> Update blocked by locked/busy files — cleanup + retry. " +
                                 "Close the editor/UE if open.</color>");
-                            try { await SVNClean.CleanupAsync(targetPath, token); }
+                            try { await SVNClean.CleanupAsync(targetPath, token).ConfigureAwait(false); }
                             catch (OperationCanceledException) { throw; }
                             catch { }
-                            await Task.Delay(500, token);
+                            await Task.Delay(500, token).ConfigureAwait(false);
                             continue;
                         }
 
@@ -513,7 +532,7 @@ namespace SVN.Core
                 string newRevision = targetRevision ?? "Unknown";
                 try
                 {
-                    string infoAfter = await SvnRunner.GetInfoAsync(targetPath, token);
+                    string infoAfter = await SvnRunner.GetInfoAsync(targetPath, token).ConfigureAwait(false);
                     token.ThrowIfCancellationRequested();
                     newRevision = ParseRevisionFromInfo(infoAfter);
                 }
@@ -526,17 +545,17 @@ namespace SVN.Core
                 }
 
                 stopwatch.Stop();
-                svnManager.LastUpdateSucceeded = true;
-                svnManager.OperationInfo = NewOperationInfo(new SVNOperationInfo
+                manager.LastUpdateSucceeded = true;
+                manager.OperationInfo = NewOperationInfo(new SVNOperationInfo
                 {
                     State = SVNOperationState.Success,
                     Message = $"{commandLabel} completed successfully",
                     Duration = stopwatch.Elapsed.TotalSeconds,
-                    Repo = svnManager.RepositoryUrl
+                    Repo = manager.RepositoryUrl
                 });
                 SVNStatus.ClearLockCache();
-                svnManager.DiskChangesDetected = true;
-                svnManager.ClearUpdateInterrupted();
+                manager.DiskChangesDetected = true;
+                manager.ClearUpdateInterrupted();
 
                 // Post-update sync
                 SvnSyncReport sync = null;
@@ -546,7 +565,7 @@ namespace SVN.Core
 
                     try
                     {
-                        sync = await SyncWithServerAsync(deletedPaths, targetPath, token);
+                        sync = await SyncWithServerAsync(deletedPaths, targetPath, token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception sex)
@@ -561,20 +580,20 @@ namespace SVN.Core
                     LogUpdateReport(isRevisionTarget, targetRevision, oldRevision, newRevision,
                         stopwatch.Elapsed.TotalSeconds, uCount, aCount, dCount, gCount, rCount, cCount, sync);
 
-                    if (!svnManager.WasUpdateCanceled && statusModule != null)
-                        await statusModule.RefreshModifiedInternal();
+                    if (!manager.WasUpdateCanceled && statusModule != null)
+                        await statusModule.RefreshModifiedInternal().ConfigureAwait(false);
 
-                    if (!svnManager.WasUpdateCanceled && svnBar != null)
+                    if (!manager.WasUpdateCanceled && svnBar != null)
                     {
-                        var snap = svnManager.CurrentSnapshot ?? new SVNProjectInfoSnapshot();
+                        var snap = manager.CurrentSnapshot ?? new SVNProjectInfoSnapshot();
                         snap.Revision = newRevision;
 
-                        string newAuthor = await GetAuthorForRevision(svnManager.WorkingDir, newRevision, token);
+                        string newAuthor = await GetAuthorForRevision(manager.WorkingDir, newRevision, token).ConfigureAwait(false);
                         if (!string.IsNullOrEmpty(newAuthor)) snap.Author = newAuthor;
 
                         snap.IsValid = true;
-                        svnManager.CurrentSnapshot = snap;
-                        await svnBar.EndUpdate(snap);
+                        manager.CurrentSnapshot = snap;
+                        await svnBar.EndUpdate(snap).ConfigureAwait(false);
                     }
                 }
                 catch (OperationCanceledException) { throw; }
@@ -587,53 +606,55 @@ namespace SVN.Core
             catch (OperationCanceledException)
             {
                 stopwatch.Stop();
-                svnManager.LastUpdateSucceeded = svnCommandCompleted;
+                manager.LastUpdateSucceeded = svnCommandCompleted;
 
                 if (!svnCommandCompleted)
                 {
-                    svnManager.MarkUpdateInterrupted(
-                        "Update canceled by user.");
+                    manager.MarkUpdateInterrupted("Update canceled by user.");
                 }
                 else
                 {
-                    svnManager.ClearUpdateInterrupted();
+                    manager.ClearUpdateInterrupted();
                 }
 
-                svnManager.OperationInfo = NewOperationInfo(new SVNOperationInfo
+                manager.OperationInfo = NewOperationInfo(new SVNOperationInfo
                 {
                     State = svnCommandCompleted ? SVNOperationState.Success : SVNOperationState.Canceled,
                     Message = svnCommandCompleted
                         ? "Update completed; post-processing cancelled"
                         : "Update canceled by user",
                     Duration = stopwatch.Elapsed.TotalSeconds,
-                    Repo = svnManager.RepositoryUrl
+                    Repo = manager.RepositoryUrl
                 });
 
-                if (svnCommandCompleted)
+                if (!SVNLogBridge.IsShuttingDown)
                 {
-                    SVNStatus.ClearLockCache();
-                    svnManager.DiskChangesDetected = true;
-                    var note = new StringBuilder();
-                    note.AppendLine("\n<color=#FFAA00><b>=========================================</b></color>");
-                    note.AppendLine("<color=#FFAA00><b>       UPDATE COMPLETED (post-step cancelled)</b></color>");
-                    note.AppendLine("<color=#FFAA00><b>=========================================</b></color>");
-                    note.AppendLine("  SVN update finished successfully.");
-                    note.AppendLine("  Post-processing (refresh/report) was cancelled — press Refresh.");
-                    note.AppendLine("<color=#FFAA00><b>=========================================</b></color>");
-                    SVNLogBridge.LogLine(note.ToString(), false);
-                }
-                else
-                {
-                    svnManager.CurrentSnapshot = oldSnapshot;
-                    svnBar?.EndUpdateFailed(oldSnapshot);
-                    var cancelReport = new StringBuilder();
-                    cancelReport.AppendLine("\n<color=#FFAA00><b>=========================================</b></color>");
-                    cancelReport.AppendLine("<color=#FFAA00><b>          UPDATE CANCELED               </b></color>");
-                    cancelReport.AppendLine("<color=#FFAA00><b>=========================================</b></color>");
-                    cancelReport.AppendLine($"  Process aborted after <b>{stopwatch.Elapsed.TotalSeconds:F2}s</b>.");
-                    cancelReport.AppendLine("  Working copy may need another Update to finish.");
-                    cancelReport.AppendLine("<color=#FFAA00><b>=========================================</b></color>");
-                    SVNLogBridge.LogLine(cancelReport.ToString(), false);
+                    if (svnCommandCompleted)
+                    {
+                        SVNStatus.ClearLockCache();
+                        manager.DiskChangesDetected = true;
+                        var note = new StringBuilder();
+                        note.AppendLine("\n<color=#FFAA00><b>=========================================</b></color>");
+                        note.AppendLine("<color=#FFAA00><b>       UPDATE COMPLETED (post-step cancelled)</b></color>");
+                        note.AppendLine("<color=#FFAA00><b>=========================================</b></color>");
+                        note.AppendLine("  SVN update finished successfully.");
+                        note.AppendLine("  Post-processing (refresh/report) was cancelled — press Refresh.");
+                        note.AppendLine("<color=#FFAA00><b>=========================================</b></color>");
+                        SVNLogBridge.LogLine(note.ToString(), false);
+                    }
+                    else
+                    {
+                        manager.CurrentSnapshot = oldSnapshot;
+                        svnBar?.EndUpdateFailed(oldSnapshot);
+                        var cancelReport = new StringBuilder();
+                        cancelReport.AppendLine("\n<color=#FFAA00><b>=========================================</b></color>");
+                        cancelReport.AppendLine("<color=#FFAA00><b>          UPDATE CANCELED               </b></color>");
+                        cancelReport.AppendLine("<color=#FFAA00><b>=========================================</b></color>");
+                        cancelReport.AppendLine($"  Process aborted after <b>{stopwatch.Elapsed.TotalSeconds:F2}s</b>.");
+                        cancelReport.AppendLine("  Working copy may need another Update to finish.");
+                        cancelReport.AppendLine("<color=#FFAA00><b>=========================================</b></color>");
+                        SVNLogBridge.LogLine(cancelReport.ToString(), false);
+                    }
                 }
                 _progress?.Clear();
             }
@@ -641,44 +662,52 @@ namespace SVN.Core
             {
                 stopwatch.Stop();
 
-                if (ex.Message.Contains("locked") || ex.Message.Contains("E155004") || ex.Message.Contains("E7200"))
+                string msg = ex.Message ?? string.Empty;
+                bool needsCleanup =
+                    msg.IndexOf("E155004", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("E155037", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("E7200", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (needsCleanup)
                 {
                     try
                     {
-                        if (localCts != null && !localCts.IsCancellationRequested)
-                            await SVNClean.CleanupAsync(targetPath, localCts.Token);
+                        if (!localCts.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+                            await SVNClean.CleanupAsync(targetPath, localCts.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) { }
                     catch { }
                 }
 
-                svnManager.LastUpdateSucceeded = svnCommandCompleted;
+                manager.LastUpdateSucceeded = svnCommandCompleted;
                 if (!svnCommandCompleted)
                 {
-                    svnManager.MarkUpdateInterrupted(
-                        $"Update error: {ex.Message}");
+                    manager.MarkUpdateInterrupted($"Update error: {msg}");
                 }
                 else
                 {
-                    svnManager.ClearUpdateInterrupted();
+                    manager.ClearUpdateInterrupted();
                 }
 
-                svnManager.OperationInfo = NewOperationInfo(new SVNOperationInfo
+                manager.OperationInfo = NewOperationInfo(new SVNOperationInfo
                 {
                     State = SVNOperationState.Failed,
-                    Message = ex.Message,
+                    Message = msg,
                     Duration = stopwatch.Elapsed.TotalSeconds,
-                    Repo = svnManager.RepositoryUrl
+                    Repo = manager.RepositoryUrl
                 });
 
-                var failureReport = new StringBuilder();
-                failureReport.AppendLine("\n<color=#B22222><b>=========================================</b></color>");
-                failureReport.AppendLine("<color=#B22222><b>            UPDATE FAILED                </b></color>");
-                failureReport.AppendLine("<color=#B22222><b>=========================================</b></color>");
-                failureReport.AppendLine($"  Execution crashed after <b>{stopwatch.Elapsed.TotalSeconds:F2}s</b>.");
-                failureReport.AppendLine($"  Error message: <color=#E6E6E6>{ex.Message}</color>");
-                failureReport.AppendLine("<color=#B22222><b>=========================================</b></color>");
-                SVNLogBridge.LogLine(failureReport.ToString(), false);
+                if (!SVNLogBridge.IsShuttingDown)
+                {
+                    var failureReport = new StringBuilder();
+                    failureReport.AppendLine("\n<color=#B22222><b>=========================================</b></color>");
+                    failureReport.AppendLine("<color=#B22222><b>            UPDATE FAILED                </b></color>");
+                    failureReport.AppendLine("<color=#B22222><b>=========================================</b></color>");
+                    failureReport.AppendLine($"  Execution crashed after <b>{stopwatch.Elapsed.TotalSeconds:F2}s</b>.");
+                    failureReport.AppendLine($"  Error message: <color=#E6E6E6>{msg}</color>");
+                    failureReport.AppendLine("<color=#B22222><b>=========================================</b></color>");
+                    SVNLogBridge.LogLine(failureReport.ToString(), false);
+                }
 
                 _progress?.Clear();
             }
@@ -694,12 +723,17 @@ namespace SVN.Core
                 }
                 catch { }
 
-                svnManager.IsUpdateRunning = false;
+                manager.IsUpdateRunning = false;
                 IsProcessing = false;
 
-                if (ReferenceEquals(Volatile.Read(ref _updateCTS), localCts)) _updateCTS = null;
-                _ = Task.Delay(1000).ContinueWith(_ => { try { localCts.Dispose(); } catch { } });
-                _runningTask = null;
+                var current = Interlocked.CompareExchange(ref _updateCTS, null, localCts);
+                if (ReferenceEquals(current, localCts))
+                    ScheduleCtsDispose(localCts);
+                else
+                    ScheduleCtsDispose(localCts);
+
+                if (ReferenceEquals(_runningTask, Task.CompletedTask) || _runningTask?.IsCompleted == true)
+                    _runningTask = null;
             }
         }
 
@@ -726,49 +760,36 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(line))
                 return;
 
-            // Preserve leading spaces because SVN uses two status columns.
             string rawLine = line.TrimEnd('\r', '\n');
             string trimmed = rawLine.Trim();
 
-            if (trimmed.Length > 0 &&
-                trimmed.All(c => c == '@' || c == '*' || c == ' '))
+            if (trimmed.Length > 0 && trimmed.All(c => c == '@' || c == '*' || c == ' '))
                 return;
 
-            if (trimmed.StartsWith("*****") ||
-                trimmed.StartsWith("@@@@@"))
+            if (trimmed.StartsWith("*****", StringComparison.Ordinal) ||
+                trimmed.StartsWith("@@@@@", StringComparison.Ordinal))
                 return;
 
-            // ---------------------------------------------------------
-            // ERRORS
-            // ---------------------------------------------------------
-
-            if (trimmed.StartsWith("[SVN ERROR]", StringComparison.Ordinal))
+            const string errorTag = "[SVN ERROR]";
+            if (trimmed.StartsWith(errorTag, StringComparison.Ordinal))
             {
-                string err = trimmed.Replace("[SVN ERROR]", "").Trim();
-
+                string err = trimmed.Substring(errorTag.Length).Trim();
                 if (err.Length > 0 && seenErrors.Add(err))
                 {
                     svnErrors.Add(err);
-
-                    SVNLogBridge.LogToOutput(
-                        $"<color=#B22222><b>[SVN ERROR]</b> {err}</color>");
+                    SVNLogBridge.LogToOutput($"<color=#B22222><b>[SVN ERROR]</b> {err}</color>");
                 }
-
                 return;
             }
 
             if (trimmed.StartsWith("svn: ", StringComparison.Ordinal))
             {
                 string err = trimmed.Substring(5).Trim();
-
                 if (err.Length > 0 && seenErrors.Add(err))
                 {
                     svnErrors.Add(err);
-
-                    SVNLogBridge.LogToOutput(
-                        $"<color=#B22222><b>[SVN ERROR]</b> {err}</color>");
+                    SVNLogBridge.LogToOutput($"<color=#B22222><b>[SVN ERROR]</b> {err}</color>");
                 }
-
                 return;
             }
 
@@ -777,23 +798,13 @@ namespace SVN.Core
                 if (seenErrors.Add(trimmed))
                 {
                     svnErrors.Add(trimmed);
-
-                    SVNLogBridge.LogToOutput(
-                        $"<color=#B22222><b>[SVN ERROR]</b> {trimmed}</color>");
+                    SVNLogBridge.LogToOutput($"<color=#B22222><b>[SVN ERROR]</b> {trimmed}</color>");
                 }
-
                 return;
             }
 
-            if (token.IsCancellationRequested)
+            if (token.IsCancellationRequested || session != _sessionId)
                 return;
-
-            if (session != _sessionId)
-                return;
-
-            // ---------------------------------------------------------
-            // INFORMATION LINES
-            // ---------------------------------------------------------
 
             if (trimmed.StartsWith("Updating", StringComparison.Ordinal) ||
                 trimmed.StartsWith("At revision", StringComparison.Ordinal) ||
@@ -813,36 +824,19 @@ namespace SVN.Core
 
             if (trimmed.StartsWith("Skipped", StringComparison.Ordinal))
             {
-                SVNLogBridge.LogToOutput(
-                    $"<color=yellow><b>[SVN]</b> {trimmed}</color>");
-
+                SVNLogBridge.LogToOutput($"<color=yellow><b>[SVN]</b> {trimmed}</color>");
                 return;
             }
-
-            // ---------------------------------------------------------
-            // PROGRESS
-            // Preserve the original processed counting behavior.
-            // ---------------------------------------------------------
 
             processed++;
 
             string displayLine;
             string itemPath = null;
 
-            // IMPORTANT: use rawLine, not trimmed.
-            char contentStatus =
-                rawLine.Length > 0 ? rawLine[0] : ' ';
+            char contentStatus = rawLine.Length > 0 ? rawLine[0] : ' ';
+            char propStatus = rawLine.Length > 1 ? rawLine[1] : ' ';
+            char activeStatus = contentStatus != ' ' ? contentStatus : propStatus;
 
-            char propStatus =
-                rawLine.Length > 1 ? rawLine[1] : ' ';
-
-            char activeStatus =
-                contentStatus != ' '
-                    ? contentStatus
-                    : propStatus;
-
-            // SVN update notification has two status columns,
-            // followed by a separator and the path.
             bool validStatus =
                 rawLine.Length > 2 &&
                 rawLine[2] == ' ' &&
@@ -850,42 +844,20 @@ namespace SVN.Core
 
             if (validStatus)
             {
-                char status = activeStatus;
-
-                string path = SvnRunner.SanitizeSvnPath(
-                    rawLine.Substring(2).TrimStart());
-
+                string path = SvnRunner.SanitizeSvnPath(rawLine.Substring(2).TrimStart());
                 itemPath = path;
 
-                switch (status)
+                switch (activeStatus)
                 {
-                    case 'U':
-                        uCount++;
-                        break;
-
-                    case 'A':
-                        aCount++;
-                        break;
-
-                    case 'D':
-                        dCount++;
-                        deletedPaths.Add(path);
-                        break;
-
-                    case 'C':
-                        cCount++;
-                        break;
-
-                    case 'G':
-                        gCount++;
-                        break;
-
-                    case 'R':
-                        rCount++;
-                        break;
+                    case 'U': uCount++; break;
+                    case 'A': aCount++; break;
+                    case 'D': dCount++; deletedPaths.Add(path); break;
+                    case 'C': cCount++; break;
+                    case 'G': gCount++; break;
+                    case 'R': rCount++; break;
                 }
 
-                string prefix = status switch
+                string prefix = activeStatus switch
                 {
                     'U' => "= Updated",
                     'A' => "+ Added",
@@ -893,7 +865,7 @@ namespace SVN.Core
                     'C' => "x Conflict",
                     'G' => "~ Merged",
                     'R' => "~ Replaced",
-                    _ => $"  {status}"
+                    _ => $"  {activeStatus}"
                 };
 
                 displayLine = $"{prefix}: {path}";
@@ -903,39 +875,14 @@ namespace SVN.Core
                 displayLine = trimmed;
             }
 
-            // ---------------------------------------------------------
-            // PROGRESS DISPLAY
-            // ---------------------------------------------------------
+            string progressStr = totalUpdates > 0
+                ? (processed > totalUpdates
+                    ? $" ({totalUpdates}/{totalUpdates}, +{processed - totalUpdates} extra)"
+                    : $" ({processed}/{totalUpdates})")
+                : string.Empty;
 
-            string progressStr;
-
-            if (totalUpdates > 0)
-            {
-                int shown = Math.Min(processed, totalUpdates);
-
-                if (processed > totalUpdates)
-                {
-                    progressStr =
-                        $" ({totalUpdates}/{totalUpdates}, +{processed - totalUpdates} extra)";
-                }
-                else
-                {
-                    progressStr = $" ({shown}/{totalUpdates})";
-                }
-            }
-            else
-            {
-                progressStr = "";
-            }
-
-            bool isConflictLine =
-                itemPath != null && activeStatus == 'C';
-
-            _progress?.OnItem(
-                itemPath,
-                displayLine,
-                progressStr,
-                isConflictLine);
+            bool isConflictLine = itemPath != null && activeStatus == 'C';
+            _progress?.OnItem(itemPath, displayLine, progressStr, isConflictLine);
         }
 
         private static bool IsSameOrChildPath(
@@ -1102,16 +1049,20 @@ namespace SVN.Core
         // ===================================================================
 
         private async Task<(List<string> tree, List<string> text, List<string> prop)> ScanConflictsAsync(
-            string workingDir, CancellationToken token)
+    string workingDir, CancellationToken token)
         {
             var tree = new List<string>();
             var text = new List<string>();
             var prop = new List<string>();
 
+            var treeSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var textSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var propSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             string statusOut;
             try
             {
-                statusOut = await SvnRunner.RunAsync("status --non-interactive", workingDir, token: token);
+                statusOut = await SvnRunner.RunAsync("status --non-interactive", workingDir, token: token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
             }
             catch (OperationCanceledException) { throw; }
@@ -1125,11 +1076,11 @@ namespace SVN.Core
             {
                 if (line.Length < 8) continue;
                 string rel = SvnRunner.SanitizeSvnPath(line.Substring(7).Trim());
-                if (rel.Length == 0 || rel.StartsWith("..")) continue;
+                if (rel.Length == 0 || rel.StartsWith("..", StringComparison.Ordinal)) continue;
 
-                if (line[6] == 'C') { if (!tree.Contains(rel)) tree.Add(rel); }
-                if (line[0] == 'C') { if (!text.Contains(rel)) text.Add(rel); }
-                if (line[1] == 'C') { if (!prop.Contains(rel)) prop.Add(rel); }
+                if (line[6] == 'C' && treeSet.Add(rel)) tree.Add(rel);
+                if (line[0] == 'C' && textSet.Add(rel)) text.Add(rel);
+                if (line[1] == 'C' && propSet.Add(rel)) prop.Add(rel);
             }
 
             return (tree, text, prop);
@@ -1305,10 +1256,10 @@ namespace SVN.Core
                 var removed = new List<string>();
                 foreach (var pattern in buildArtifactPaths)
                 {
-                    foreach (var sub in EnumerateMatchingDirs(rootAbs, pattern))
+                    foreach (var sub in EnumerateMatchingDirs(rootAbs, pattern, token))
                     {
                         token.ThrowIfCancellationRequested();
-                        if (await ForceDeleteFilesystemEntryAsync(sub, token))
+                        if (await ForceDeleteFilesystemEntryAsync(sub, token).ConfigureAwait(false))
                             removed.Add(Path.GetRelativePath(workingDir, sub).Replace('\\', '/'));
                     }
                 }
@@ -1318,29 +1269,62 @@ namespace SVN.Core
             }
         }
 
-        private static IEnumerable<string> EnumerateMatchingDirs(string rootAbs, string pattern)
+        private static IEnumerable<string> EnumerateMatchingDirs(
+    string rootAbs,
+    string pattern,
+    CancellationToken token = default)
         {
-            string direct = Path.Combine(rootAbs, pattern);
-            if (Directory.Exists(direct)) yield return direct;
+            if (string.IsNullOrEmpty(rootAbs) || string.IsNullOrEmpty(pattern))
+                yield break;
 
-            List<string> nested;
+            string direct = Path.Combine(rootAbs, pattern);
+            if (Directory.Exists(direct))
+                yield return direct;
+
+            IEnumerator<string> enumerator = null;
             try
             {
-                nested = Directory.EnumerateDirectories(rootAbs, "*", SearchOption.AllDirectories).ToList();
+                enumerator = Directory.EnumerateDirectories(rootAbs, "*", SearchOption.AllDirectories).GetEnumerator();
             }
             catch
             {
-                nested = new List<string>();
+                yield break;
             }
 
-            foreach (var dir in nested)
+            using (enumerator)
             {
-                string name = null;
-                try { name = Path.GetFileName(dir); }
-                catch { }
+                while (true)
+                {
+                    token.ThrowIfCancellationRequested();
 
-                if (name != null && string.Equals(name, pattern, StringComparison.OrdinalIgnoreCase))
-                    yield return dir;
+                    bool moved;
+                    try
+                    {
+                        moved = enumerator.MoveNext();
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        continue;
+                    }
+                    catch (IOException)
+                    {
+                        continue;
+                    }
+
+                    if (!moved)
+                        break;
+
+                    string dir = enumerator.Current;
+                    if (string.Equals(dir, direct, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    string name = null;
+                    try { name = Path.GetFileName(dir); }
+                    catch { }
+
+                    if (name != null && string.Equals(name, pattern, StringComparison.OrdinalIgnoreCase))
+                        yield return dir;
+                }
             }
         }
 
@@ -1830,75 +1814,47 @@ namespace SVN.Core
     string repoUrl,
     CancellationToken token)
         {
-            var sizes = new Dictionary<string, long>(
-                StringComparer.OrdinalIgnoreCase);
+            var sizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
             if (string.IsNullOrWhiteSpace(repoUrl))
                 return sizes;
 
             string url = repoUrl.Trim().TrimEnd('/');
-
             token.ThrowIfCancellationRequested();
-
-            // ---------------------------------------------------------
-            // CACHE READ
-            // ---------------------------------------------------------
 
             lock (_sizesCacheLock)
             {
                 bool cacheValid =
                     _sizesCache != null &&
                     _sizesCache.Count > 0 &&
-                    string.Equals(
-                        url,
-                        _sizesCacheUrl,
-                        StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(url, _sizesCacheUrl, StringComparison.OrdinalIgnoreCase) &&
                     DateTime.UtcNow - _sizesCacheTime < SizesCacheTtl;
 
                 if (cacheValid)
                 {
-                    SVNLogBridge.LogToOutput(
-                        "<b>[SVN]</b> Byte weights from cache.");
-
-                    return new Dictionary<string, long>(
-                        _sizesCache,
-                        StringComparer.OrdinalIgnoreCase);
+                    SVNLogBridge.LogToOutput("<b>[SVN]</b> Byte weights from cache.");
+                    return new Dictionary<string, long>(_sizesCache, StringComparer.OrdinalIgnoreCase);
                 }
             }
 
-            // ---------------------------------------------------------
-            // FETCH
-            // ---------------------------------------------------------
-
             string xml = await SvnRunner.RunAsync(
-                $"list --xml -R \"{url}\"",
-                workingDir,
-                token: token);
-
+                $"list --xml -R \"{url}\"", workingDir, token: token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
 
             if (string.IsNullOrWhiteSpace(xml))
                 return sizes;
 
-            // ---------------------------------------------------------
-            // PARSE
-            // ---------------------------------------------------------
-
             try
             {
                 int start = xml.IndexOf('<');
                 int end = xml.LastIndexOf('>');
-
                 if (start < 0 || end <= start)
                     return sizes;
 
-                var doc = new XmlDocument();
-
-                doc.LoadXml(
-                    xml.Substring(start, end - start + 1));
+                var doc = new XmlDocument { XmlResolver = null };
+                doc.LoadXml(xml.Substring(start, end - start + 1));
 
                 XmlNodeList lists = doc.SelectNodes("//list");
-
                 if (lists == null)
                     return sizes;
 
@@ -1906,60 +1862,35 @@ namespace SVN.Core
                 {
                     token.ThrowIfCancellationRequested();
 
-                    string listPath = (
-                        listNode.Attributes?["path"]?.Value ?? "")
-                        .Trim()
-                        .Replace('\\', '/')
-                        .TrimEnd('/');
+                    string listPath = (listNode.Attributes?["path"]?.Value ?? "")
+                        .Trim().Replace('\\', '/').TrimEnd('/');
 
-                    int idx = listPath.IndexOf(
-                        url,
-                        StringComparison.OrdinalIgnoreCase);
-
+                    int idx = listPath.IndexOf(url, StringComparison.OrdinalIgnoreCase);
                     if (idx >= 0)
                         listPath = listPath.Substring(idx + url.Length);
 
                     listPath = listPath.Trim('/');
 
-                    foreach (XmlNode entry in listNode.SelectNodes("entry"))
+                    XmlNodeList entries = listNode.SelectNodes("entry");
+                    if (entries == null) continue;
+
+                    foreach (XmlNode entry in entries)
                     {
                         token.ThrowIfCancellationRequested();
 
-                        if (!string.Equals(
-                            entry.Attributes?["kind"]?.Value,
-                            "file",
-                            StringComparison.OrdinalIgnoreCase))
-                        {
+                        if (!string.Equals(entry.Attributes?["kind"]?.Value, "file", StringComparison.OrdinalIgnoreCase))
                             continue;
-                        }
 
-                        string name =
-                            entry.SelectSingleNode("name")?.InnerText;
-
-                        XmlNode sizeNode =
-                            entry.SelectSingleNode("size");
-
-                        if (string.IsNullOrEmpty(name) ||
-                            sizeNode == null)
-                        {
+                        string name = entry.SelectSingleNode("name")?.InnerText;
+                        XmlNode sizeNode = entry.SelectSingleNode("size");
+                        if (string.IsNullOrEmpty(name) || sizeNode == null)
                             continue;
-                        }
 
-                        if (!long.TryParse(
-                            sizeNode.InnerText,
-                            out long size))
-                        {
+                        if (!long.TryParse(sizeNode.InnerText, NumberStyles.Integer, CultureInfo.InvariantCulture, out long size))
                             continue;
-                        }
 
-                        string rel = string.IsNullOrEmpty(listPath)
-                            ? name
-                            : listPath + "/" + name;
-
-                        rel = rel
-                            .Replace('\\', '/')
-                            .TrimStart('/');
-
+                        string rel = string.IsNullOrEmpty(listPath) ? name : listPath + "/" + name;
+                        rel = rel.Replace('\\', '/').TrimStart('/');
                         if (rel.Length > 0)
                             sizes[rel] = size;
                     }
@@ -1971,25 +1902,15 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogToOutput(
-                    $"<color=yellow>[SVN] Size weights parse failed: {ex.Message}</color>");
-
-                return new Dictionary<string, long>(
-                    StringComparer.OrdinalIgnoreCase);
+                SVNLogBridge.LogToOutput($"<color=yellow>[SVN] Size weights parse failed: {ex.Message}</color>");
+                return new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             }
 
             token.ThrowIfCancellationRequested();
 
-            // ---------------------------------------------------------
-            // CACHE WRITE
-            // ---------------------------------------------------------
-
             lock (_sizesCacheLock)
             {
-                _sizesCache = new Dictionary<string, long>(
-                    sizes,
-                    StringComparer.OrdinalIgnoreCase);
-
+                _sizesCache = new Dictionary<string, long>(sizes, StringComparer.OrdinalIgnoreCase);
                 _sizesCacheUrl = url;
                 _sizesCacheTime = DateTime.UtcNow;
             }
@@ -2133,9 +2054,15 @@ namespace SVN.Core
 
             try
             {
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown)
+                    return;
+
                 SVNLogBridge.LogLine("<i>Checking remote changes...</i>");
-                string output = await SvnRunner.RunAsync("status -u", root, token: token);
+                string output = await SvnRunner.RunAsync("status -u", root, token: token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
+
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown)
+                    return;
 
                 if (string.IsNullOrWhiteSpace(output))
                 {
@@ -2161,10 +2088,14 @@ namespace SVN.Core
                     return;
                 }
 
-                await EnrichWithCommitInfoAsync(report, token);
+                await EnrichWithCommitInfoAsync(report, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown)
+                    return;
 
                 string tempFile = null;
-                try { tempFile = await WriteRemoteChangesToTempFileAsync(report, token); }
+                try { tempFile = await WriteRemoteChangesToTempFileAsync(report, token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
@@ -2175,7 +2106,7 @@ namespace SVN.Core
                     $"<b>Summary:</b> Found <color=#FFAA00>{report.Items.Count}</color> items to update.");
                 LogRemoteChangeSummary(report);
 
-                if (tempFile != null)
+                if (tempFile != null && Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
                 {
                     OpenInEditor(tempFile);
                     SVNLogBridge.LogLine("<color=yellow>Full list opened in external text editor.</color>");
@@ -2183,18 +2114,20 @@ namespace SVN.Core
             }
             catch (OperationCanceledException)
             {
-                SVNLogBridge.LogLine("<color=yellow>Remote update check canceled.</color>");
+                if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogLine("<color=yellow>Remote update check canceled.</color>");
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogErrorToOutput($"[SVN] Remote check error: {ex.Message}");
+                if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogErrorToOutput($"[SVN] Remote check error: {ex.Message}");
             }
             finally
             {
                 IsProcessing = false;
                 if (ReferenceEquals(Volatile.Read(ref _remoteCheckCTS), cts))
                     _remoteCheckCTS = null;
-                _ = Task.Delay(1000).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
+                ScheduleCtsDispose(cts);
             }
         }
 
@@ -2472,7 +2405,7 @@ namespace SVN.Core
             if (string.IsNullOrEmpty(report.Url)) return sizes;
 
             string url = report.Url.TrimEnd('/');
-            string xml = await SvnRunner.RunAsync($"list --xml -R \"{url}\"", report.Root, token: token);
+            string xml = await SvnRunner.RunAsync($"list --xml -R \"{url}\"", report.Root, token: token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
 
             if (string.IsNullOrWhiteSpace(xml)) throw new Exception("empty 'svn list' output");
@@ -2481,7 +2414,7 @@ namespace SVN.Core
             int end = xml.LastIndexOf('>');
             if (start < 0 || end <= start) throw new Exception("'svn list' returned no XML data");
 
-            var doc = new XmlDocument();
+            var doc = new XmlDocument { XmlResolver = null };
             doc.LoadXml(xml.Substring(start, end - start + 1));
 
             XmlNodeList lists = doc.SelectNodes("//list");
@@ -2489,9 +2422,13 @@ namespace SVN.Core
 
             foreach (XmlNode listNode in lists)
             {
+                token.ThrowIfCancellationRequested();
                 string listRel = StripToRelative(listNode.Attributes?["path"]?.Value, report);
 
-                foreach (XmlNode entry in listNode.SelectNodes("entry"))
+                XmlNodeList entries = listNode.SelectNodes("entry");
+                if (entries == null) continue;
+
+                foreach (XmlNode entry in entries)
                 {
                     if (!string.Equals(entry.Attributes?["kind"]?.Value, "file",
                             StringComparison.OrdinalIgnoreCase)) continue;
@@ -2499,7 +2436,7 @@ namespace SVN.Core
                     string name = entry.SelectSingleNode("name")?.InnerText;
                     XmlNode sizeNode = entry.SelectSingleNode("size");
                     if (string.IsNullOrEmpty(name) || sizeNode == null) continue;
-                    if (!long.TryParse(sizeNode.InnerText, out long size)) continue;
+                    if (!long.TryParse(sizeNode.InnerText, NumberStyles.Integer, CultureInfo.InvariantCulture, out long size)) continue;
 
                     string rel = string.IsNullOrEmpty(listRel) ? name : listRel + "/" + name;
                     rel = rel.Replace('\\', '/').TrimStart('/');
@@ -2761,14 +2698,20 @@ namespace SVN.Core
             try
             {
                 string temp = Path.GetTempPath();
-                foreach (var file in Directory.GetFiles(temp, pattern))
+                DateTime cutoffUtc = DateTime.UtcNow.AddHours(-24);
+
+                foreach (string file in Directory.EnumerateFiles(temp, pattern))
                 {
-                    if (!File.Exists(file)) continue;
-                    var fi = new FileInfo(file);
-                    if (fi.CreationTime < DateTime.Now.AddHours(-24))
+                    try
                     {
-                        try { File.Delete(file); } catch { }
+                        DateTime createdUtc = File.GetCreationTimeUtc(file);
+                        if (createdUtc < cutoffUtc)
+                        {
+                            File.SetAttributes(file, FileAttributes.Normal);
+                            File.Delete(file);
+                        }
                     }
+                    catch { }
                 }
             }
             catch { }
@@ -2823,17 +2766,236 @@ namespace SVN.Core
             CancelRemoteCheck();
 
             var cts = Interlocked.Exchange(ref _updateCTS, null);
-            if (cts != null)
+            var rcts = Interlocked.Exchange(ref _remoteCheckCTS, null);
+
+            ScheduleCtsDispose(cts);
+            ScheduleCtsDispose(rcts);
+        }
+
+        private static void ScheduleCtsDispose(CancellationTokenSource cts)
+        {
+            if (cts == null) return;
+            try { cts.Cancel(); } catch (ObjectDisposedException) { return; }
+
+            _ = Task.Run(async () =>
             {
-                try { cts.Cancel(); } catch { }
-                _ = Task.Delay(1000).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
+                try { await Task.Delay(1000).ConfigureAwait(false); }
+                catch { }
+                try { cts.Dispose(); } catch { }
+            });
+        }
+
+        public async Task UpdateSingleFileAsync(
+    string relativePath,
+    CancellationToken cancellationToken = default)
+        {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown)
+                return;
+
+            string root = svnManager?.WorkingDir;
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                PostToMainThread(() =>
+                {
+                    if (Volatile.Read(ref _disposed) == 1) return;
+                    SVNLogBridge.LogWarning("[Update File] Working Directory is not set!");
+                });
+                return;
             }
 
-            var rcts = Interlocked.Exchange(ref _remoteCheckCTS, null);
-            if (rcts != null)
+            if (!SVNShared.TryGetRelativePath(root, relativePath, out string safePath) ||
+                string.IsNullOrWhiteSpace(safePath))
             {
-                try { rcts.Cancel(); } catch { }
-                _ = Task.Delay(1000).ContinueWith(_ => { try { rcts.Dispose(); } catch { } });
+                PostToMainThread(() =>
+                {
+                    if (Volatile.Read(ref _disposed) == 1) return;
+                    SVNLogBridge.LogWarning("[Update File] Invalid path or outside working directory.");
+                });
+                return;
+            }
+
+            if (!TryStart())
+            {
+                PostToMainThread(() =>
+                {
+                    if (Volatile.Read(ref _disposed) == 1) return;
+                    SVNLogBridge.LogWarning("[Update File] Update operation already in progress.");
+                });
+                return;
+            }
+
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+            CancellationTokenSource linkedCts = null;
+            CancellationToken effectiveToken = timeoutCts.Token;
+
+            if (cancellationToken.CanBeCanceled)
+            {
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancellationToken);
+                effectiveToken = linkedCts.Token;
+            }
+
+            string escaped = SVNShared.EscapeSvnArg(safePath);
+            var sw = Stopwatch.StartNew();
+
+            try
+            {
+                string output = await SvnRunner.RunAsync(
+                    $"update \"{escaped}\"", root, false, effectiveToken).ConfigureAwait(false);
+                sw.Stop();
+
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown || effectiveToken.IsCancellationRequested)
+                    return;
+
+                string trimmed = string.IsNullOrWhiteSpace(output)
+                    ? "Completed with no output."
+                    : output.Trim();
+
+                string revInfo = ExtractRevisionSummary(trimmed);
+                bool hasConflict =
+                    trimmed.IndexOf("\nC ", StringComparison.Ordinal) >= 0 ||
+                    trimmed.StartsWith("C ", StringComparison.Ordinal) ||
+                    trimmed.IndexOf("Summary of conflicts:", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                string color = hasConflict ? "#FF5555" : "#4ADE80";
+                string timing = $" ({sw.Elapsed.TotalSeconds:F2}s{revInfo})";
+                string report =
+                    $"<color=#00D0FF><b>SVN UPDATE FILE:</b></color> {EscapeForTMP(safePath)}{timing}\n" +
+                    $"<color={color}>{EscapeForTMP(trimmed)}</color>";
+
+                PostToMainThread(() =>
+                {
+                    if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown)
+                        return;
+
+                    bool sameField = svnUI?.LogText != null && svnUI.LogText == svnUI.OutputText;
+                    if (sameField)
+                    {
+                        SVNLogBridge.LogLine(report, false);
+                        return;
+                    }
+
+                    if (svnUI?.OutputText != null)
+                        SVNLogBridge.LogToOutput(report);
+
+                    SVNLogBridge.LogLine(report, false);
+                });
+
+                if (svnManager != null &&
+                    Volatile.Read(ref _disposed) == 0 &&
+                    !SVNLogBridge.IsShuttingDown &&
+                    !effectiveToken.IsCancellationRequested)
+                {
+                    SVNStatus.ClearLockCache();
+                    svnManager.DiskChangesDetected = true;
+                    await Task.Yield();
+
+                    if (Volatile.Read(ref _disposed) == 0 &&
+                        !SVNLogBridge.IsShuttingDown &&
+                        !effectiveToken.IsCancellationRequested)
+                    {
+                        await svnManager.RefreshStatus(force: true).ConfigureAwait(false);
+
+                        if (Volatile.Read(ref _disposed) == 0 &&
+                            !SVNLogBridge.IsShuttingDown &&
+                            !effectiveToken.IsCancellationRequested)
+                        {
+                            await RefreshStatusBarAfterUpdateAsync(safePath, forceRemoteCheck: !hasConflict).ConfigureAwait(false);
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                sw.Stop();
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown)
+                    return;
+
+                PostToMainThread(() =>
+                {
+                    if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown)
+                        return;
+
+                    SVNLogBridge.LogWarning(
+                        $"[Update File] Timed out or cancelled for '{safePath}' after {sw.Elapsed.TotalSeconds:F2}s.");
+                });
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
+                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown)
+                    return;
+
+                string msg = ex.Message ?? string.Empty;
+                bool needsCleanup =
+                    msg.IndexOf("E155037", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("Previous operation has not finished", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool unversioned =
+                    msg.IndexOf("is not under version control", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("W155010", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    msg.IndexOf("W200005", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                PostToMainThread(() =>
+                {
+                    if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown)
+                        return;
+
+                    if (needsCleanup)
+                    {
+                        SVNLogBridge.LogWarning(
+                            $"[Update File] Interrupted SVN operation detected for '{safePath}' ({sw.Elapsed.TotalSeconds:F2}s). Run Cleanup before retrying.");
+                    }
+                    else if (unversioned)
+                    {
+                        SVNLogBridge.LogLine(
+                            $"<color=#FFB84D>SVN UPDATE FILE:</color> {EscapeForTMP(safePath)} ({sw.Elapsed.TotalSeconds:F2}s) — Not under version control.",
+                            false);
+                    }
+                    else
+                    {
+                        SVNLogBridge.LogError($"[Update File] Failed for '{safePath}' ({sw.Elapsed.TotalSeconds:F2}s): {msg}");
+                    }
+                });
+            }
+            finally
+            {
+                linkedCts?.Dispose();
+                End();
+            }
+        }
+
+        private static string ExtractRevisionSummary(string svnOutput)
+        {
+            if (string.IsNullOrEmpty(svnOutput)) return string.Empty;
+            var match = Regex.Match(svnOutput, @"(?:At|Updated to)\s+revision\s+(\d+)", RegexOptions.IgnoreCase);
+            return match.Success ? $", r{match.Groups[1].Value}" : string.Empty;
+        }
+
+        private static string EscapeForTMP(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            return s.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
+        }
+
+        private async Task RefreshStatusBarAfterUpdateAsync(string filePath = null, bool forceRemoteCheck = true)
+        {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown || svnManager == null)
+                return;
+
+            var bar = svnManager.GetModule<SVNBar>();
+            if (bar == null || bar.CurrentState != BarState.Idle)
+                return;
+
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(filePath))
+                    await bar.NotifySingleFileUpdatedAsync(filePath, forceRemoteCheck).ConfigureAwait(false);
+                else
+                    await bar.RefreshNowAsync(forceRemoteCheck: forceRemoteCheck, isRefreshing: true).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                if (!SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogWarning($"[Update] Status bar refresh failed: {ex.Message}");
             }
         }
     }

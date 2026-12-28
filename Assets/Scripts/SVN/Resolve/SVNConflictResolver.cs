@@ -39,6 +39,9 @@ namespace SVN.Core
 
         private async Task SafeCleanupAsync(CancellationToken token)
         {
+            if (token.IsCancellationRequested || SVNLogBridge.IsShuttingDown)
+                return;
+
             try
             {
                 await SvnRunner.RunAsync("cleanup", _svnManager.WorkingDir, true, token).ConfigureAwait(false);
@@ -46,7 +49,8 @@ namespace SVN.Core
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                _logBoth($"<color=#FFAA00>Post-resolve cleanup failed:</color> {ex.Message}");
+                if (!SVNLogBridge.IsShuttingDown)
+                    _logBoth($"<color=#FFAA00>Post-resolve cleanup failed:</color> {ex.Message}");
             }
         }
 
@@ -156,10 +160,11 @@ namespace SVN.Core
                 return false;
             }
 
+            string normalizedPath = SVNPathUtilities.NormalizePath(path);
             await _svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
             string fullPath = Path.Combine(_svnManager.WorkingDir, path);
 
-            var data = _cache.Get(path);
+            var data = _cache.Get(normalizedPath) ?? _cache.Get(path);
             if (data?.Type == SVNConflictType.Tree)
             {
                 _logBoth($"<color=#FFAA00>Tree conflict requires explicit strategy (Mine/Theirs/Base/Delete):</color> {path}");
@@ -171,7 +176,7 @@ namespace SVN.Core
 
             if (!isBinary
                 && File.Exists(fullPath)
-                && await _core.HasConflictMarkersAsync(fullPath).ConfigureAwait(false))
+                && await _core.HasConflictMarkersAsync(fullPath, token).ConfigureAwait(false))
             {
                 _logBoth($"<color=#FFAA00>Conflict markers still exist:</color> {path}");
                 return false;
@@ -189,7 +194,7 @@ namespace SVN.Core
             }
 
             await SafeCleanupAsync(token).ConfigureAwait(false);
-            _cache.Remove(path);
+            _cache.Remove(normalizedPath);
 
             if (isBinary)
                 _logBoth($"<color=green>Binary conflict marked resolved (working copy kept):</color> {path}");
@@ -211,7 +216,8 @@ namespace SVN.Core
             var conflicts = await _parser.GetConflictsAsync(_svnManager.WorkingDir, token).ConfigureAwait(false);
             conflicts = SVNPathUtilities.SortConflictsDeepestFirst(conflicts);
 
-            var paths = new List<string>();
+            var conflictByNormPath = new Dictionary<string, SVNConflictData>(conflicts.Count, StringComparer.OrdinalIgnoreCase);
+            var paths = new List<string>(conflicts.Count);
             int textCount = 0, binaryCount = 0;
 
             foreach (var c in conflicts)
@@ -223,6 +229,9 @@ namespace SVN.Core
                 }
                 if (c.Type == SVNConflictType.Binary) binaryCount++;
                 else textCount++;
+
+                string norm = SVNPathUtilities.NormalizePath(c.Path);
+                conflictByNormPath[norm] = c;
                 paths.Add(c.Path);
             }
 
@@ -232,31 +241,30 @@ namespace SVN.Core
             _logOverwrite($"<color=yellow>Starting {strategy} for {total} conflict(s) [text: {textCount}, binary: {binaryCount}] (deepest first)...</color>");
             int successCount = 0;
             var failedFiles = new List<string>();
+            bool isWorkingStrategy = strategy.Equals("working", StringComparison.OrdinalIgnoreCase);
 
             for (int i = 0; i < total; i++)
             {
                 token.ThrowIfCancellationRequested();
-                _logOverwrite($"<color=yellow>[{i + 1}/{total}] Resolving: {paths[i]}</color>");
+                string currentPath = paths[i];
+                _logOverwrite($"<color=yellow>[{i + 1}/{total}] Resolving: {currentPath}</color>");
 
-                if (strategy.Equals("working", StringComparison.OrdinalIgnoreCase))
+                if (isWorkingStrategy)
                 {
-                    var c = conflicts.FirstOrDefault(x =>
-                        SVNPathUtilities.NormalizePath(x.Path).Equals(
-                            SVNPathUtilities.NormalizePath(paths[i]), StringComparison.OrdinalIgnoreCase));
-
-                    if (c != null && c.Type != SVNConflictType.Binary)
+                    string norm = SVNPathUtilities.NormalizePath(currentPath);
+                    if (conflictByNormPath.TryGetValue(norm, out var c) && c.Type != SVNConflictType.Binary)
                     {
-                        string full = Path.Combine(_svnManager.WorkingDir, paths[i]);
-                        if (File.Exists(full) && await _core.HasConflictMarkersAsync(full).ConfigureAwait(false))
+                        string full = Path.Combine(_svnManager.WorkingDir, currentPath);
+                        if (File.Exists(full) && await _core.HasConflictMarkersAsync(full, token).ConfigureAwait(false))
                         {
-                            _logBoth($"<color=#FFAA00>Skipped (conflict markers still present):</color> {paths[i]}");
-                            failedFiles.Add(paths[i]);
+                            _logBoth($"<color=#FFAA00>Skipped (conflict markers still present):</color> {currentPath}");
+                            failedFiles.Add(currentPath);
                             continue;
                         }
                     }
                 }
 
-                var result = await _core.ResolveSingleCoreSilentAsync(paths[i], strategy, token).ConfigureAwait(false);
+                var result = await _core.ResolveSingleCoreSilentAsync(currentPath, strategy, token).ConfigureAwait(false);
                 if (result.success) successCount++;
                 else failedFiles.Add(result.path);
             }

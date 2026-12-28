@@ -58,7 +58,7 @@ namespace SVN.Core
                     "Repository root is required.",
                     nameof(repoRoot));
 
-            string path = input.Trim();
+            string path = input.Trim().Trim('/');
 
             if (!ValidateSourceInput(path))
                 throw new ArgumentException(
@@ -74,17 +74,12 @@ namespace SVN.Core
 
             string relativePath;
 
-            if (path.StartsWith("branches/", StringComparison.OrdinalIgnoreCase))
+            if (path.StartsWith("branches/", StringComparison.OrdinalIgnoreCase) ||
+                path.StartsWith("tags/", StringComparison.OrdinalIgnoreCase) ||
+                path.StartsWith("trunk/", StringComparison.OrdinalIgnoreCase) ||
+                path.Equals("trunk", StringComparison.OrdinalIgnoreCase))
             {
-                relativePath = "branches/" + path.Substring("branches/".Length);
-            }
-            else if (path.StartsWith("tags/", StringComparison.OrdinalIgnoreCase))
-            {
-                relativePath = "tags/" + path.Substring("tags/".Length);
-            }
-            else if (path.Equals("trunk", StringComparison.OrdinalIgnoreCase))
-            {
-                relativePath = "trunk";
+                relativePath = path;
             }
             else
             {
@@ -102,12 +97,17 @@ namespace SVN.Core
         public static string EscapeSvnArg(string arg)
         {
             if (string.IsNullOrWhiteSpace(arg))
-                return arg;
+                return string.Empty;
 
-            if (arg.Contains(' ') || arg.Contains('"'))
-                return "\"" + arg.Replace("\"", "\\\"") + "\"";
+            string cleaned = arg.Replace("\0", string.Empty).Trim();
+            if (cleaned.Length == 0)
+                return string.Empty;
 
-            return arg.Replace("\"", "\\\"");
+            string escaped = cleaned.Replace("\"", "\\\"");
+            if (escaped.IndexOfAny(new[] { ' ', '\t', '\r', '\n' }) >= 0 || escaped.Contains('"'))
+                return "\"" + escaped + "\"";
+
+            return escaped;
         }
     }
 }

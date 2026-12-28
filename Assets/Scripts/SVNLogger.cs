@@ -1,5 +1,7 @@
 using System;
+using System.Globalization;
 using System.IO;
+using System.Text;
 using UnityEngine;
 
 namespace SVN.Core
@@ -7,21 +9,16 @@ namespace SVN.Core
     public static class SVNLogger
     {
         private static string logFilePath;
-        private static volatile bool initialized = false;
+        private static volatile bool initialized;
         private static readonly object FileLock = new object();
 
-        // === FIX K2: limit rozmiaru — rotacja przy starcie sesji (zachowujemy
-        // poprzednią jako .1). Bez tego AppendAllText per linia rosło w dziesiątki
-        // MB na długich sesjach z checkoutami.
+        // Limit rozmiaru pliku sesji: rotacja przy starcie oraz w trakcie pracy.
         private const long MaxLogSizeBytes = 8 * 1024 * 1024; // 8 MB
 
         public static void Initialize()
         {
-            // === FIX K1: całość pod lockiem + double-check. Wcześniej check-then-act
-            // z puli wątków: dwóch producentów naraz → podwójny truncate (wzajemne
-            // cięcie nagłówka/logów) oraz wariant z odczytem initialized==true
-            // PRZED ustawieniem logFilePath (brak bariery) → AppendAllText(null)
-            // połknięte przez catch = logi znikają bezgłośnie.
+            bool justInitialized = false;
+
             lock (FileLock)
             {
                 if (initialized) return;
@@ -29,43 +26,43 @@ namespace SVN.Core
                 try
                 {
                     string folderPath = SVNPrefs.PersistentDataPath;
+                    if (string.IsNullOrWhiteSpace(folderPath))
+                        folderPath = Application.persistentDataPath;
+
+                    Directory.CreateDirectory(folderPath);
                     logFilePath = Path.Combine(folderPath, "svn_session.log");
 
-                    // === FIX K2: rotacja — poprzednia sesja zostaje jako .1.
-                    try
-                    {
-                        if (File.Exists(logFilePath))
-                        {
-                            string prev = logFilePath + ".1";
-                            if (File.Exists(prev)) File.Delete(prev);
-                            File.Move(logFilePath, prev);
-                        }
-                    }
-                    catch { }
+                    RotateLogFileLocked(logFilePath);
 
-                    // === FIX drobiazg: czysty tekst do PLIKU (rich-text to UI).
-                    File.WriteAllText(logFilePath, $"=== SVN SESSION LOG START: {DateTime.Now} ===\n");
-                    File.AppendAllText(logFilePath, $"OS: {SystemInfo.operatingSystem}\n");
-                    File.AppendAllText(logFilePath, $"Path: {Application.dataPath}\n\n");
+                    var header = new StringBuilder(256);
+                    header.Append("=== SVN SESSION LOG START: ")
+                          .Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture))
+                          .AppendLine(" ===");
+                    header.Append("OS: ").AppendLine(SystemInfo.operatingSystem);
+                    header.Append("Path: ").AppendLine(Application.dataPath);
+                    header.AppendLine();
 
-                    // Subskrypcja ZANIM initialized=true — handler działa na kompletnym stanie.
+                    File.WriteAllText(logFilePath, header.ToString(), Encoding.UTF8);
+
+                    Application.logMessageReceived -= HandleUnityLog;
                     Application.logMessageReceived += HandleUnityLog;
                     initialized = true;
-
-                    SVNLogBridge.LogToOutput("<color=green>[SVN] Logger initialized successfully.</color>");
+                    justInitialized = true;
                 }
                 catch (Exception e)
                 {
-                    // Inicjalizacja padła — NIE ustawiamy initialized (LogToFile
-                    // będzie grzecznie pomijać zamiast rzucać na null path).
+                    initialized = false;
                     Debug.LogWarning($"[SVNLogger] Init failed: {e.Message}");
                 }
             }
+
+            if (justInitialized && !SVNLogBridge.IsShuttingDown)
+            {
+                try { SVNLogBridge.LogToOutput("<color=green>[SVN] Logger initialized successfully.</color>"); }
+                catch { }
+            }
         }
 
-        // === FIX K3: odsubskrybowanie — SVNLogBridge.Shutdown woła to; bez tego
-        // przy wyłączonym Domain Reload każdy Play dokładał kolejny handler
-        // i każda linia Debug.Log lądowała w pliku N×.
         public static void Shutdown()
         {
             lock (FileLock)
@@ -78,48 +75,130 @@ namespace SVN.Core
 
         private static void HandleUnityLog(string logString, string stackTrace, LogType type)
         {
-            if (!initialized) return;
+            if (!initialized || SVNLogBridge.IsShuttingDown) return;
 
-            string logEntry = $"[{DateTime.Now:HH:mm:ss}] [{type}] {logString}\n";
+            string timestamp = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            string cleanMessage = StripRichText(logString);
 
-            if (type == LogType.Error || type == LogType.Exception)
+            var sb = new StringBuilder(cleanMessage.Length + 64);
+            sb.Append('[').Append(timestamp).Append("] [").Append(type).Append("] ").AppendLine(cleanMessage);
+
+            if ((type == LogType.Error || type == LogType.Exception) && !string.IsNullOrEmpty(stackTrace))
             {
-                logEntry += $"ST: {stackTrace}\n";
+                sb.Append("ST: ").AppendLine(stackTrace);
             }
 
-            AppendLine(logEntry);
+            AppendLine(sb.ToString());
         }
 
         public static void OpenLogFolder()
         {
-            Application.OpenURL("file://" + SVNPrefs.PersistentDataPath);
+            try
+            {
+                string folderPath = !string.IsNullOrEmpty(logFilePath)
+                    ? Path.GetDirectoryName(logFilePath)
+                    : SVNPrefs.PersistentDataPath;
+
+                if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath))
+                    return;
+
+                string uri = new Uri(folderPath + Path.DirectorySeparatorChar).AbsoluteUri;
+                Application.OpenURL(uri);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[SVNLogger] OpenLogFolder failed: {e.Message}");
+            }
         }
 
         public static void LogToFile(string message, string tag)
         {
-            // === FIX K1: guard — po porażce inicjalizacji (initialized == false
-            // mimo próby) pomijamy cicho, zamiast AppendAllText(null path).
+            if (SVNLogBridge.IsShuttingDown) return;
+
             if (!initialized)
             {
                 Initialize();
                 if (!initialized) return;
             }
 
-            string logEntry = $"[{DateTime.Now:HH:mm:ss}] [{tag}] {message}\n";
-            AppendLine(logEntry);
+            string timestamp = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            string safeTag = string.IsNullOrWhiteSpace(tag) ? "LOG" : StripRichText(tag);
+            string safeMessage = StripRichText(message);
+
+            AppendLine($"[{timestamp}] [{safeTag}] {safeMessage}\n");
         }
 
         private static void AppendLine(string logEntry)
         {
+            if (string.IsNullOrEmpty(logEntry)) return;
+
             try
             {
                 lock (FileLock)
                 {
-                    if (string.IsNullOrEmpty(logFilePath)) return;   // === FIX K1: defensive
-                    File.AppendAllText(logFilePath, logEntry);
+                    if (!initialized || string.IsNullOrEmpty(logFilePath)) return;
+
+                    RotateIfNeededLocked(logFilePath, Encoding.UTF8.GetByteCount(logEntry));
+                    File.AppendAllText(logFilePath, logEntry, Encoding.UTF8);
                 }
             }
             catch { }
+        }
+
+        private static void RotateIfNeededLocked(string path, int incomingBytes)
+        {
+            try
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists) return;
+
+                if (info.Length + incomingBytes > MaxLogSizeBytes)
+                {
+                    RotateLogFileLocked(path);
+                }
+            }
+            catch { }
+        }
+
+        private static void RotateLogFileLocked(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return;
+
+                string prev = path + ".1";
+                if (File.Exists(prev)) File.Delete(prev);
+                File.Move(path, prev);
+            }
+            catch { }
+        }
+
+        private static string StripRichText(string input)
+        {
+            if (string.IsNullOrEmpty(input)) return string.Empty;
+
+            int firstLt = input.IndexOf('<');
+            if (firstLt < 0) return input;
+
+            var sb = new StringBuilder(input.Length);
+            int i = 0;
+            while (i < input.Length)
+            {
+                if (input[i] == '<')
+                {
+                    int closeIdx = input.IndexOf('>', i + 1);
+                    if (closeIdx >= 0)
+                    {
+                        i = closeIdx + 1;
+                        continue;
+                    }
+                }
+
+                sb.Append(input[i]);
+                i++;
+            }
+
+            return sb.ToString();
         }
     }
 }

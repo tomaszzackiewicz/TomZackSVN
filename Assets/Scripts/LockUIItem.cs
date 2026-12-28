@@ -1,16 +1,20 @@
-using System.Collections.Generic;
-using System.Runtime.CompilerServices;
-using UnityEngine;
-using TMPro;
-using UnityEngine.UI;
 using System;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Text;
+using TMPro;
+using UnityEngine;
+using UnityEngine.UI;
+using SVN.Core;
 
 public class LockUIItem : MonoBehaviour
 {
+    [Header("Text References")]
     public TextMeshProUGUI fileText;
     public TextMeshProUGUI infoText;
     public TextMeshProUGUI commentText;
 
+    [Header("Action Controls")]
     public Button stealButton;
     public TextMeshProUGUI stealButtonText;
     public Button breakButton;
@@ -21,46 +25,65 @@ public class LockUIItem : MonoBehaviour
     private Action _breakAction;
     private TMP_Text _panelConsole;
 
-    private bool _awaitingStealConfirmation = false;
-    private float _stealTimer = 0f;
-    private Color _originalStealColor;
+    private bool _colorsInitialized;
+    private Color _originalStealColor = Color.white;
+    private Color _originalBreakColor = Color.white;
 
-    private bool _awaitingBreakConfirmation = false;
-    private float _breakTimer = 0f;
-    private Color _originalBreakColor;
+    private bool _awaitingStealConfirmation;
+    private float _stealTimer;
+
+    private bool _awaitingBreakConfirmation;
+    private float _breakTimer;
 
     private const float ConfirmationTimeout = 3f;
 
-    // === FIX (O(n²) append): współdzielony bufor per-panel. Wcześniej
-    // `_panelConsole.text += msg` realokowało cały string przy każdej linii —
-    // przy 50 lockach × 20 linii = tysiące alokacji.
-    private static readonly ConditionalWeakTable<TMP_Text, System.Text.StringBuilder> _panelBuffers = new();
+    // Współdzielony bufor per-panel (O(n²) append fix): wiele LockUIItem
+    // dzielących ten sam TMP_Text korzysta z jednego StringBuilder-a.
+    private static readonly ConditionalWeakTable<TMP_Text, StringBuilder> _panelBuffers = new();
 
-    public void Setup(string path, string owner, string date, string comment, bool isMe, Action onStealAction, Action onBreakAction = null, TMP_Text panelConsole = null)
+    private void Awake()
     {
-        _path = path;
+        CaptureOriginalColorsIfNeeded();
+    }
+
+    private void OnDisable()
+    {
+        _awaitingStealConfirmation = false;
+        _awaitingBreakConfirmation = false;
+        _stealTimer = 0f;
+        _breakTimer = 0f;
+        enabled = false;
+    }
+
+    private void OnDestroy()
+    {
+        if (stealButton != null)
+            stealButton.onClick.RemoveListener(OnStealClick);
+
+        if (breakButton != null)
+            breakButton.onClick.RemoveListener(OnBreakClick);
+
+        _stealAction = null;
+        _breakAction = null;
+        _panelConsole = null;
+    }
+
+    public void Setup(
+        string path,
+        string owner,
+        string date,
+        string comment,
+        bool isMe,
+        Action onStealAction,
+        Action onBreakAction = null,
+        TMP_Text panelConsole = null)
+    {
+        _path = path ?? string.Empty;
         _stealAction = onStealAction;
         _breakAction = onBreakAction;
         _panelConsole = panelConsole;
 
-        // === NAJPIERW zapisz oryginalne kolory (przed Reset!)
-        if (stealButton != null)
-        {
-            var stealColors = stealButton.colors;
-            _originalStealColor = stealColors.normalColor;
-            _originalStealColor.a = 1f;
-            stealColors.normalColor = _originalStealColor;
-            stealButton.colors = stealColors;
-        }
-
-        if (breakButton != null)
-        {
-            var breakColors = breakButton.colors;
-            _originalBreakColor = breakColors.normalColor;
-            _originalBreakColor.a = 1f;
-            breakColors.normalColor = _originalBreakColor;
-            breakButton.colors = breakColors;
-        }
+        CaptureOriginalColorsIfNeeded();
 
         ResetStealState();
         ResetBreakState();
@@ -71,56 +94,92 @@ public class LockUIItem : MonoBehaviour
             return;
         }
 
-        string safePath = SanitizeRichText(path);
+        string safePath = SanitizeRichText(_path);
         string safeOwner = SanitizeRichText(owner);
         string safeComment = SanitizeRichText(comment);
 
         fileText.text = $"<b>Path:</b> {safePath}";
 
-        string formattedDate = date;
-        if (DateTime.TryParse(date, out DateTime parsedDate))
-            formattedDate = parsedDate.ToString("yyyy-MM-dd HH:mm");
+        string formattedDate = date ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(date) &&
+            DateTime.TryParse(
+                date,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind | DateTimeStyles.AllowWhiteSpaces,
+                out DateTime parsedDate))
+        {
+            formattedDate = parsedDate.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+        }
 
         infoText.text = $"<b>Owner:</b> {(isMe ? "<color=green>YOU</color>" : safeOwner)}\n" +
                         $"<size=90%><color=#E6E6E6>Date: {formattedDate}</color></size>";
 
         if (commentText != null)
-            commentText.text = string.IsNullOrEmpty(safeComment) ? "" : $"<i>\"{safeComment}\"</i>";
+            commentText.text = string.IsNullOrEmpty(safeComment) ? string.Empty : $"<i>\"{safeComment}\"</i>";
 
-        stealButton.gameObject.SetActive(!isMe);
-        if (breakButton != null) breakButton.gameObject.SetActive(!isMe);
+        bool showActions = !isMe;
+        stealButton.gameObject.SetActive(showActions);
+        if (breakButton != null)
+            breakButton.gameObject.SetActive(showActions);
 
-        stealButton.onClick.RemoveAllListeners();
+        stealButton.onClick.RemoveListener(OnStealClick);
         stealButton.onClick.AddListener(OnStealClick);
 
         if (breakButton != null)
         {
-            breakButton.onClick.RemoveAllListeners();
+            breakButton.onClick.RemoveListener(OnBreakClick);
             breakButton.onClick.AddListener(OnBreakClick);
         }
 
         enabled = false;
     }
 
-    // === FIX K1: całe ciało Update wykonywane tylko gdy component enabled
-    // (ustawiane w OnStealClick/OnBreakClick; reset wyłącza gdy oba stany nieaktywne).
+    private void CaptureOriginalColorsIfNeeded()
+    {
+        if (_colorsInitialized) return;
+
+        if (stealButton != null)
+        {
+            ColorBlock stealColors = stealButton.colors;
+            _originalStealColor = stealColors.normalColor;
+            _originalStealColor.a = 1f;
+            stealColors.normalColor = _originalStealColor;
+            stealButton.colors = stealColors;
+        }
+
+        if (breakButton != null)
+        {
+            ColorBlock breakColors = breakButton.colors;
+            _originalBreakColor = breakColors.normalColor;
+            _originalBreakColor.a = 1f;
+            breakColors.normalColor = _originalBreakColor;
+            breakButton.colors = breakColors;
+        }
+
+        _colorsInitialized = true;
+    }
+
     private void Update()
     {
         if (_awaitingStealConfirmation)
         {
             _stealTimer -= Time.deltaTime;
-            if (_stealTimer <= 0f) ResetStealState();
+            if (_stealTimer <= 0f)
+                ResetStealState();
         }
 
         if (_awaitingBreakConfirmation)
         {
             _breakTimer -= Time.deltaTime;
-            if (_breakTimer <= 0f) ResetBreakState();
+            if (_breakTimer <= 0f)
+                ResetBreakState();
         }
     }
 
     private void OnStealClick()
     {
+        if (stealButton == null) return;
+
         if (!_awaitingStealConfirmation)
         {
             _awaitingStealConfirmation = true;
@@ -128,8 +187,10 @@ public class LockUIItem : MonoBehaviour
             ResetBreakState();
             enabled = true;
 
-            if (stealButtonText != null) stealButtonText.text = "SURE?";
-            var colors = stealButton.colors;
+            if (stealButtonText != null)
+                stealButtonText.text = "SURE?";
+
+            ColorBlock colors = stealButton.colors;
             colors.normalColor = new Color(1f, 0f, 0f, 1f);
             stealButton.colors = colors;
 
@@ -137,14 +198,18 @@ public class LockUIItem : MonoBehaviour
         }
         else
         {
-            LogToPanel($"<color=#8B0000>>[Steal]</color> Force stealing lock: <b>{_path}</b>...");
-            _stealAction?.Invoke();
+            string safePath = SanitizeRichText(_path);
+            LogToPanel($"<color=#8B0000>>[Steal]</color> Force stealing lock: <b>{safePath}</b>...");
+            Action action = _stealAction;
             ResetStealState();
+            action?.Invoke();
         }
     }
 
     private void OnBreakClick()
     {
+        if (breakButton == null) return;
+
         if (!_awaitingBreakConfirmation)
         {
             _awaitingBreakConfirmation = true;
@@ -152,8 +217,10 @@ public class LockUIItem : MonoBehaviour
             ResetStealState();
             enabled = true;
 
-            if (breakButtonText != null) breakButtonText.text = "SURE?";
-            var colors = breakButton.colors;
+            if (breakButtonText != null)
+                breakButtonText.text = "SURE?";
+
+            ColorBlock colors = breakButton.colors;
             colors.normalColor = new Color(1f, 0.5f, 0f, 1f);
             breakButton.colors = colors;
 
@@ -161,9 +228,11 @@ public class LockUIItem : MonoBehaviour
         }
         else
         {
-            LogToPanel($"<color=#8B0000>>[Break]</color> Force breaking lock on server: <b>{_path}</b>...");
-            _breakAction?.Invoke();
+            string safePath = SanitizeRichText(_path);
+            LogToPanel($"<color=#8B0000>>[Break]</color> Force breaking lock on server: <b>{safePath}</b>...");
+            Action action = _breakAction;
             ResetBreakState();
+            action?.Invoke();
         }
     }
 
@@ -171,10 +240,13 @@ public class LockUIItem : MonoBehaviour
     {
         _awaitingStealConfirmation = false;
         _stealTimer = 0f;
-        if (stealButtonText != null) stealButtonText.text = "Steal Lock";
-        if (stealButton != null)
+
+        if (stealButtonText != null)
+            stealButtonText.text = "Steal Lock";
+
+        if (stealButton != null && _colorsInitialized)
         {
-            var colors = stealButton.colors;
+            ColorBlock colors = stealButton.colors;
             colors.normalColor = _originalStealColor;
             stealButton.colors = colors;
         }
@@ -187,10 +259,13 @@ public class LockUIItem : MonoBehaviour
     {
         _awaitingBreakConfirmation = false;
         _breakTimer = 0f;
-        if (breakButtonText != null) breakButtonText.text = "Break Lock";
-        if (breakButton != null)
+
+        if (breakButtonText != null)
+            breakButtonText.text = "Break Lock";
+
+        if (breakButton != null && _colorsInitialized)
         {
-            var colors = breakButton.colors;
+            ColorBlock colors = breakButton.colors;
             colors.normalColor = _originalBreakColor;
             breakButton.colors = colors;
         }
@@ -199,15 +274,11 @@ public class LockUIItem : MonoBehaviour
             enabled = false;
     }
 
-    // === FIX (O(n²) append): ConditionalWeakTable kluczowana instancją panelu —
-    // wiele LockUIItem dzielących ten sam TMP_Text ma JEDEN StringBuilder.
-    // Gdy panel zostanie wyczyszczony z zewnątrz (np. refresh locków), bufor
-    // sam się zsynchronizuje: pusty TMP_Text + niepusty sb → sb.Clear().
     private void LogToPanel(string msg)
     {
-        if (_panelConsole == null) return;
+        if (_panelConsole == null || SVNLogBridge.IsShuttingDown) return;
 
-        var sb = _panelBuffers.GetOrCreateValue(_panelConsole);
+        StringBuilder sb = _panelBuffers.GetOrCreateValue(_panelConsole);
 
         if (sb.Length > 0 && string.IsNullOrEmpty(_panelConsole.text))
             sb.Clear();
@@ -216,10 +287,10 @@ public class LockUIItem : MonoBehaviour
         _panelConsole.text = sb.ToString();
     }
 
-    private string SanitizeRichText(string input)
+    private static string SanitizeRichText(string input)
     {
-        if (string.IsNullOrEmpty(input)) return input;
-        return input.Replace("<", "").Replace(">", "");
+        if (string.IsNullOrEmpty(input)) return string.Empty;
+        return input.Replace("<", string.Empty).Replace(">", string.Empty);
     }
 
     /// <summary>
@@ -229,7 +300,7 @@ public class LockUIItem : MonoBehaviour
     public static void ResetPanelBuffer(TMP_Text panel)
     {
         if (panel == null) return;
-        if (_panelBuffers.TryGetValue(panel, out var sb))
+        if (_panelBuffers.TryGetValue(panel, out StringBuilder sb))
             sb.Clear();
     }
 }

@@ -1,6 +1,8 @@
-using System.Linq;
-using UnityEngine;
+using System;
+using System.Collections.Generic;
 using TMPro;
+using UnityEngine;
+using UnityEngine.Events;
 
 namespace SVN.Core
 {
@@ -9,67 +11,124 @@ namespace SVN.Core
         private SVNUI svnUI;
         private SVNManager svnManager;
         private SVNTerminal terminal;
+        private TMP_InputField _boundInputField;
 
-        private bool isExpanded = false;
+        private bool isExpanded;
+        private bool _isDestroyed;
 
-        // === FIX (listener leak): trzymaj delegat w polu, żeby móc usunąć.
-        private UnityEngine.Events.UnityAction<string> _terminalSubmitHandler;
+        private UnityAction<string> _terminalSubmitHandler;
+
+        private void Awake()
+        {
+            _terminalSubmitHandler = _ => ExecuteTerminalCommand();
+        }
 
         private void OnEnable()
+        {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
+
+            RefreshReferences();
+            terminal?.SetInputField(svnUI?.TerminalInputField);
+            BindTerminalInput(svnUI?.TerminalInputField);
+        }
+
+        private void Start()
+        {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
+
+            RefreshReferences();
+            terminal?.SetInputField(svnUI?.TerminalInputField);
+            BindTerminalInput(svnUI?.TerminalInputField);
+        }
+
+        private void OnDisable()
+        {
+            UnbindTerminalInput();
+        }
+
+        private void OnDestroy()
+        {
+            _isDestroyed = true;
+            UnbindTerminalInput();
+
+            _terminalSubmitHandler = null;
+            terminal = null;
+            svnManager = null;
+            svnUI = null;
+        }
+
+        private void RefreshReferences()
         {
             svnUI = SVNUI.Instance;
             svnManager = SVNManager.Instance;
             terminal = svnManager?.GetModule<SVNTerminal>();
         }
 
-        private void Start()
+        private void BindTerminalInput(TMP_InputField inputField)
         {
-            terminal?.SetInputField(svnUI?.TerminalInputField);
+            if (ReferenceEquals(_boundInputField, inputField))
+                return;
 
-            if (svnUI?.TerminalInputField != null)
-            {
-                // === FIX K1: JEDNO źródło prawdy dla Enter. Wcześniej onEndEdit
-                // (z kruchym Input.GetKeyDown w środku — onEndEdit odpala po Input
-                // w tej samej klatce, GetKeyDown często już false) + Update() z
-                // isFocused (focus znika dopiero następną klatkę) = komenda
-                // wykonywana PODWÓJNIE w jednej klatce (2× svn add/commit!).
-                // TMP ma onSubmit — wołane TYLKO przy Enter, bez Input-API.
-                _terminalSubmitHandler = _ => ExecuteTerminalCommand();
-                svnUI.TerminalInputField.onEndEdit.RemoveAllListeners();
-                svnUI.TerminalInputField.onSubmit.RemoveListener(_terminalSubmitHandler);
-                svnUI.TerminalInputField.onSubmit.AddListener(_terminalSubmitHandler);
-            }
+            UnbindTerminalInput();
+
+            _boundInputField = inputField;
+            if (_boundInputField == null || _terminalSubmitHandler == null)
+                return;
+
+            _boundInputField.onEndEdit.RemoveAllListeners();
+            _boundInputField.onSubmit.RemoveListener(_terminalSubmitHandler);
+            _boundInputField.onSubmit.AddListener(_terminalSubmitHandler);
         }
 
-        private void OnDestroy()
+        private void UnbindTerminalInput()
         {
-            // === FIX (listener leak): poprzednio onSubmit.AddListener w Start
-            // nigdy nie było sprzątane → przy SetActive(false)/(true) MainWindow
-            // (albo przeładowaniu sceny) listenery się mnożyły i komenda leciała
-            // N razy.
-            if (svnUI?.TerminalInputField != null && _terminalSubmitHandler != null)
-                svnUI.TerminalInputField.onSubmit.RemoveListener(_terminalSubmitHandler);
+            if (_boundInputField != null && _terminalSubmitHandler != null)
+            {
+                try { _boundInputField.onSubmit.RemoveListener(_terminalSubmitHandler); }
+                catch { }
+            }
+
+            _boundInputField = null;
         }
 
         public void ExecuteCommand() => ExecuteTerminalCommand();
 
         private T Module<T>() where T : SVNBase
         {
-            if (svnManager == null) svnManager = SVNManager.Instance;
-            var m = svnManager?.GetModule<T>();
-            if (m == null)
-                SVNLogBridge.LogError($"[MainWindow] {typeof(T).Name} module is not available.");
-            return m;
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return null;
+
+            if (svnManager == null)
+                svnManager = SVNManager.Instance;
+
+            T module = svnManager?.GetModule<T>();
+            if (module == null)
+                LogErrorSafe($"[MainWindow] {typeof(T).Name} module is not available.");
+
+            return module;
         }
 
         public void Button_ToggleExpand()
         {
-            var statusModule = Module<SVNStatus>();
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
+
+            SVNStatus statusModule = Module<SVNStatus>();
             if (statusModule == null) return;
 
             var data = statusModule.GetCurrentData();
+            bool anyExpanded = false;
 
-            bool anyExpanded = data != null && data.Any(e => e.IsFolder && e.IsExpanded);
+            if (data != null)
+            {
+                for (int i = 0; i < data.Count; i++)
+                {
+                    var entry = data[i];
+                    if (entry != null && entry.IsFolder && entry.IsExpanded)
+                    {
+                        anyExpanded = true;
+                        break;
+                    }
+                }
+            }
 
             if (anyExpanded)
             {
@@ -85,7 +144,14 @@ namespace SVN.Core
 
         public void ExecuteTerminalCommand()
         {
-            if (terminal == null) terminal = svnManager?.GetModule<SVNTerminal>() ?? SVNManager.Instance?.GetModule<SVNTerminal>();
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
+
+            if (terminal == null)
+            {
+                if (svnManager == null) svnManager = SVNManager.Instance;
+                terminal = svnManager?.GetModule<SVNTerminal>();
+            }
+
             terminal?.ExecuteTerminalCommand();
         }
 
@@ -93,37 +159,48 @@ namespace SVN.Core
 
         public void Button_CancelTerminalCommand()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             terminal?.Cancel();
             FocusTerminalInput();
         }
 
         public void Button_ClearTerminalLog()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
             terminal?.ClearLog();
             FocusTerminalInput();
         }
 
         private void FocusTerminalInput()
         {
-            if (svnUI?.TerminalInputField != null)
-            {
-                svnUI.TerminalInputField.text = "";
-                svnUI.TerminalInputField.ActivateInputField();
-            }
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
+
+            TMP_InputField input = _boundInputField ?? svnUI?.TerminalInputField;
+            if (input == null) return;
+
+            input.SetTextWithoutNotify(string.Empty);
+            input.Select();
+            input.ActivateInputField();
         }
 
         public void Button_ClearMainLog()
         {
-            SVNLogBridge.ClearConsole();
+            if (SVNLogBridge.IsShuttingDown) return;
+            try { SVNLogBridge.ClearConsole(); } catch { }
         }
 
         public void Button_ClearAllLogs()
         {
-            SVNLogBridge.ClearConsole();
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
+
+            try { SVNLogBridge.ClearConsole(); } catch { }
             terminal?.ClearLog();
 
             if (svnUI?.ResolveLogConsole != null)
-                SVNLogBridge.UpdateUIField(svnUI.ResolveLogConsole, "", "RESOLVE", false);
+            {
+                try { SVNLogBridge.UpdateUIField(svnUI.ResolveLogConsole, string.Empty, "RESOLVE", false); }
+                catch { }
+            }
 
             FocusTerminalInput();
         }
@@ -138,7 +215,11 @@ namespace SVN.Core
         public void Button_Explore() { var m = Module<SVNExternal>(); m?.OpenInExplorer(); }
         public void Button_ShowToCommit() { var m = Module<SVNCommit>(); m?.ShowWhatWillBeCommitted(); }
         public void Button_CheckRemoteModifications() { var m = Module<SVNUpdate>(); m?.CheckRemoteModificationsButton(); }
-        public void Button_OpenLogs() => SVNLogger.OpenLogFolder();
+        public void Button_OpenLogs()
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
+            try { SVNLogger.OpenLogFolder(); } catch { }
+        }
         public void Button_RevertAll() { var m = Module<SVNRevert>(); m?.RevertAll(); }
         public void Button_RevertSelected() { var m = Module<SVNRevert>(); m?.RevertSelected(); }
         public void Button_CancelRevert() { var m = Module<SVNRevert>(); m?.CancelRevert(); }
@@ -152,5 +233,11 @@ namespace SVN.Core
         public void Button_TakeSnapshot() { var m = Module<SVNSnapshot>(); m?.ExecuteCreateSnapshot(); }
         public void Button_RestoreSnapshot() { var m = Module<SVNSnapshot>(); m?.ExecuteRestoreSnapshot(); }
         public void Button_DeleteSnapshot() { var m = Module<SVNSnapshot>(); m?.ExecuteDeleteSnapshot(); }
+
+        private static void LogErrorSafe(string message)
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
+            try { SVNLogBridge.LogError(message); } catch { }
+        }
     }
 }

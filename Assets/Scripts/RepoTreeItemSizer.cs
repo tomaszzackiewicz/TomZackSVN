@@ -7,27 +7,53 @@ namespace SVN.Core
     [RequireComponent(typeof(LayoutElement))]
     public class RepoTreeItemSizer : MonoBehaviour
     {
-        public RectTransform childrenContainer;
+        [SerializeField] private RectTransform childrenContainer;
+        [SerializeField] private float rowHeight = 25f;
 
         private LayoutElement _layoutElement;
-        private float _rowHeight = 25f;
+        private bool _isDestroyed;
 
-        // === FIX (layout-rebuild loop): batch API. Wcześniej każde
-        // UpdateHeight() wołało ForceRebuildLayoutImmediate — przy N węzłach
-        // i N wywołań w jednej klatce dostajesz N² pracy na layoucie.
-        // Teraz: MarkDirty() kolejkuje, FlushDirty() odpala RAZ na klatkę.
-        private static readonly List<RepoTreeItemSizer> _dirtyQueue = new List<RepoTreeItemSizer>();
+        private static readonly List<RepoTreeItemSizer> _dirtyQueue = new List<RepoTreeItemSizer>(64);
+        private static readonly List<RepoTreeItemSizer> _flushBuffer = new List<RepoTreeItemSizer>(64);
         private static bool _flushScheduled;
+        private static bool _quitHookRegistered;
 
-        void Awake()
+        public RectTransform ChildrenContainer
         {
+            get => childrenContainer;
+            set => childrenContainer = value;
+        }
+
+        public float RowHeight
+        {
+            get => rowHeight;
+            set => rowHeight = Mathf.Max(0f, value);
+        }
+
+        private void Awake()
+        {
+            _isDestroyed = false;
             _layoutElement = GetComponent<LayoutElement>();
+            EnsureQuitHook();
+        }
+
+        private void OnEnable()
+        {
+            _isDestroyed = false;
+            EnsureQuitHook();
         }
 
         private void OnDisable()
         {
-            // Unikaj trzymania martwej referencji w kolejce po zniszczeniu.
             _dirtyQueue.Remove(this);
+        }
+
+        private void OnDestroy()
+        {
+            _isDestroyed = true;
+            _dirtyQueue.Remove(this);
+            _layoutElement = null;
+            childrenContainer = null;
         }
 
         /// <summary>
@@ -36,28 +62,43 @@ namespace SVN.Core
         /// </summary>
         public void UpdateHeight()
         {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
+
+            if (_layoutElement == null)
+                _layoutElement = GetComponent<LayoutElement>();
+
             if (_layoutElement == null || childrenContainer == null) return;
 
-            float targetHeight = _rowHeight;
+            float targetHeight = Mathf.Max(0f, rowHeight);
 
-            if (childrenContainer.gameObject.activeSelf)
+            if (childrenContainer.gameObject.activeInHierarchy)
             {
-                // ForceRebuild to ostateczność — tylko dla pojedynczego wywołania.
                 LayoutRebuilder.ForceRebuildLayoutImmediate(childrenContainer);
-                targetHeight += childrenContainer.rect.height;
+                float childHeight = childrenContainer.rect.height;
+                if (childHeight > 0f && !float.IsNaN(childHeight) && !float.IsInfinity(childHeight))
+                    targetHeight += childHeight;
             }
 
-            _layoutElement.preferredHeight = targetHeight;
+            if (!Mathf.Approximately(_layoutElement.preferredHeight, targetHeight))
+                _layoutElement.preferredHeight = targetHeight;
         }
 
         /// <summary>
-        /// === FIX (perf): wersja batched. Wołaj zamiast UpdateHeight(), gdy
-        /// zmieniasz wiele węzłów w jednej klatce (np. CollapseAll / rozwijanie
-        /// całej ścieżki). Wewnętrzny flush odpala się raz na Canvas.willRenderCanvases.
+        /// Wersja batched. Wołaj zamiast UpdateHeight(), gdy zmieniasz wiele
+        /// węzłów w jednej klatce. Flush odpala się raz na Canvas.willRenderCanvases.
         /// </summary>
         public void MarkDirty()
         {
-            if (_dirtyQueue.Contains(this)) return;
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown) return;
+            if (!isActiveAndEnabled) return;
+
+            EnsureQuitHook();
+
+            for (int i = 0; i < _dirtyQueue.Count; i++)
+            {
+                if (ReferenceEquals(_dirtyQueue[i], this))
+                    return;
+            }
 
             _dirtyQueue.Add(this);
 
@@ -72,15 +113,58 @@ namespace SVN.Core
             Canvas.willRenderCanvases -= FlushDirty;
             _flushScheduled = false;
 
-            // Kopia — UpdateHeight może (teoretycznie) dodać kolejne do kolejki.
-            var snapshot = _dirtyQueue.ToArray();
+            if (_dirtyQueue.Count == 0) return;
+
+            _flushBuffer.Clear();
+            for (int i = 0; i < _dirtyQueue.Count; i++)
+            {
+                RepoTreeItemSizer item = _dirtyQueue[i];
+                if (item != null && !item._isDestroyed)
+                    _flushBuffer.Add(item);
+            }
             _dirtyQueue.Clear();
 
-            foreach (var sizer in snapshot)
+            // Najpierw głębsze węzły (większy Depth / głębokość w hierarchii),
+            // żeby rodzice czytali już przeliczone wysokości dzieci.
+            _flushBuffer.Sort((a, b) => GetHierarchyDepth(b).CompareTo(GetHierarchyDepth(a)));
+
+            for (int i = 0; i < _flushBuffer.Count; i++)
             {
-                if (sizer == null) continue;
+                RepoTreeItemSizer sizer = _flushBuffer[i];
+                if (sizer == null || sizer._isDestroyed || !sizer.isActiveAndEnabled)
+                    continue;
+
                 sizer.UpdateHeight();
             }
+
+            _flushBuffer.Clear();
+        }
+
+        private static int GetHierarchyDepth(RepoTreeItemSizer sizer)
+        {
+            int depth = 0;
+            Transform current = sizer.transform;
+            while (current != null && current.parent != null)
+            {
+                depth++;
+                current = current.parent;
+            }
+            return depth;
+        }
+
+        private static void EnsureQuitHook()
+        {
+            if (_quitHookRegistered) return;
+            _quitHookRegistered = true;
+            Application.quitting += HandleApplicationQuitting;
+        }
+
+        private static void HandleApplicationQuitting()
+        {
+            Canvas.willRenderCanvases -= FlushDirty;
+            _flushScheduled = false;
+            _dirtyQueue.Clear();
+            _flushBuffer.Clear();
         }
     }
 }

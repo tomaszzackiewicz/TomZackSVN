@@ -15,6 +15,7 @@ namespace SVN.Core
         private readonly string _shelfFolder;
         private CancellationTokenSource _cts;
         private int _processingFlag;
+        private int _ownsProcessing;
         private int _disposed;
         private readonly SynchronizationContext _mainThreadContext;
 
@@ -23,16 +24,17 @@ namespace SVN.Core
             _mainThreadContext = SynchronizationContext.Current;
             _shelfFolder = Path.Combine(SVNPrefs.PersistentDataPath, "SVN_Shelves");
             Directory.CreateDirectory(_shelfFolder);
+
+            if (!SVNLogBridge.IsShuttingDown)
+                UnityMainThreadDispatcher.EnsureExists();
         }
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
 
-            // === FIX: delayed dispose — natychmiastowy Cancel+Dispose rzucał
-            // ODE (nie-OCE) w locie operacji → fałszywy "FAILED" zamiast
-            // "Cancelled" (wzorzec D1 z SVNRevert)
             SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _cts, null));
+            GC.SuppressFinalize(this);
         }
 
         public void Cancel()
@@ -48,50 +50,115 @@ namespace SVN.Core
 
         private bool TryEnterProcessing()
         {
-            if (Volatile.Read(ref _disposed) == 1) return false;
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return false;
             if (Interlocked.Exchange(ref _processingFlag, 1) == 1) return false;
+            Interlocked.Exchange(ref _ownsProcessing, 1);
             IsProcessing = true;
             return true;
         }
 
         private void ExitProcessing()
         {
-            IsProcessing = false;
+            if (Interlocked.Exchange(ref _ownsProcessing, 0) == 1)
+                IsProcessing = false;
             Interlocked.Exchange(ref _processingFlag, 0);
         }
 
         private void PostUI(Action action)
         {
-            if (_mainThreadContext != null)
-                _mainThreadContext.Post(_ => action(), null);
-            else
+            if (action == null || Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+
+            if (UnityMainThreadDispatcher.IsMainThread)
+            {
                 action();
+                return;
+            }
+
+            if (_mainThreadContext != null)
+            {
+                try
+                {
+                    _mainThreadContext.Post(_ =>
+                    {
+                        if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
+                            action();
+                    }, null);
+                    return;
+                }
+                catch { }
+            }
+
+            UnityMainThreadDispatcher.Enqueue(() =>
+            {
+                if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
+                    action();
+            });
+        }
+
+        private void LogLine(string message)
+        {
+            PostUI(() => SVNLogBridge.LogLine(message));
+        }
+
+        private static string EscapeForTMP(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            if (s.IndexOf('<') < 0 && s.IndexOf('>') < 0) return s;
+            return s.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
+        }
+
+        private static string QuoteSvnArg(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "\"\"";
+            string escaped = SVNShared.EscapeSvnArg(value);
+            if (escaped.StartsWith("\"") && escaped.EndsWith("\"") && escaped.Length >= 2)
+                return escaped;
+            return $"\"{escaped}\"";
+        }
+
+        private static string FormatSize(long bytes)
+        {
+            if (bytes <= 0) return "0 B";
+            if (bytes >= 1024L * 1024 * 1024) return $"{bytes / (1024.0 * 1024 * 1024):F2} GB";
+            if (bytes >= 1024L * 1024) return $"{bytes / (1024.0 * 1024):F2} MB";
+            if (bytes >= 1024L) return $"{bytes / 1024.0:F2} KB";
+            return $"{bytes} B";
         }
 
         private void SafeFireAndForget(Func<Task> operation)
         {
+            if (operation == null || Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             _ = FireAndForget(operation);
         }
 
         private async Task FireAndForget(Func<Task> operation)
         {
-            try { await operation().ConfigureAwait(false); }
+            try
+            {
+                await operation().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                LogLine("<color=#8B0000>[Stash] Cancelled.</color>");
+            }
             catch (Exception ex)
             {
-                PostUI(() => SVNLogBridge.LogLine($"<color=#FFAA00>[Stash] Unhandled:</color> {ex.Message}"));
+                LogLine($"<color=#FFAA00>[Stash] Unhandled:</color> {EscapeForTMP(ex.Message)}");
             }
         }
 
         public void ExecuteShelve()
         {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+
+            string name = svnUI?.ShelfNameInput?.text;
+            if (string.IsNullOrWhiteSpace(name))
+                name = "Stash_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+
             SafeFireAndForget(async () =>
             {
-                string name = svnUI?.ShelfNameInput?.text;   // przed pierwszym await → main ✓
-                if (string.IsNullOrWhiteSpace(name))
-                    name = "Stash_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
-
                 bool success = await Shelve(name).ConfigureAwait(false);
-                if (!success) return;
+                if (!success || Volatile.Read(ref _disposed) == 1) return;
 
                 PostUI(() =>
                 {
@@ -102,7 +169,6 @@ namespace SVN.Core
             });
         }
 
-        // === FIX S2: usuwamy też folder _Files shelfa
         public void ExecuteDeleteShelf(string shelfName)
         {
             SafeFireAndForget(async () =>
@@ -124,22 +190,24 @@ namespace SVN.Core
 
                     if (Directory.Exists(filesFolder))
                     {
+                        ForceClearReadOnly(new DirectoryInfo(filesFolder));
                         Directory.Delete(filesFolder, true);
                         removedAny = true;
                     }
 
-                    PostUI(() => SVNLogBridge.LogLine(removedAny
-                        ? $"<color=green>[Stash]</color> Deleted: {shelfName}"
-                        : $"<color=yellow>[Stash]</color> Shelf '{shelfName}' not found."));
+                    LogLine(removedAny
+                        ? $"<color=green>[Stash]</color> Deleted: {EscapeForTMP(shelfName)}"
+                        : $"<color=yellow>[Stash]</color> Shelf '{EscapeForTMP(shelfName)}' not found.");
                 }
                 catch (Exception ex)
                 {
-                    PostUI(() => SVNLogBridge.LogLine($"<color=#FFAA00>Delete failed:</color> {ex.Message}"));
+                    LogLine($"<color=#FFAA00>Delete failed:</color> {EscapeForTMP(ex.Message)}");
                 }
                 finally
                 {
                     ExitProcessing();
-                    PostUI(() => RefreshShelvesUI());
+                    if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
+                        PostUI(() => RefreshShelvesUI());
                 }
             });
         }
@@ -150,22 +218,26 @@ namespace SVN.Core
         {
             if (!TryEnterProcessing())
             {
-                PostUI(() => SVNLogBridge.LogLine("<color=#FFAA00>[Stash] Another operation is already running.</color>"));
+                LogLine("<color=#FFAA00>[Stash] Another operation is already running.</color>");
                 return false;
             }
 
             var cts = new CancellationTokenSource();
-            Interlocked.Exchange(ref _cts, cts);
+            var prevCts = Interlocked.Exchange(ref _cts, cts);
+            if (prevCts != null && !ReferenceEquals(prevCts, cts))
+                SVNShared.CancelAndDisposeLater(prevCts);
             CancellationToken token = cts.Token;
 
             try
             {
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
-                string root = svnManager?.WorkingDir;
+                var manager = svnManager;
+                if (manager != null)
+                    await manager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
+                string root = manager?.WorkingDir;
                 if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
                 {
-                    PostUI(() => SVNLogBridge.LogLine("<color=#FF9900>[Stash] Invalid working directory.</color>"));
+                    LogLine("<color=#FF9900>[Stash] Invalid working directory.</color>");
                     return false;
                 }
 
@@ -173,54 +245,54 @@ namespace SVN.Core
                 string patchPath = GetShelfFilePath(shelfName);
                 string addedFilesPath = GetAddedFilesFolder(shelfName);
 
-                PostUI(() => SVNLogBridge.LogLine($"[Stash] Working directory: {root}"));
-                PostUI(() => SVNLogBridge.LogLine($"[Stash] Shelf name: {shelfName}"));
+                LogLine($"[Stash] Working directory: {EscapeForTMP(root)}");
+                LogLine($"[Stash] Shelf name: {EscapeForTMP(shelfName)}");
 
-                PostUI(() => SVNLogBridge.LogLine("[Stash] Reading SVN status..."));
+                LogLine("[Stash] Reading SVN status...");
                 string statusOutput = await SvnRunner.RunAsync("status", root, false, token).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(statusOutput))
                 {
-                    PostUI(() => SVNLogBridge.LogLine("<color=yellow>[Stash] No changes detected.</color>"));
+                    LogLine("<color=yellow>[Stash] No changes detected.</color>");
                     return true;
                 }
 
                 int statusLineCount = statusOutput.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Length;
-                PostUI(() => SVNLogBridge.LogLine($"[Stash] Detected {statusLineCount} changed/untracked items."));
+                LogLine($"[Stash] Detected {statusLineCount} changed/untracked items.");
 
-                // === FIX K2: rozbity parsing — '?' osobno, 'A' osobno
                 var unversionedFiles = new List<string>();
                 var addedFiles = new List<string>();
                 var addedDirs = new List<string>();
                 ParseShelveSets(statusOutput, root, unversionedFiles, addedFiles, addedDirs);
 
-                PostUI(() => SVNLogBridge.LogLine("[Stash] Creating patch..."));
+                LogLine("[Stash] Creating patch...");
                 string diff = await SvnRunner.RunAsync("diff", root, false, token).ConfigureAwait(false);
                 bool hasTrackedChanges = !string.IsNullOrWhiteSpace(diff);
 
-                // === FIX K1 (krytyczny): binaria nie są w patchu → do _Files
                 List<string> binaryModified = ParseBinaryModifiedFromDiff(diff, root);
                 if (binaryModified.Count > 0)
                 {
-                    PostUI(() => SVNLogBridge.LogLine(
-                        $"<color=yellow>[Stash] {binaryModified.Count} binary file(s) detected (not patchable) — copying directly to shelf.</color>"));
+                    LogLine($"<color=yellow>[Stash] {binaryModified.Count} binary file(s) detected (not patchable) — copying directly to shelf.</color>");
                 }
 
                 if (File.Exists(patchPath)) File.Delete(patchPath);
-                if (Directory.Exists(addedFilesPath)) Directory.Delete(addedFilesPath, true);
+                if (Directory.Exists(addedFilesPath))
+                {
+                    ForceClearReadOnly(new DirectoryInfo(addedFilesPath));
+                    Directory.Delete(addedFilesPath, true);
+                }
                 Directory.CreateDirectory(addedFilesPath);
 
                 if (hasTrackedChanges)
                 {
-                    PostUI(() => SVNLogBridge.LogLine("[Stash] Saving tracked changes..."));
+                    LogLine("[Stash] Saving tracked changes...");
                     string normalizedDiff = diff.Replace("\r\n", "\n");
-                    await File.WriteAllTextAsync(patchPath, normalizedDiff, new System.Text.UTF8Encoding(false), token).ConfigureAwait(false);
+                    await File.WriteAllTextAsync(patchPath, normalizedDiff, new UTF8Encoding(false), token).ConfigureAwait(false);
                 }
                 else
                 {
                     await File.WriteAllTextAsync(patchPath, string.Empty, token).ConfigureAwait(false);
                 }
 
-                // === FIX K1+K2: preserve-set = unversioned + scheduled-adds + binaria
                 var copySet = unversionedFiles
                     .Concat(addedFiles)
                     .Concat(binaryModified)
@@ -229,7 +301,7 @@ namespace SVN.Core
 
                 if (copySet.Count > 0)
                 {
-                    PostUI(() => SVNLogBridge.LogLine($"[Stash] Saving {copySet.Count} file(s)/folder(s) directly to shelf..."));
+                    LogLine($"[Stash] Saving {copySet.Count} file(s)/folder(s) directly to shelf...");
                     foreach (string sourcePath in copySet)
                     {
                         token.ThrowIfCancellationRequested();
@@ -249,11 +321,11 @@ namespace SVN.Core
                     }
                 }
 
-                PostUI(() => SVNLogBridge.LogLine("[Stash] Reverting tracked changes..."));
+                token.ThrowIfCancellationRequested();
+                LogLine("[Stash] Reverting tracked changes...");
                 await SvnRunner.RunAsync("revert -R .", root, true, token).ConfigureAwait(false);
-                PostUI(() => SVNLogBridge.LogLine("[Stash] Revert completed."));
+                LogLine("[Stash] Revert completed.");
 
-                // === FIX K2: po revercie pliki 'A' stają się '?' — usuwamy razem
                 var deleteFromDisk = unversionedFiles
                     .Concat(addedFiles)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -261,9 +333,10 @@ namespace SVN.Core
 
                 if (deleteFromDisk.Count > 0)
                 {
-                    PostUI(() => SVNLogBridge.LogLine($"[Stash] Removing {deleteFromDisk.Count} item(s) from workspace..."));
+                    LogLine($"[Stash] Removing {deleteFromDisk.Count} item(s) from workspace...");
 
-                    var deleteTcs = new TaskCompletionSource<bool>();
+                    var deleteTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    using var reg = token.Register(() => deleteTcs.TrySetCanceled(token));
 
                     PostUI(() =>
                     {
@@ -315,7 +388,7 @@ namespace SVN.Core
                                     }
                                     catch (Exception ex)
                                     {
-                                        SVNLogBridge.LogWarning($"[Stash] Fallback delete failed for {Path.GetFileName(path)}: {ex.Message}");
+                                        SVNLogBridge.LogWarning($"[Stash] Fallback delete failed for {EscapeForTMP(Path.GetFileName(path))}: {EscapeForTMP(ex.Message)}");
                                         failedCount++;
                                     }
                                 }
@@ -325,11 +398,11 @@ namespace SVN.Core
                             UnityEditor.AssetDatabase.Refresh();
 #endif
 
-                            deleteTcs.SetResult(failedCount == 0);
+                            deleteTcs.TrySetResult(failedCount == 0);
                         }
                         catch (Exception ex)
                         {
-                            deleteTcs.SetException(ex);
+                            deleteTcs.TrySetException(ex);
                         }
                     });
 
@@ -337,54 +410,49 @@ namespace SVN.Core
 
                     if (!allDeleted)
                     {
-                        PostUI(() => SVNLogBridge.LogLine("<color=#FFAA00>[Stash] Warning: Some untracked files could not be deleted (may be locked by IDE).</color>"));
+                        LogLine("<color=#FFAA00>[Stash] Warning: Some untracked files could not be deleted (may be locked by IDE).</color>");
                     }
                 }
 
-                // === FIX K2: sprzątanie pustych katalogów po plikach 'A'
                 foreach (string dir in addedDirs.OrderByDescending(d => d.Length))
                 {
                     try { if (Directory.Exists(dir)) Directory.Delete(dir, false); } catch { }
                 }
 
-                // === FIX S1: finalny check z --ignore-externals
                 string finalStatus = await SvnRunner.RunAsync("status --ignore-externals", root, false, token).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(finalStatus))
                 {
                     int dirtyLines = finalStatus.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Length;
                     if (requireCleanWorkingCopy)
                     {
-                        PostUI(() => SVNLogBridge.LogLine(
-                            $"<color=#FF9900>[Stash] Shelf saved, but {dirtyLines} item(s) still remain in working copy — check for leftovers (e.g. locked/ignored files).</color>"));
+                        LogLine($"<color=#FF9900>[Stash] Shelf saved, but {dirtyLines} item(s) still remain in working copy — check for leftovers (e.g. locked/ignored files).</color>");
                         return false;
                     }
-                    else
-                    {
-                        PostUI(() => SVNLogBridge.LogLine($"<color=#FFAA00>[Stash] Working copy still has items (non‑critical).</color>"));
-                    }
+
+                    LogLine("<color=#FFAA00>[Stash] Working copy still has items (non-critical).</color>");
                 }
 
-                PostUI(() => SVNLogBridge.LogLine($"<color=55FF55>[Stash] Successfully saved: {shelfName}</color>"));
+                LogLine($"<color=#55FF55>[Stash] Successfully saved: {EscapeForTMP(shelfName)}</color>");
                 CleanupOldPatchFiles();
 
-                await svnManager.RefreshStatus(force: true).ConfigureAwait(false);
+                if (manager != null)
+                    await manager.RefreshStatus(force: true).ConfigureAwait(false);
 
                 return true;
             }
             catch (OperationCanceledException)
             {
-                PostUI(() => SVNLogBridge.LogLine("<color=#8B0000>>[Stash] Cancelled.</color>"));
+                LogLine("<color=#8B0000>[Stash] Cancelled.</color>");
                 return false;
             }
             catch (Exception ex)
             {
-                PostUI(() => SVNLogBridge.LogLine($"<color=#FF9900>[Stash] FAILED:\n{ex}</color>"));
+                LogLine($"<color=#FF9900>[Stash] FAILED:\n{EscapeForTMP(ex.ToString())}</color>");
                 return false;
             }
             finally
             {
                 Interlocked.CompareExchange(ref _cts, null, cts);
-                // === FIX: delayed dispose (ODE pattern)
                 SVNShared.CancelAndDisposeLater(cts);
                 ExitProcessing();
             }
@@ -418,7 +486,7 @@ namespace SVN.Core
                     if (!File.Exists(fullPath) && !Directory.Exists(fullPath)) continue;
                     unversionedFiles.Add(fullPath);
                 }
-                else // 'A'
+                else
                 {
                     if (Directory.Exists(fullPath))
                         addedDirs.Add(fullPath);
@@ -428,13 +496,6 @@ namespace SVN.Core
             }
         }
 
-        // === FIX (KRYTYCZNY): marker "Cannot display: file marked as binary"
-        // NIE dopasowywał rzeczywistego komunikatu svn — "Cannot display: file
-        // marked as a binary type." (pełną, działającą formę używa Wasz SVNDiff).
-        // Detekcja binariów była MARTWA → FIX K1 (backup binariów przed
-        // revert -R) nie działał → shelve niszczył binaria NIEODWRACALNIE.
-        // Match tolerancyjny: "Cannot display" + "binary" (odporny na warianty
-        // komunikatu między wersjami svn); linie treści diffu (+/-) wykluczone.
         private static List<string> ParseBinaryModifiedFromDiff(string diff, string root)
         {
             var result = new List<string>();
@@ -466,7 +527,7 @@ namespace SVN.Core
                 }
 
                 if (isDiffContentLine)
-                    pendingIndex = null; // treść tekstowa → to nie binarium
+                    pendingIndex = null;
             }
 
             return result;
@@ -476,8 +537,9 @@ namespace SVN.Core
         {
             SafeFireAndForget(async () =>
             {
-                bool success = await Unshelve(selectedShelf).ConfigureAwait(false);
-                PostUI(() => RefreshShelvesUI());
+                await Unshelve(selectedShelf).ConfigureAwait(false);
+                if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
+                    PostUI(() => RefreshShelvesUI());
             });
         }
 
@@ -485,40 +547,52 @@ namespace SVN.Core
         {
             if (!TryEnterProcessing())
             {
-                PostUI(() => SVNLogBridge.LogLine("<color=#FFAA00>[Stash] Another operation is already running.</color>"));
+                LogLine("<color=#FFAA00>[Stash] Another operation is already running.</color>");
                 return false;
             }
 
             var cts = new CancellationTokenSource();
-            Interlocked.Exchange(ref _cts, cts);
+            var prevCts = Interlocked.Exchange(ref _cts, cts);
+            if (prevCts != null && !ReferenceEquals(prevCts, cts))
+                SVNShared.CancelAndDisposeLater(prevCts);
             CancellationToken token = cts.Token;
 
             try
             {
-                await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
-                string root = svnManager?.WorkingDir;
+                var manager = svnManager;
+                if (manager != null)
+                    await manager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+
+                string root = manager?.WorkingDir;
+                if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+                {
+                    LogLine("<color=#FF9900>[Stash] Invalid working directory.</color>");
+                    return false;
+                }
+
                 string patchPath = GetShelfFilePath(shelfName);
                 string addedFilesPath = GetAddedFilesFolder(shelfName);
 
                 if (!File.Exists(patchPath))
                 {
-                    PostUI(() => SVNLogBridge.LogLine($"<color=#FFAA00>[Stash] Shelf not found: {shelfName}</color>"));
+                    LogLine($"<color=#FFAA00>[Stash] Shelf not found: {EscapeForTMP(shelfName)}</color>");
                     return false;
                 }
 
-                // === FIX S3: ostrzeżenie przy brudnej kopii
                 try
                 {
                     string preStatus = await SvnRunner.RunAsync("status --ignore-externals", root, false, token).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(preStatus))
-                        PostUI(() => SVNLogBridge.LogLine(
-                            "<color=yellow>[Stash] Warning: working copy has local changes — restore may produce conflicts/rejects.</color>"));
+                        LogLine("<color=yellow>[Stash] Warning: working copy has local changes — restore may produce conflicts/rejects.</color>");
                 }
                 catch { }
 
-                PostUI(() => SVNLogBridge.LogLine($"[Stash] Restoring tracked changes from '{shelfName}'..."));
+                token.ThrowIfCancellationRequested();
+                LogLine($"[Stash] Restoring tracked changes from '{EscapeForTMP(shelfName)}'...");
 
-                string output = await SvnRunner.RunAsync($"patch --ignore-whitespace \"{patchPath}\" \"{root}\"", root, true, token).ConfigureAwait(false);
+                string output = await SvnRunner.RunAsync(
+                    $"patch --ignore-whitespace {QuoteSvnArg(patchPath)} {QuoteSvnArg(root)}",
+                    root, true, token).ConfigureAwait(false);
                 string safeOutput = output ?? string.Empty;
 
                 bool patchFailed = safeOutput.Contains("reject", StringComparison.OrdinalIgnoreCase) ||
@@ -528,14 +602,14 @@ namespace SVN.Core
                 if (patchFailed)
                 {
                     string errorMsg = safeOutput.Length > 500 ? safeOutput.Substring(0, 500) + "\n... (truncated)" : safeOutput;
-                    PostUI(() => SVNLogBridge.LogLine($"<color=#FFAA00>[Stash] SVN Patch failed. Details:\n{errorMsg}</color>"));
+                    LogLine($"<color=#FFAA00>[Stash] SVN Patch failed. Details:\n{EscapeForTMP(errorMsg)}</color>");
                     return false;
                 }
 
+                token.ThrowIfCancellationRequested();
                 if (Directory.Exists(addedFilesPath))
                 {
-                    PostUI(() => SVNLogBridge.LogLine("[Stash] Restoring unversioned/binary files..."));
-                    // === FIX K1: binaria wracają tym samym CopyDirectory
+                    LogLine("[Stash] Restoring unversioned/binary files...");
                     CopyDirectory(addedFilesPath, root);
                 }
 
@@ -543,30 +617,33 @@ namespace SVN.Core
                 {
                     File.Delete(patchPath);
                     if (Directory.Exists(addedFilesPath))
+                    {
+                        ForceClearReadOnly(new DirectoryInfo(addedFilesPath));
                         Directory.Delete(addedFilesPath, true);
+                    }
                 }
                 catch { }
 
-                PostUI(() => SVNLogBridge.LogLine("[Stash] Refreshing workspace..."));
-                await svnManager.RefreshStatus().ConfigureAwait(false);
+                LogLine("[Stash] Refreshing workspace...");
+                if (manager != null)
+                    await manager.RefreshStatus().ConfigureAwait(false);
 
-                PostUI(() => SVNLogBridge.LogLine($"<color=green>[Stash] Successfully restored: {shelfName}</color>"));
+                LogLine($"<color=green>[Stash] Successfully restored: {EscapeForTMP(shelfName)}</color>");
                 return true;
             }
             catch (OperationCanceledException)
             {
-                PostUI(() => SVNLogBridge.LogLine("<color=#8B0000>>[Stash] Restore cancelled.</color>"));
+                LogLine("<color=#8B0000>[Stash] Restore cancelled.</color>");
                 return false;
             }
             catch (Exception ex)
             {
-                PostUI(() => SVNLogBridge.LogLine($"<color=#FFAA00>[Stash] Restore failed: {ex.Message}</color>"));
+                LogLine($"<color=#FFAA00>[Stash] Restore failed: {EscapeForTMP(ex.Message)}</color>");
                 return false;
             }
             finally
             {
                 Interlocked.CompareExchange(ref _cts, null, cts);
-                // === FIX: delayed dispose (ODE pattern)
                 SVNShared.CancelAndDisposeLater(cts);
                 ExitProcessing();
             }
@@ -581,9 +658,9 @@ namespace SVN.Core
             {
                 var child = container.GetChild(i);
                 var ui = child.GetComponent<ShelfItemUI>();
-                if (ui != null && ui.NameText.text == shelfName)
+                if (ui != null && ui.NameText != null && ui.NameText.text == shelfName)
                 {
-                    GameObject.Destroy(child.gameObject);
+                    UnityEngine.Object.Destroy(child.gameObject);
                     return;
                 }
             }
@@ -632,7 +709,9 @@ namespace SVN.Core
 
         public async void RefreshShelvesUI()
         {
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             List<ShelfInfo> shelfInfos = await GetShelvesList().ConfigureAwait(false);
+            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             PostUI(() => RefreshShelvesUIInternal(shelfInfos));
         }
 
@@ -644,23 +723,23 @@ namespace SVN.Core
             for (int i = container.childCount - 1; i >= 0; i--)
             {
                 var child = container.GetChild(i);
-                if (child != null) GameObject.Destroy(child.gameObject);
+                if (child != null) UnityEngine.Object.Destroy(child.gameObject);
             }
 
             if (shelfInfos.Count == 0)
             {
                 if (svnUI.ShelfItemPrefab != null)
                 {
-                    GameObject emptyItem = GameObject.Instantiate(svnUI.ShelfItemPrefab, container);
+                    GameObject emptyItem = UnityEngine.Object.Instantiate(svnUI.ShelfItemPrefab, container);
                     var ui = emptyItem.GetComponent<ShelfItemUI>();
                     if (ui != null)
                     {
-                        ui.NameText.text = "<color=yellow>No shelves found.</color>";
+                        if (ui.NameText != null) ui.NameText.text = "<color=yellow>No shelves found.</color>";
                         if (ui.DateText != null) ui.DateText.text = "";
                         if (ui.FilesLabel != null) ui.FilesLabel.text = "";
                         if (ui.SizeLabel != null) ui.SizeLabel.text = "";
-                        ui.RestoreButton.gameObject.SetActive(false);
-                        ui.DeleteButton.gameObject.SetActive(false);
+                        if (ui.RestoreButton != null) ui.RestoreButton.gameObject.SetActive(false);
+                        if (ui.DeleteButton != null) ui.DeleteButton.gameObject.SetActive(false);
                     }
                 }
                 else
@@ -676,19 +755,19 @@ namespace SVN.Core
                     string filePath = GetShelfFilePath(info.Name);
                     if (!File.Exists(filePath))
                     {
-                        SVNLogBridge.LogLine($"<color=yellow>[Stash]</color> Stale entry '{info.Name}' ignored.");
+                        SVNLogBridge.LogLine($"<color=yellow>[Stash]</color> Stale entry '{EscapeForTMP(info.Name)}' ignored.");
                         continue;
                     }
 
-                    GameObject item = GameObject.Instantiate(svnUI.ShelfItemPrefab, container);
+                    GameObject item = UnityEngine.Object.Instantiate(svnUI.ShelfItemPrefab, container);
                     var ui = item.GetComponent<ShelfItemUI>();
                     if (ui != null)
                     {
-                        ui.RestoreButton.onClick.RemoveAllListeners();
-                        ui.DeleteButton.onClick.RemoveAllListeners();
+                        if (ui.RestoreButton != null) ui.RestoreButton.onClick.RemoveAllListeners();
+                        if (ui.DeleteButton != null) ui.DeleteButton.onClick.RemoveAllListeners();
 
-                        ui.NameText.text = info.Name;
-                        ui.DateText.text = info.Date.ToString("yyyy-MM-dd HH:mm");
+                        if (ui.NameText != null) ui.NameText.text = info.Name;
+                        if (ui.DateText != null) ui.DateText.text = info.Date.ToString("yyyy-MM-dd HH:mm");
 
                         if (ui.FilesLabel != null)
                             ui.FilesLabel.text = $"Files: {info.FileCount}";
@@ -696,8 +775,8 @@ namespace SVN.Core
                             ui.SizeLabel.text = $"Size: {FormatSize(info.SizeBytes)}";
 
                         string currentName = info.Name;
-                        ui.RestoreButton.onClick.AddListener(() => ExecuteUnshelve(currentName));
-                        ui.DeleteButton.onClick.AddListener(() => ExecuteDeleteShelf(currentName));
+                        if (ui.RestoreButton != null) ui.RestoreButton.onClick.AddListener(() => ExecuteUnshelve(currentName));
+                        if (ui.DeleteButton != null) ui.DeleteButton.onClick.AddListener(() => ExecuteDeleteShelf(currentName));
                     }
                 }
             }
@@ -729,7 +808,10 @@ namespace SVN.Core
                     {
                         var info = new DirectoryInfo(dir);
                         if (info.LastWriteTimeUtc < DateTime.UtcNow.AddDays(-30))
+                        {
+                            ForceClearReadOnly(info);
                             info.Delete(true);
+                        }
                     }
                     catch { }
                 }
