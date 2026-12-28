@@ -9,7 +9,7 @@ public class CommitPanel : MonoBehaviour
     private SVNUI svnUI;
     private SVNManager svnManager;
     private CancellationTokenSource _refreshCts;
-    private int _refreshVersion;
+    private volatile int _refreshVersion;
     private bool _isDestroyed;
 
     private void Awake()
@@ -46,14 +46,17 @@ public class CommitPanel : MonoBehaviour
     {
         int version;
         CancellationToken token;
+        CancellationTokenSource ctsToDispose;
 
         lock (this)
         {
-            CancelPendingRefreshLocked();
+            ctsToDispose = DetachPendingRefreshLocked();
             _refreshCts = new CancellationTokenSource();
             token = _refreshCts.Token;
-            version = ++_refreshVersion;
+            version = Interlocked.Increment(ref _refreshVersion);
         }
+
+        DisposeCtsSafe(ctsToDispose);
 
         if (!EnsureBound())
             return;
@@ -77,7 +80,7 @@ public class CommitPanel : MonoBehaviour
                 if (token.IsCancellationRequested || _isDestroyed || SVNLogBridge.IsShuttingDown)
                     return;
 
-                if (version != _refreshVersion || !isActiveAndEnabled)
+                if (version != Volatile.Read(ref _refreshVersion) || !isActiveAndEnabled)
                     return;
 
                 try
@@ -93,7 +96,7 @@ public class CommitPanel : MonoBehaviour
         }
         catch (OperationCanceledException)
         {
-            // Anulowanie przy zamknięciu panelu lub shutdownie jest oczekiwane.
+            // Cancellation during panel close or shutdown is expected.
         }
         catch (Exception ex)
         {
@@ -163,26 +166,36 @@ public class CommitPanel : MonoBehaviour
 
     private void CancelPendingRefresh()
     {
+        CancellationTokenSource ctsToDispose;
+
         lock (this)
         {
-            CancelPendingRefreshLocked();
+            ctsToDispose = DetachPendingRefreshLocked();
         }
+
+        DisposeCtsSafe(ctsToDispose);
     }
 
-    private void CancelPendingRefreshLocked()
+    private CancellationTokenSource DetachPendingRefreshLocked()
     {
-        _refreshVersion++;
+        Interlocked.Increment(ref _refreshVersion);
 
-        if (_refreshCts == null)
+        CancellationTokenSource oldCts = _refreshCts;
+        _refreshCts = null;
+        return oldCts;
+    }
+
+    private static void DisposeCtsSafe(CancellationTokenSource cts)
+    {
+        if (cts == null)
             return;
 
-        try { _refreshCts.Cancel(); }
+        try { cts.Cancel(); }
+        catch (ObjectDisposedException) { }
         catch { }
 
-        try { _refreshCts.Dispose(); }
+        try { cts.Dispose(); }
         catch { }
-
-        _refreshCts = null;
     }
 
     private static void LogErrorSafe(string message)

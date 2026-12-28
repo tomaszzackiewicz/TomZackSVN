@@ -29,6 +29,9 @@ namespace SVN.Core
         private readonly Dictionary<string, (DateTime time, string working, string total)>
             _sizeCache = new();
 
+        private static readonly System.Diagnostics.Stopwatch BarClock =
+    System.Diagnostics.Stopwatch.StartNew();
+
         private readonly object _sizeCacheLock = new object();
         private readonly object _snapshotLock = new object();
 
@@ -44,7 +47,9 @@ namespace SVN.Core
         private volatile BarState _state = BarState.Idle;
 
         private volatile string _desiredContent = "";
-        private volatile string _lastRenderedContent = "";
+        private string _lastRenderedContent = string.Empty;
+
+        private readonly object _renderLock = new object();
 
         private readonly SemaphoreSlim _refreshGate = new SemaphoreSlim(1, 1);
         private DateTime _lastRemoteHeadCheckUtc = DateTime.MinValue;
@@ -186,18 +191,29 @@ namespace SVN.Core
             if (IsInactive() || svnUI?.StatusInfoText == null)
                 return;
 
-            string content = _desiredContent;
+            string content;
+            string lastRendered;
 
-            if (!string.Equals(content, _lastRenderedContent, StringComparison.Ordinal))
+            lock (_renderLock)
+            {
+                content = _desiredContent;
+                lastRendered = _lastRenderedContent;
+            }
+
+            if (!string.Equals(content, lastRendered, StringComparison.Ordinal))
             {
                 try
                 {
                     svnUI.StatusInfoText.text = content;
-                    _lastRenderedContent = content;
+
+                    lock (_renderLock)
+                    {
+                        _lastRenderedContent = content;
+                    }
                 }
                 catch
                 {
-                    // Ignoruj błędy UI podczas zamykania lub niszczenia obiektu.
+                    // Ignore UI errors during shutdown or object destruction.
                 }
             }
         }
@@ -208,8 +224,12 @@ namespace SVN.Core
                 return;
 
             string safeContent = content ?? string.Empty;
-            if (!string.Equals(_desiredContent, safeContent, StringComparison.Ordinal))
-                _desiredContent = safeContent;
+
+            lock (_renderLock)
+            {
+                if (!string.Equals(_desiredContent, safeContent, StringComparison.Ordinal))
+                    _desiredContent = safeContent;
+            }
         }
 
         public void SetLoadingContent(string projectName)
@@ -773,8 +793,8 @@ namespace SVN.Core
         }
 
         private string BuildNormalContent(
-            SVNProjectInfoSnapshot snapshot,
-            bool isRefreshing)
+    SVNProjectInfoSnapshot snapshot,
+    bool isRefreshing)
         {
             if (snapshot == null)
             {
@@ -821,13 +841,29 @@ namespace SVN.Core
                 !string.IsNullOrEmpty(interruptReason) ||
                 snapshot.UpdateInterrupted;
 
+            string headValue =
+                !string.IsNullOrEmpty(snapshot.RemoteRevision) &&
+                snapshot.RemoteRevision != "unknown"
+                    ? snapshot.RemoteRevision
+                    : null;
+
+            long localRevNum = 0;
+            long remoteRevNum = 0;
+            bool hasLocalRev = long.TryParse(revision, out localRevNum);
+            bool hasRemoteRev = headValue != null && long.TryParse(headValue, out remoteRevNum);
+            bool hasValidRevs = hasLocalRev && hasRemoteRev;
+
+            bool actuallyOutdated =
+                (hasValidRevs && remoteRevNum > localRevNum) ||
+                (snapshot.IsOutdated && (!hasValidRevs || remoteRevNum >= localRevNum));
+
             string statusColor;
 
             if (isRefreshing)
                 statusColor = BarColorRefreshing;
             else if (interrupted)
                 statusColor = BarColorInterrupted;
-            else if (snapshot.IsOutdated)
+            else if (actuallyOutdated)
                 statusColor = BarColorOutdated;
             else
                 statusColor = BarColorNormal;
@@ -839,12 +875,6 @@ namespace SVN.Core
                 dateValue != "unknown"
                     ? dateValue.Split('(')[0].Trim()
                     : "no dates";
-
-            string headValue =
-                !string.IsNullOrEmpty(snapshot.RemoteRevision) &&
-                snapshot.RemoteRevision != "unknown"
-                    ? snapshot.RemoteRevision
-                    : null;
 
             string displayRevision = revision;
 
@@ -872,7 +902,7 @@ namespace SVN.Core
                 revDisplay =
                     $"<color={BarColorInterrupted}><b>{displayRevision}</b>{headPart}</color>";
             }
-            else if (snapshot.IsOutdated)
+            else if (actuallyOutdated)
             {
                 revDisplay =
                     $"<color={BarColorOutdated}><b>{revision}</b> (HEAD: {headValue ?? "unknown"})</color>";
@@ -1369,18 +1399,19 @@ namespace SVN.Core
         }
 
         public async Task<(string WorkingSize, string TotalSize)> GetSizesWithCacheAsync(
-            string path,
-            CancellationToken token = default)
+    string path,
+    CancellationToken token = default)
         {
             if (string.IsNullOrWhiteSpace(path) || IsInactive())
                 return ("...", "...");
 
             string cacheKey = NormalizeCacheKey(path);
+            DateTime now = DateTime.UtcNow;
 
             lock (_sizeCacheLock)
             {
                 if (_sizeCache.TryGetValue(cacheKey, out var entry) &&
-                    (DateTime.UtcNow - entry.time).TotalSeconds < 10)
+                    (now - entry.time).TotalSeconds < 10)
                 {
                     return (entry.working, entry.total);
                 }
@@ -1482,6 +1513,57 @@ namespace SVN.Core
                         continue;
 
                     if (line[0] == '!')
+                        return true;
+                }
+
+                return false;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private async Task<bool?> CheckHasRemoteUpdatesAsync(
+    string path,
+    CancellationToken token = default)
+        {
+            try
+            {
+                string status = await SvnRunner.RunAsync(
+                    "status -u --non-interactive",
+                    path,
+                    token: token).ConfigureAwait(false);
+
+                token.ThrowIfCancellationRequested();
+
+                if (string.IsNullOrWhiteSpace(status))
+                    return false;
+
+                if (status.IndexOf("svn: E", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    status.IndexOf("Error", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return null;
+                }
+
+                foreach (var rawLine in status.Split('\n'))
+                {
+                    string line = rawLine.TrimEnd('\r');
+                    if (string.IsNullOrWhiteSpace(line))
+                        continue;
+
+                    if (line.StartsWith("Performing status on external item", StringComparison.Ordinal))
+                        continue;
+
+                    if (line.StartsWith("Status against revision", StringComparison.Ordinal))
+                        continue;
+
+                    // In 'svn status -u', column index 8 (9th char) indicates out-of-date status on server ('*').
+                    if (line.Length > 8 && line[8] == '*')
                         return true;
                 }
 
@@ -1642,13 +1724,13 @@ namespace SVN.Core
 
                 lock (_sizeCacheLock)
                 {
-                    long nowTick = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+                    DateTime now = DateTime.UtcNow;
+                    long nowMs = BarClock.ElapsedMilliseconds;
 
-                    if (nowTick - Interlocked.Read(ref _lastSizeCacheCleanupTick) > 10000)
+                    if (nowMs - Interlocked.Read(ref _lastSizeCacheCleanupTick) > 10000)
                     {
-                        Interlocked.Exchange(ref _lastSizeCacheCleanupTick, nowTick);
+                        Interlocked.Exchange(ref _lastSizeCacheCleanupTick, nowMs);
 
-                        var now = DateTime.UtcNow;
                         var expiredKeys = _sizeCache
                             .Where(kvp => (now - kvp.Value.time).TotalSeconds > 10)
                             .Select(kvp => kvp.Key)
@@ -1658,9 +1740,8 @@ namespace SVN.Core
                             _sizeCache.Remove(key);
                     }
 
-                    var now2 = DateTime.UtcNow;
                     if (_sizeCache.TryGetValue(cacheKey, out var entry) &&
-                        (now2 - entry.time).TotalSeconds < 10)
+                        (now - entry.time).TotalSeconds < 10)
                     {
                         cachedWorking = entry.working;
                         cachedTotal = entry.total;
@@ -1819,11 +1900,11 @@ namespace SVN.Core
         }
 
         private async Task FillHeavySnapshotDataAsync(
-            SVNProjectInfoSnapshot snapshot,
-            string path,
-            string cacheKey,
-            CancellationToken token,
-            CancellationTokenSource requestCts)
+    SVNProjectInfoSnapshot snapshot,
+    string path,
+    string cacheKey,
+    CancellationToken token,
+    CancellationTokenSource requestCts)
         {
             try
             {
@@ -1846,7 +1927,7 @@ namespace SVN.Core
                     return;
 
                 var remoteTask = SvnRunner.RunAsync(
-                    "info -r HEAD --show-item last-changed-revision",
+                    "info -r HEAD --show-item revision",
                     path,
                     token: token);
 
@@ -1860,6 +1941,25 @@ namespace SVN.Core
                 try { remoteRevRaw = await remoteTask.ConfigureAwait(false); }
                 catch (OperationCanceledException) { throw; }
                 catch { }
+
+                string remoteRevision = null;
+                if (!string.IsNullOrWhiteSpace(remoteRevRaw) &&
+                    remoteRevRaw.IndexOf("Error", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    remoteRevRaw.IndexOf("svn: E", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    remoteRevision = remoteRevRaw.Trim();
+                }
+
+                bool parsedLocal = long.TryParse(snapshot.Revision, out long localRev);
+                long remoteRev = 0;
+                bool parsedRemote = !string.IsNullOrWhiteSpace(remoteRevision) &&
+                                    long.TryParse(remoteRevision, out remoteRev);
+
+                bool? hasRemoteUpdates = null;
+                if (!parsedLocal || !parsedRemote || remoteRev <= localRev)
+                {
+                    hasRemoteUpdates = await CheckHasRemoteUpdatesAsync(path, token).ConfigureAwait(false);
+                }
 
                 (string WorkingSize, string TotalSize) sizes = ("Size unknown", "Size unknown");
                 try { sizes = await sizeTask.ConfigureAwait(false); }
@@ -1911,28 +2011,32 @@ namespace SVN.Core
                         changed = true;
                 }
 
-                if (!string.IsNullOrWhiteSpace(remoteRevRaw) &&
-                    remoteRevRaw.IndexOf("Error", StringComparison.OrdinalIgnoreCase) < 0 &&
-                    remoteRevRaw.IndexOf("svn: E", StringComparison.OrdinalIgnoreCase) < 0)
+                if (remoteRevision != null)
                 {
-                    string remoteRevision = remoteRevRaw.Trim();
-
                     if (snapshot.RemoteRevision != remoteRevision)
                         changed = true;
 
                     snapshot.RemoteRevision = remoteRevision;
-
-                    if (long.TryParse(snapshot.Revision, out long localRev) &&
-                        long.TryParse(remoteRevision, out long remoteRev))
-                    {
-                        bool newOutdated = remoteRev > localRev;
-
-                        if (snapshot.IsOutdated != newOutdated)
-                            changed = true;
-
-                        snapshot.IsOutdated = newOutdated;
-                    }
                 }
+
+                bool newOutdated;
+                if (parsedLocal && parsedRemote)
+                {
+                    newOutdated = remoteRev > localRev || (hasRemoteUpdates == true && remoteRev >= localRev);
+                }
+                else if (hasRemoteUpdates.HasValue)
+                {
+                    newOutdated = hasRemoteUpdates.Value;
+                }
+                else
+                {
+                    newOutdated = false;
+                }
+
+                if (snapshot.IsOutdated != newOutdated)
+                    changed = true;
+
+                snapshot.IsOutdated = newOutdated;
 
                 if (incomplete.HasValue)
                 {
@@ -2092,7 +2196,10 @@ namespace SVN.Core
                 }
             }
 
-            _lastRenderedContent = "";
+            lock (_renderLock)
+            {
+                _lastRenderedContent = string.Empty;
+            }
         }
 
         public async Task RefreshNowAsync(bool forceRemoteCheck = true, bool isRefreshing = true)
@@ -2118,7 +2225,11 @@ namespace SVN.Core
 
                 if (forceRemoteCheck)
                 {
-                    InvalidateRemoteState();
+                    ClearSizeCache();
+                    lock (_renderLock)
+                    {
+                        _lastRenderedContent = string.Empty;
+                    }
                     _lastRemoteHeadCheckUtc = DateTime.UtcNow;
                 }
 
@@ -2149,15 +2260,21 @@ namespace SVN.Core
             }
 
             if (shouldCheckHead)
+            {
                 InvalidateRemoteState();
+            }
             else
-                _lastRenderedContent = "";
+            {
+                lock (_renderLock)
+                {
+                    _lastRenderedContent = string.Empty;
+                }
+            }
 
             if (!string.IsNullOrWhiteSpace(filePath))
                 LogWarningSafe($"[SVNBar] Single file updated, refreshing bar: {filePath}");
 
             await RefreshNowAsync(forceRemoteCheck: shouldCheckHead, isRefreshing: true).ConfigureAwait(false);
         }
-
     }
 }

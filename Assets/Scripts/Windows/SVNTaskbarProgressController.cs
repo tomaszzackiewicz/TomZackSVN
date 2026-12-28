@@ -8,8 +8,6 @@ public class SVNTaskbarProgressController : MonoBehaviour
 
     private void OnEnable()
     {
-        // === FIX: diagnostyka do PLIKU (wcześniej LogLine → główna konsola UI
-        // + plik przy każdym włączeniu/wyłączeniu — spam).
         SVNLogBridge.LogToFile("[Taskbar] Controller enabled.", "TASKBAR");
         SvnRunner.OnProcessingStateChanged += HandleProcessingState;
         SvnRunner.OnOperationError += HandleOperationError;
@@ -21,17 +19,13 @@ public class SVNTaskbarProgressController : MonoBehaviour
         SvnRunner.OnProcessingStateChanged -= HandleProcessingState;
         SvnRunner.OnOperationError -= HandleOperationError;
 
-        // === FIX (Release): zwolnij cache COM (RCW) i uchwyt okna na koniec
-        // życia kontrolera. Wcześniej statyczne _taskbarList / _mainWindowHandle
-        // żyły do końca procesu — w edytorze z wyłączonym Domain Reload
-        // przechodziły na kolejną sesję Play (bez realnego buga, bo Unity
-        // trzyma ten sam HWND edytora, ale to niespójne z intencją Release()).
-        // Release() sam gasi pasek (NoProgress) PRZED zwolnieniem referencji —
-        // bezpieczniejsze niż ResetTaskbar przez dispatcher w teardown sceny
-        // (dispatcher może już nie pompować).
-        WindowsTaskbarProgress.Release();
+        if (_errorResetRoutine != null)
+        {
+            StopCoroutine(_errorResetRoutine);
+            _errorResetRoutine = null;
+        }
 
-        ResetTaskbar();
+        WindowsTaskbarProgress.Release();
     }
 
     private void HandleProcessingState(bool isProcessing)
@@ -70,21 +64,5 @@ public class SVNTaskbarProgressController : MonoBehaviour
 
         WindowsTaskbarProgress.SetState(WindowsTaskbarProgress.TaskbarState.NoProgress);
         _errorResetRoutine = null;
-    }
-
-    private void ResetTaskbar()
-    {
-        UnityMainThreadDispatcher.Enqueue(() =>
-        {
-            if (this == null) return;
-
-            if (_errorResetRoutine != null)
-            {
-                StopCoroutine(_errorResetRoutine);
-                _errorResetRoutine = null;
-            }
-
-            WindowsTaskbarProgress.Reset();
-        });
     }
 }

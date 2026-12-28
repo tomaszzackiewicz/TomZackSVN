@@ -3,7 +3,7 @@ using UnityEngine;
 
 public class TaskbarDemo : MonoBehaviour
 {
-    IEnumerator Start()
+    private IEnumerator Start()
     {
         WindowsTaskbarProgress.SetState(WindowsTaskbarProgress.TaskbarState.Indeterminate);
         yield return new WaitForSeconds(1.5f);

@@ -13,6 +13,7 @@ namespace SVN.Core
     public sealed class SVNCommit : SVNBase, IDisposable
     {
         private readonly object _stateSync = new();
+        private readonly object _statsCacheLock = new();
 
         private CancellationTokenSource _commitCTS;
         private int _processingFlag;
@@ -25,6 +26,15 @@ namespace SVN.Core
         private int _commitDeletedCount;
         private int _commitUpdatedCount;
         private int _commitReplacedCount;
+
+        private static readonly System.Diagnostics.Stopwatch CommitClock =
+    System.Diagnostics.Stopwatch.StartNew();
+
+        private string _cachedLiveStatsLine = string.Empty;
+        private int _cachedStatsA = -1;
+        private int _cachedStatsM = -1;
+        private int _cachedStatsD = -1;
+        private int _cachedStatsR = -1;
 
         private readonly List<long> _sendingFileSizes = new List<long>(256);
         private long _sendingTotalBytes;
@@ -261,12 +271,21 @@ namespace SVN.Core
                             string line;
                             while ((line = reader.ReadLine()) != null)
                             {
+                                if (line.StartsWith("Performing status on external item", StringComparison.Ordinal) ||
+                                    line.StartsWith("Status against revision", StringComparison.Ordinal) ||
+                                    line.StartsWith("svn:", StringComparison.OrdinalIgnoreCase))
+                                    continue;
+
                                 if (line.Length < 8) continue;
                                 char item = line[0];
                                 char prop = line[1];
                                 char tree = line.Length > 6 ? line[6] : ' ';
                                 if (item == 'C' || prop == 'C' || tree == 'C')
-                                    conflicts.Add(line.Substring(8).Trim());
+                                {
+                                    string pathPart = line.Length > 8 ? line.Substring(8).Trim() : line.Trim();
+                                    if (!string.IsNullOrWhiteSpace(pathPart))
+                                        conflicts.Add(pathPart);
+                                }
                             }
                             conflicts.Sort(StringComparer.OrdinalIgnoreCase);
                         }
@@ -393,7 +412,7 @@ namespace SVN.Core
             if (IsInactive()) return;
 
             var cts = Volatile.Read(ref _commitCTS);
-            if (cts == null || !IsProcessing) return;
+            if (cts == null || Volatile.Read(ref _processingFlag) == 0) return;
 
             try
             {
@@ -632,58 +651,73 @@ namespace SVN.Core
                 return;
             }
 
-            LogToConsole("<b>[Revert]</b> Starting recovery of missing files...");
+            var localCts = new CancellationTokenSource();
+            SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _commitCTS, localCts));
+            CancellationToken token = localCts.Token;
 
-            string rawStatus = await SvnRunner.RunAsync("status", root).ConfigureAwait(false);
-            var filesToRevert = new List<string>();
-
-            using (var reader = new StringReader(rawStatus ?? string.Empty))
+            try
             {
-                string line;
-                while ((line = reader.ReadLine()) != null)
+                LogToConsole("<b>[Revert]</b> Starting recovery of missing files...");
+
+                string rawStatus = await SvnRunner.RunAsync("status", root, false, token).ConfigureAwait(false);
+                var filesToRevert = new List<string>();
+
+                using (var reader = new StringReader(rawStatus ?? string.Empty))
                 {
-                    string path = svnManager.ExtractPathFromStatusLine(line, "!");
-                    if (string.IsNullOrWhiteSpace(path)) continue;
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        string path = svnManager.ExtractPathFromStatusLine(line, "!");
+                        if (string.IsNullOrWhiteSpace(path)) continue;
 
-                    string relative = Path.IsPathRooted(path) ? MakeRelative(root, path) : path;
-                    relative = FormatPathForSvn(relative);
+                        string relative = Path.IsPathRooted(path) ? MakeRelative(root, path) : path;
+                        relative = FormatPathForSvn(relative);
 
-                    if (!string.IsNullOrWhiteSpace(relative))
-                        filesToRevert.Add(relative);
+                        if (!string.IsNullOrWhiteSpace(relative))
+                            filesToRevert.Add(relative);
+                    }
                 }
+
+                if (filesToRevert.Count == 0)
+                {
+                    LogToConsole($"<color={SVNColors.Success}>No missing files found.</color>");
+                    return;
+                }
+
+                LogToConsole($"Found {filesToRevert.Count} missing files. Restoring...");
+
+                const int batchSize = 20;
+                for (int i = 0; i < filesToRevert.Count; i += batchSize)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (IsInactive()) return;
+
+                    var batch = filesToRevert.Skip(i).Take(batchSize).Select(QuoteSvnArg);
+                    string command = "revert --depth infinity " + string.Join(" ", batch);
+                    await SvnRunner.RunAsync(command, root, false, token).ConfigureAwait(false);
+                }
+
+                var statusModule = svnManager.GetModule<SVNStatus>();
+                statusModule?.ClearTreeAndCache();
+
+                PostToMainThreadSafe(() =>
+                {
+                    if (svnUI?.TreeDisplay != null)
+                        SVNLogBridge.UpdateUIField(svnUI.TreeDisplay, string.Empty, "TREE", append: false);
+                    if (svnUI?.CommitTreeDisplay != null)
+                        SVNLogBridge.UpdateUIField(svnUI.CommitTreeDisplay, string.Empty, "COMMIT_TREE", append: false);
+                });
+
+                if (statusModule != null)
+                    await statusModule.ExecuteRefreshWithAutoExpand().ConfigureAwait(false);
+
+                LogToConsole($"<color={SVNColors.Success}><b>SUCCESS!</b> Missing files restored.</color>");
             }
-
-            if (filesToRevert.Count == 0)
+            finally
             {
-                LogToConsole($"<color={SVNColors.Success}>No missing files found.</color>");
-                return;
+                ClearCommitCts(localCts);
             }
-
-            LogToConsole($"Found {filesToRevert.Count} missing files. Restoring...");
-
-            const int batchSize = 20;
-            for (int i = 0; i < filesToRevert.Count; i += batchSize)
-            {
-                var batch = filesToRevert.Skip(i).Take(batchSize).Select(QuoteSvnArg);
-                string command = "revert --depth infinity " + string.Join(" ", batch);
-                await SvnRunner.RunAsync(command, root).ConfigureAwait(false);
-            }
-
-            var statusModule = svnManager.GetModule<SVNStatus>();
-            statusModule?.ClearTreeAndCache();
-
-            PostToMainThreadSafe(() =>
-            {
-                if (svnUI?.TreeDisplay != null)
-                    SVNLogBridge.UpdateUIField(svnUI.TreeDisplay, string.Empty, "TREE", append: false);
-                if (svnUI?.CommitTreeDisplay != null)
-                    SVNLogBridge.UpdateUIField(svnUI.CommitTreeDisplay, string.Empty, "COMMIT_TREE", append: false);
-            });
-
-            if (statusModule != null)
-                await statusModule.ExecuteRefreshWithAutoExpand().ConfigureAwait(false);
-
-            LogToConsole($"<color={SVNColors.Success}><b>SUCCESS!</b> Missing files restored.</color>");
         }
 
         #endregion
@@ -692,7 +726,7 @@ namespace SVN.Core
 
         public async void CommitSelected()
         {
-            if (IsInactive()) return;
+            if (IsInactive() || Volatile.Read(ref _processingFlag) != 0) return;
 
             string rawMessage = svnUI?.CommitMessageInput?.text;
             string message = SanitizeCommitMessage(rawMessage);
@@ -753,7 +787,7 @@ namespace SVN.Core
 
         public async void CommitAll()
         {
-            if (IsInactive()) return;
+            if (IsInactive() || Volatile.Read(ref _processingFlag) != 0) return;
             try { await CommitAllAsync().ConfigureAwait(false); }
             catch (OperationCanceledException) { }
             catch (Exception ex) { SVNLogBridge.LogError($"[Commit] CommitAll failed: {ex.Message}"); }
@@ -803,7 +837,7 @@ namespace SVN.Core
 
                 try
                 {
-                    await Task.Run(() => File.WriteAllText(msgFile, message, new UTF8Encoding(false)), token).ConfigureAwait(false);
+                    await WriteTextTempFileAsync(msgFile, message, token).ConfigureAwait(false);
 
                     LogToConsole("<b>Initiating Commit All...</b>");
 
@@ -821,6 +855,7 @@ namespace SVN.Core
                         .Where(p => !string.IsNullOrWhiteSpace(p))
                         .Select(NormalizeRelativeTarget)
                         .Where(p => !string.IsNullOrWhiteSpace(p))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
                         .ToList();
 
                     await ScheduleMissingForDeletion(root, missingRelPaths, token).ConfigureAwait(false);
@@ -837,6 +872,7 @@ namespace SVN.Core
                         .Where(p => !string.IsNullOrWhiteSpace(p))
                         .Select(NormalizeRelativeTarget)
                         .Where(p => !string.IsNullOrWhiteSpace(p))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
                         .ToList();
 
                     var ignoreModule = svnManager?.GetModule<SVNIgnore>();
@@ -860,7 +896,7 @@ namespace SVN.Core
                         string addTargetsFile = Path.Combine(Path.GetTempPath(), $"svn_add_{Guid.NewGuid():N}.txt");
                         try
                         {
-                            await Task.Run(() => File.WriteAllLines(addTargetsFile, unversionedPaths, new UTF8Encoding(false)), token).ConfigureAwait(false);
+                            await WriteLinesTempFileAsync(addTargetsFile, unversionedPaths, token).ConfigureAwait(false);
                             await RunPreparationCommandLiveAsync(
                                 $"add --parents --targets {QuoteSvnArg(addTargetsFile)}",
                                 root,
@@ -892,6 +928,7 @@ namespace SVN.Core
                     {
                         await RunCommitProcessAsync(command, root, token).ConfigureAwait(false);
                         UpdateProgress(1.0f);
+                        FinalizeSuccessfulCommit();
 
                         SVNStatus.ClearLockCache();
                         if (svnManager != null)
@@ -910,6 +947,7 @@ namespace SVN.Core
                     }
                     catch (Exception ex)
                     {
+                        HideProgressBar();
                         if (ex.Message.Contains("E160037"))
                         {
                             LogToConsole($"<color={SVNColors.Error}><b>[LOCK ERROR]</b> E160037 - a file locked by another user blocks the commit.</color>");
@@ -1105,7 +1143,7 @@ namespace SVN.Core
 
                 try
                 {
-                    await Task.Run(() => File.WriteAllText(msgFile, message, new UTF8Encoding(false)), token).ConfigureAwait(false);
+                    await WriteTextTempFileAsync(msgFile, message, token).ConfigureAwait(false);
 
                     LogToConsole("<b>Initiating Commit Selected...</b>");
 
@@ -1155,8 +1193,12 @@ namespace SVN.Core
 
                         if (!string.IsNullOrWhiteSpace(leafRel) && leafRel != ".")
                         {
-                            string fullNative = Path.Combine(root, leafRel.Replace('/', Path.DirectorySeparatorChar));
-                            if (Directory.Exists(fullNative))
+                            string fullNative = ResolvePhysicalPath(root, leafRel);
+                            string rootFull = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                            bool insideRoot = !string.IsNullOrWhiteSpace(fullNative) &&
+                                              fullNative.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+                            if (insideRoot && Directory.Exists(fullNative))
                             {
                                 LogToConsole($"<color={SVNColors.Dim}>Single folder selected ({leafRel}) - expanding to its pending children...</color>");
                                 SetCommitCurrentFileText($"<color={SVNColors.Info}>[3/4] Expanding selected folder: {leafRel}</color>");
@@ -1251,7 +1293,7 @@ namespace SVN.Core
                     foreach (var t in finalTargets)
                     {
                         checkedTargetCount++;
-                        long nowTick = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+                        long nowTick = CommitClock.ElapsedMilliseconds;
                         if (nowTick - lastTargetUiTick >= CommitUiThrottleMs || checkedTargetCount == finalTargets.Count)
                         {
                             lastTargetUiTick = nowTick;
@@ -1261,8 +1303,8 @@ namespace SVN.Core
                             token.ThrowIfCancellationRequested();
                         }
 
-                        string fullNative = Path.Combine(root, t.Replace('/', Path.DirectorySeparatorChar));
-                        bool exists = File.Exists(fullNative) || Directory.Exists(fullNative);
+                        string fullNative = ResolvePhysicalPath(root, t);
+                        bool exists = !string.IsNullOrWhiteSpace(fullNative) && (File.Exists(fullNative) || Directory.Exists(fullNative));
 
                         selectedByPath.TryGetValue(t, out var match);
                         bool isDelete = match != null && deleteStatuses.Contains(match.Status);
@@ -1282,10 +1324,16 @@ namespace SVN.Core
                         return;
                     }
 
-                    var fileTargets = actualTargets
-                        .Where(t => !Directory.Exists(Path.Combine(root, t.Replace('/', Path.DirectorySeparatorChar))))
-                        .ToList();
-                    var dirTargets = actualTargets.Except(fileTargets).ToList();
+                    var fileTargets = new List<string>(actualTargets.Count);
+                    var dirTargets = new List<string>(actualTargets.Count);
+                    foreach (var t in actualTargets)
+                    {
+                        string fullNative = ResolvePhysicalPath(root, t);
+                        if (!string.IsNullOrWhiteSpace(fullNative) && Directory.Exists(fullNative))
+                            dirTargets.Add(t);
+                        else
+                            fileTargets.Add(t);
+                    }
 
                     string dirsPart = dirTargets.Count > 0 ? $" + {dirTargets.Count} folder(s) [structure]" : string.Empty;
                     LogToConsole($"<color={SVNColors.Header}>Commit targets: {fileTargets.Count} file(s){dirsPart} = {actualTargets.Count} total</color>");
@@ -1300,8 +1348,8 @@ namespace SVN.Core
                             .Where(t => selectedByPath.TryGetValue(t, out var el) && el.Status == "?")
                             .Where(t =>
                             {
-                                string fullNative = Path.Combine(root, t.Replace('/', Path.DirectorySeparatorChar));
-                                return File.Exists(fullNative) || Directory.Exists(fullNative);
+                                string fullNative = ResolvePhysicalPath(root, t);
+                                return !string.IsNullOrWhiteSpace(fullNative) && (File.Exists(fullNative) || Directory.Exists(fullNative));
                             })
                             .Where(t =>
                             {
@@ -1313,7 +1361,7 @@ namespace SVN.Core
                         if (toAdd.Count > 0)
                         {
                             SetCommitCurrentFileText($"<color={SVNColors.Info}>[3/4] Adding {toAdd.Count} selected new item(s) to SVN...</color>");
-                            await Task.Run(() => File.WriteAllLines(addTargetsFile, toAdd, new UTF8Encoding(false)), token).ConfigureAwait(false);
+                            await WriteLinesTempFileAsync(addTargetsFile, toAdd, token).ConfigureAwait(false);
                             await RunPreparationCommandLiveAsync(
                                 $"add --parents --targets {QuoteSvnArg(addTargetsFile)}",
                                 root,
@@ -1333,6 +1381,7 @@ namespace SVN.Core
                     {
                         await CommitTargetsLiveAsync(root, actualTargets, msgFile, token, actualTargets.Count).ConfigureAwait(false);
                         UpdateProgress(1.0f);
+                        FinalizeSuccessfulCommit();
 
                         SVNStatus.ClearLockCache();
                         if (svnManager != null)
@@ -1351,6 +1400,7 @@ namespace SVN.Core
                     }
                     catch (Exception ex)
                     {
+                        HideProgressBar();
                         if (ex.Message.Contains("E160037"))
                         {
                             LogToConsole($"<color={SVNColors.Error}><b>[LOCK ERROR]</b> SVN cannot verify a lock on a committed file (E160037).</color>");
@@ -1386,21 +1436,112 @@ namespace SVN.Core
         {
             if (string.IsNullOrWhiteSpace(root) || IsInactive()) return;
 
+            var commitCts = Volatile.Read(ref _commitCTS);
+            CancellationToken cancelToken = commitCts != null ? commitCts.Token : CancellationToken.None;
+
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(500).ConfigureAwait(false);
+                    await Task.Delay(500, CancellationToken.None).ConfigureAwait(false);
                     if (IsInactive()) return;
-                    await SvnRunner.RunAsync("cleanup", root, true, CancellationToken.None).ConfigureAwait(false);
-                    LogToConsole($"<color={SVNColors.Success}><b>[ABORTED]</b> Working copy cleaned up - ready for retry.</color>");
+
+                    // Do not run cleanup if a new commit operation has already started.
+                    if (Volatile.Read(ref _processingFlag) != 0)
+                        return;
+
+                    const int maxAttempts = 2;
+                    for (int attempt = 1; attempt <= maxAttempts; attempt++)
+                    {
+                        if (IsInactive() || Volatile.Read(ref _processingFlag) != 0)
+                            return;
+
+                        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                        try
+                        {
+                            await SvnRunner.RunAsync("cleanup", root, true, timeoutCts.Token).ConfigureAwait(false);
+                            LogToConsole($"<color={SVNColors.Success}><b>[ABORTED]</b> Working copy cleaned up - ready for retry.</color>");
+                            return;
+                        }
+                        catch (OperationCanceledException) when (attempt < maxAttempts)
+                        {
+                            await Task.Delay(600, CancellationToken.None).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (attempt < maxAttempts &&
+                                                   (ex.Message.IndexOf("locked", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                    ex.Message.IndexOf("busy", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                    ex.Message.IndexOf("E155004", StringComparison.OrdinalIgnoreCase) >= 0))
+                        {
+                            await Task.Delay(600, CancellationToken.None).ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
                 }
                 catch (Exception ex)
                 {
                     if (!SVNLogBridge.IsShuttingDown)
                         SVNLogBridge.LogErrorToOutput($"[Commit] Post-cancel cleanup failed: {ex.Message}");
                 }
-            });
+            }, cancelToken);
+        }
+
+        private static async Task WriteTextTempFileAsync(string path, string content, CancellationToken token)
+        {
+            const int maxAttempts = 3;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    await Task.Run(() =>
+                    {
+                        using var fs = new FileStream(
+                            path,
+                            FileMode.Create,
+                            FileAccess.Write,
+                            FileShare.Read);
+                        using var writer = new StreamWriter(fs, new UTF8Encoding(false));
+                        writer.Write(content);
+                    }, token).ConfigureAwait(false);
+                    return;
+                }
+                catch (IOException) when (attempt < maxAttempts)
+                {
+                    await Task.Delay(120 * attempt, token).ConfigureAwait(false);
+                }
+            }
+        }
+
+        private static async Task WriteLinesTempFileAsync(string path, IEnumerable<string> lines, CancellationToken token)
+        {
+            const int maxAttempts = 3;
+            var snapshot = lines as IList<string> ?? lines.ToList();
+
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    await Task.Run(() =>
+                    {
+                        using var fs = new FileStream(
+                            path,
+                            FileMode.Create,
+                            FileAccess.Write,
+                            FileShare.Read);
+                        using var writer = new StreamWriter(fs, new UTF8Encoding(false));
+                        for (int i = 0; i < snapshot.Count; i++)
+                            writer.WriteLine(snapshot[i]);
+                    }, token).ConfigureAwait(false);
+                    return;
+                }
+                catch (IOException) when (attempt < maxAttempts)
+                {
+                    await Task.Delay(120 * attempt, token).ConfigureAwait(false);
+                }
+            }
         }
 
         #endregion
@@ -1466,10 +1607,10 @@ namespace SVN.Core
             SetCommitCurrentFileText($"<color={SVNColors.Info}>[2/4] Scheduling {filteredDeletions.Count} missing item(s) for deletion...</color>");
 
             string targetsFile = Path.Combine(Path.GetTempPath(), $"svn_delete_{Guid.NewGuid():N}.txt");
-            await Task.Run(() => File.WriteAllLines(targetsFile, filteredDeletions, new UTF8Encoding(false)), token).ConfigureAwait(false);
-
             try
             {
+                await Task.Run(() => File.WriteAllLines(targetsFile, filteredDeletions, new UTF8Encoding(false)), token).ConfigureAwait(false);
+
                 await RunPreparationCommandLiveAsync(
                     $"delete --force --targets {QuoteSvnArg(targetsFile)}",
                     root,
@@ -1488,10 +1629,10 @@ namespace SVN.Core
         #region Commit Process
 
         private async Task RunPreparationCommandLiveAsync(
-            string command,
-            string root,
-            CancellationToken token,
-            string stageLabel)
+    string command,
+    string root,
+    CancellationToken token,
+    string stageLabel)
         {
             await SvnRunner.RunLiveAsync(command, root, line =>
             {
@@ -1521,11 +1662,14 @@ namespace SVN.Core
                     string path = entry.Substring(separator + 1).Trim();
                     if (string.IsNullOrWhiteSpace(path)) continue;
 
-                    long nowTick = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-                    if (nowTick - Interlocked.Read(ref _lastPreparationUiTick) < CommitUiThrottleMs)
+                    long nowMs = CommitClock.ElapsedMilliseconds;
+                    long lastMs = Interlocked.Read(ref _lastPreparationUiTick);
+                    if (nowMs - lastMs < CommitUiThrottleMs)
                         continue;
 
-                    Interlocked.Exchange(ref _lastPreparationUiTick, nowTick);
+                    if (Interlocked.CompareExchange(ref _lastPreparationUiTick, nowMs, lastMs) != lastMs)
+                        continue;
+
                     SetCommitCurrentFileText($"<color={SVNColors.Info}>{stageLabel}: {path}</color>");
                 }
             }, token).ConfigureAwait(false);
@@ -1688,8 +1832,8 @@ namespace SVN.Core
                     if (string.IsNullOrWhiteSpace(root))
                         root = NormalizeRoot(svnManager?.WorkingDir);
 
-                    string native = Path.Combine(root, filePath.Replace('/', Path.DirectorySeparatorChar));
-                    if (File.Exists(native))
+                    string native = ResolvePhysicalPath(root, filePath);
+                    if (!string.IsNullOrWhiteSpace(native) && File.Exists(native))
                     {
                         try { size = new FileInfo(native).Length; } catch { }
                     }
@@ -1724,12 +1868,13 @@ namespace SVN.Core
                     UpdateProgress(targetProgress);
                 }
 
-                long nowTick = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
-                if (nowTick - Interlocked.Read(ref _lastCommitUiTick) >= CommitUiThrottleMs ||
-                    (total > 0 && current >= total))
+                long nowMs = CommitClock.ElapsedMilliseconds;
+                long lastUiMs = Interlocked.Read(ref _lastCommitUiTick);
+                bool shouldUpdateUi = (nowMs - lastUiMs >= CommitUiThrottleMs) || (total > 0 && current >= total);
+                if (shouldUpdateUi &&
+                    ((total > 0 && current >= total) ||
+                     Interlocked.CompareExchange(ref _lastCommitUiTick, nowMs, lastUiMs) == lastUiMs))
                 {
-                    Interlocked.Exchange(ref _lastCommitUiTick, nowTick);
-
                     string capturedPath = filePath;
                     string capturedLetter = actionLetter;
                     int capturedCount = current;
@@ -1810,10 +1955,19 @@ namespace SVN.Core
                     UpdateProgress(progress);
                 }
 
-                long nowTick = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond;
+                long nowMs = CommitClock.ElapsedMilliseconds;
+                long lastTxMs = Interlocked.Read(ref _lastTransmittingUiTick);
                 bool isFinal = sendingCount > 0 && totalDots >= sendingCount;
-                if (!isFinal && nowTick - Interlocked.Read(ref _lastTransmittingUiTick) < 150) return;
-                Interlocked.Exchange(ref _lastTransmittingUiTick, nowTick);
+                if (!isFinal)
+                {
+                    if (nowMs - lastTxMs < 150) return;
+                    if (Interlocked.CompareExchange(ref _lastTransmittingUiTick, nowMs, lastTxMs) != lastTxMs)
+                        return;
+                }
+                else
+                {
+                    Interlocked.Exchange(ref _lastTransmittingUiTick, nowMs);
+                }
 
                 int percent = bytesTotal > 0 ? (int)(bytesSent * 100 / bytesTotal) : 0;
                 string bytesPart = bytesTotal > 0
@@ -1947,6 +2101,15 @@ namespace SVN.Core
             Interlocked.Exchange(ref _lastTransmittingUiTick, 0);
             Interlocked.Exchange(ref _lastTransmittingProgressPct, -1);
 
+            lock (_statsCacheLock)
+            {
+                _cachedStatsA = -1;
+                _cachedStatsM = -1;
+                _cachedStatsD = -1;
+                _cachedStatsR = -1;
+                _cachedLiveStatsLine = string.Empty;
+            }
+
             lock (_sendingFileSizes)
             {
                 _sendingFileSizes.Clear();
@@ -1974,13 +2137,42 @@ namespace SVN.Core
             int d = Volatile.Read(ref _commitDeletedCount);
             int r = Volatile.Read(ref _commitReplacedCount);
 
-            var parts = new List<string>(4);
-            if (a > 0) parts.Add($"<color={SVNColors.StatusAdded}>A:{a}</color>");
-            if (m > 0) parts.Add($"<color={SVNColors.StatusModified}>M:{m}</color>");
-            if (d > 0) parts.Add($"<color={SVNColors.StatusDeleted}>D:{d}</color>");
-            if (r > 0) parts.Add($"<color={SVNColors.StatusReplaced}>R:{r}</color>");
+            lock (_statsCacheLock)
+            {
+                if (a == _cachedStatsA &&
+                    m == _cachedStatsM &&
+                    d == _cachedStatsD &&
+                    r == _cachedStatsR)
+                {
+                    return _cachedLiveStatsLine;
+                }
 
-            return parts.Count > 0 ? string.Join("  ", parts) : string.Empty;
+                var sb = new StringBuilder(96);
+                if (a > 0) sb.Append($"<color={SVNColors.StatusAdded}>A:{a}</color>");
+                if (m > 0)
+                {
+                    if (sb.Length > 0) sb.Append("  ");
+                    sb.Append($"<color={SVNColors.StatusModified}>M:{m}</color>");
+                }
+                if (d > 0)
+                {
+                    if (sb.Length > 0) sb.Append("  ");
+                    sb.Append($"<color={SVNColors.StatusDeleted}>D:{d}</color>");
+                }
+                if (r > 0)
+                {
+                    if (sb.Length > 0) sb.Append("  ");
+                    sb.Append($"<color={SVNColors.StatusReplaced}>R:{r}</color>");
+                }
+
+                _cachedStatsA = a;
+                _cachedStatsM = m;
+                _cachedStatsD = d;
+                _cachedStatsR = r;
+                _cachedLiveStatsLine = sb.ToString();
+
+                return _cachedLiveStatsLine;
+            }
         }
 
         #endregion
@@ -2042,49 +2234,6 @@ namespace SVN.Core
 
         #region Status Refresh / Cleanup
 
-        private async Task SafeRefreshStatusAsync()
-        {
-            if (IsInactive() || svnManager == null || string.IsNullOrWhiteSpace(svnManager.WorkingDir)) return;
-
-            try
-            {
-                var statusModule = svnManager.GetModule<SVNStatus>();
-                if (statusModule == null)
-                {
-                    try { await svnManager.RefreshStatus().ConfigureAwait(false); } catch { }
-                    return;
-                }
-
-                PostToMainThreadSafe(() =>
-                {
-                    try
-                    {
-                        if (svnUI?.TreeDisplay != null)
-                            SVNLogBridge.UpdateUIField(svnUI.TreeDisplay, string.Empty, "TREE", append: false);
-                        if (svnUI?.CommitTreeDisplay != null)
-                            SVNLogBridge.UpdateUIField(svnUI.CommitTreeDisplay, string.Empty, "COMMIT_TREE", append: false);
-                    }
-                    catch { }
-                });
-
-                try
-                {
-                    await statusModule.ExecuteRefreshWithAutoExpand().ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    if (!SVNLogBridge.IsShuttingDown)
-                        SVNLogBridge.LogError($"[Commit] ExecuteRefreshWithAutoExpand failed: {ex.Message} - fallback to RefreshStatus");
-                    try { await svnManager.RefreshStatus().ConfigureAwait(false); } catch { }
-                }
-            }
-            catch (Exception ex)
-            {
-                if (!SVNLogBridge.IsShuttingDown)
-                    SVNLogBridge.LogError($"[Commit] Background refresh failed: {ex.Message}");
-            }
-        }
-
         private async Task<bool> CleanupWorkingCopy(string root, CancellationToken token, string stepLog = null)
         {
             string displayStep = !string.IsNullOrEmpty(stepLog)
@@ -2111,7 +2260,7 @@ namespace SVN.Core
 
         private async Task RefreshStatusBarAsync()
         {
-            if (IsInactive() || svnManager == null || SVNLogBridge.IsShuttingDown)
+            if (IsInactive() || SVNLogBridge.IsShuttingDown || svnManager == null)
                 return;
 
             string root = NormalizeRoot(svnManager.WorkingDir);
@@ -2119,17 +2268,80 @@ namespace SVN.Core
                 return;
 
             var bar = svnManager.GetModule<SVNBar>();
-            if (bar == null || bar.CurrentState != BarState.Idle)
+            if (bar == null)
                 return;
 
             try
             {
-                await bar.RefreshNowAsync(forceRemoteCheck: true, isRefreshing: true).ConfigureAwait(false);
+                await bar.RefreshNowAsync(forceRemoteCheck: true, isRefreshing: false).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 if (!SVNLogBridge.IsShuttingDown)
                     SVNLogBridge.LogWarning($"[Commit] Status bar refresh failed: {ex.Message}");
+            }
+        }
+
+        private void FinalizeSuccessfulCommit()
+        {
+            SVNStatus.ClearLockCache();
+            svnManager?.GetModule<SVNStatus>()?.ClearTreeAndCache();
+
+            if (svnManager != null)
+                svnManager.DiskChangesDetected = true;
+
+            PostToMainThreadSafe(() =>
+            {
+                if (svnUI?.CommitMessageInput != null)
+                    svnUI.CommitMessageInput.text = string.Empty;
+            });
+        }
+
+        private async Task SafeRefreshStatusAsync()
+        {
+            if (IsInactive() || SVNLogBridge.IsShuttingDown || svnManager == null || string.IsNullOrWhiteSpace(svnManager.WorkingDir))
+                return;
+
+            try
+            {
+                var statusModule = svnManager.GetModule<SVNStatus>();
+                if (statusModule == null)
+                {
+                    try { await svnManager.RefreshStatus().ConfigureAwait(false); } catch { }
+                    return;
+                }
+
+                statusModule.ClearTreeAndCache();
+
+                PostToMainThreadSafe(() =>
+                {
+                    try
+                    {
+                        if (svnUI?.TreeDisplay != null)
+                            SVNLogBridge.UpdateUIField(svnUI.TreeDisplay, string.Empty, "TREE", append: false);
+                        if (svnUI?.CommitTreeDisplay != null)
+                            SVNLogBridge.UpdateUIField(svnUI.CommitTreeDisplay, string.Empty, "COMMIT_TREE", append: false);
+                    }
+                    catch { }
+                });
+
+                try
+                {
+                    await statusModule.ExecuteRefreshWithAutoExpand().ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    if (!IsInactive() && !SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogError($"[Commit] ExecuteRefreshWithAutoExpand failed: {ex.Message} - fallback to RefreshStatus");
+                    try { await svnManager.RefreshStatus().ConfigureAwait(false); } catch { }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                if (!IsInactive() && !SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogError($"[Commit] Background refresh failed: {ex.Message}");
             }
         }
 
