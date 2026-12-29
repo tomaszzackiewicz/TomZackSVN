@@ -142,10 +142,32 @@ namespace SVN.Core
             string sshConfig = BuildSshConfigOption(keyPath);
             CancellationToken token = _lifetimeCTS.Token;
 
-            long repoSizeBytes = await GetRemoteRepositorySizeAsync(url, sshConfig, token).ConfigureAwait(false);
+            // Size of the exact URL entered by the user (Target).
+            long targetSizeBytes = await GetRemoteRepositorySizeAsync(url, sshConfig, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             if (IsInactive()) return;
-            WriteCachedTotalSizeBytes(repoSizeBytes);
+
+            // Size of the complete repository (Repo).
+            string repoRootUrl = GetRepositoryRootUrl(url);
+            bool hasDistinctRoot = !string.IsNullOrWhiteSpace(repoRootUrl) &&
+                !string.Equals(repoRootUrl.TrimEnd('/'), url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
+
+            long repoSizeBytes;
+            if (hasDistinctRoot)
+            {
+                repoSizeBytes = await GetRemoteRepositorySizeAsync(repoRootUrl, sshConfig, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (IsInactive()) return;
+            }
+            else
+            {
+                // The entered URL is already the repository root: Target == Repo.
+                repoSizeBytes = targetSizeBytes;
+            }
+
+            long cacheSizeBytes = repoSizeBytes > 0 ? repoSizeBytes : targetSizeBytes;
+            if (cacheSizeBytes > 0)
+                WriteCachedTotalSizeBytes(cacheSizeBytes);
 
             string structure = await GetRepositoryStructureAsync(url, sshConfig, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
@@ -153,6 +175,7 @@ namespace SVN.Core
 
             string driveLabel;
             long freeSpaceBytes = 0;
+            long destDiskBytes = 0;
 
             try
             {
@@ -160,32 +183,97 @@ namespace SVN.Core
                 driveLabel = Path.GetPathRoot(fullPath) ?? "?";
                 var drive = new DriveInfo(driveLabel);
                 freeSpaceBytes = drive.AvailableFreeSpace;
+                destDiskBytes = GetDirectorySizeFast(fullPath);
             }
-            catch { driveLabel = "?"; freeSpaceBytes = 0; }
+            catch
+            {
+                driveLabel = "?";
+                freeSpaceBytes = 0;
+                destDiskBytes = 0;
+            }
 
-            long requiredBytes = (long)(repoSizeBytes * SvnOverheadMultiplier);
-            string repoSizeStr = FormatSize(repoSizeBytes);
+            long sizingBaseBytes = targetSizeBytes > 0 ? targetSizeBytes : repoSizeBytes;
+            long estimatedWorkingCopyBytes = CalculateEstimatedWorkingCopySize(sizingBaseBytes);
+            long requiredBytes = estimatedWorkingCopyBytes;
+
+            string destDiskStr = destDiskBytes > 0 ? FormatSize(destDiskBytes) : "0 B";
+            string targetSizeStr = targetSizeBytes > 0 ? $"~{FormatSize(targetSizeBytes)}" : "n/a";
+
+            string repoSizeStr;
+            if (repoSizeBytes <= 0)
+                repoSizeStr = "n/a";
+            else if (repoSizeBytes == targetSizeBytes)
+                repoSizeStr = $"~{FormatSize(repoSizeBytes)} (same)";
+            else
+                repoSizeStr = $"~{FormatSize(repoSizeBytes)}";
+
             string requiredStr = FormatSize(requiredBytes);
             string freeSpaceStr = FormatSize(freeSpaceBytes);
 
-            string spaceColor = freeSpaceBytes < requiredBytes && repoSizeBytes > 0 ? "red" : "green";
+            string spaceColor = freeSpaceBytes < requiredBytes && sizingBaseBytes > 0 ? "red" : "green";
             var sb = new StringBuilder(512);
-            sb.Append("<b>Repository Size:</b> ").Append(repoSizeStr).Append('\n')
+
+            sb.Append("<b>Local / Target / Repo Size:</b> ")
+              .Append(destDiskStr)
+              .Append(" / ").Append(targetSizeStr)
+              .Append(" / ").Append(repoSizeStr).Append('\n')
+              .Append("<b>Estimated Working Copy:</b> ")
+              .Append(estimatedWorkingCopyBytes > 0 ? $"~{FormatSize(estimatedWorkingCopyBytes)}" : "n/a").Append('\n')
               .Append("<b>Required Space:</b> ").Append(requiredStr).Append('\n')
               .Append("<b>Available Space (").Append(driveLabel).Append("):</b> <color=")
               .Append(spaceColor).Append(">").Append(freeSpaceStr).Append("</color>\n\n")
               .Append("<b>Repository Structure:</b>\n").Append(structure).Append("\n\n");
 
-            if (repoSizeBytes > 0 && freeSpaceBytes < requiredBytes)
+            if (sizingBaseBytes > 0 && freeSpaceBytes < requiredBytes)
                 sb.Append("<color=#FFAA00><b>ERROR:</b> Not enough disk space. SVN needs approximately ")
                   .Append(requiredStr).Append(".</color>");
-            else if (repoSizeBytes == 0)
+            else if (repoSizeBytes == 0 && targetSizeBytes == 0)
                 sb.Append("<color=yellow>Could not determine repository size. The repository may be empty or unreachable.</color>");
             else
                 sb.Append("<color=green>Ready to checkout.</color>");
 
             string finalText = sb.ToString();
             PostToMainThread(() => SVNLogBridge.UpdateUIField(svnUI?.CheckoutStatusInfoText, finalText, "Info"));
+        }
+
+        private static long CalculateEstimatedWorkingCopySize(long targetBytes)
+        {
+            if (targetBytes <= 0)
+                return 0;
+
+            double estimate = targetBytes * SvnOverheadMultiplier;
+            return estimate >= long.MaxValue ? long.MaxValue : (long)Math.Ceiling(estimate);
+        }
+
+        private static string GetRepositoryRootUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url))
+                return string.Empty;
+
+            string trimmed = url.TrimEnd('/');
+            string lower = trimmed.ToLowerInvariant();
+
+            // Check the standard SVN layout markers from the most specific form.
+            string[] markers =
+            {
+                "/trunk/",
+                "/trunk",
+                "/branches/",
+                "/branches",
+                "/tags/",
+                "/tags"
+            };
+
+            int cutIndex = -1;
+
+            for (int i = 0; i < markers.Length; i++)
+            {
+                int idx = lower.LastIndexOf(markers[i], StringComparison.Ordinal);
+                if (idx >= 0 && (cutIndex < 0 || idx < cutIndex))
+                    cutIndex = idx;
+            }
+
+            return cutIndex > 0 ? trimmed.Substring(0, cutIndex) : trimmed;
         }
 
         private async Task<string> GetRepositoryStructureAsync(string baseUrl, string sshConfig = "", CancellationToken token = default)
@@ -617,6 +705,7 @@ namespace SVN.Core
             CancellationTokenSource cts = null;
             CancellationToken token = default;
             long sizeBeforeSession = 0;
+            long estimatedWorkingCopyBytes = 0;
             SVNBar barModule = null;
 
             Task logFlushTask = null;
@@ -754,8 +843,40 @@ namespace SVN.Core
                     Directory.CreateDirectory(workingDirectory);
 
                 string sshConfigForSizes = BuildSshConfigOption(keyPath);
-                Dictionary<string, long> sizeMap = await GetRemoteFileSizesAsync(url, sshConfigForSizes, token).ConfigureAwait(false);
+
+                // 1. Size of the exact URL being checked out (Target).
+                Dictionary<string, long> sizeMap = await GetRemoteFileSizesAsync(url, sshConfigForSizes, token)
+                    .ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
+
+                long targetTotalBytes = sizeMap.Values.Sum();
+                long totalBytes = targetTotalBytes;
+                estimatedWorkingCopyBytes = isExport
+                    ? 0
+                    : CalculateEstimatedWorkingCopySize(targetTotalBytes);
+
+                // 2. Full repository size (Repo), independent of the selected target.
+                string repoRootUrl = GetRepositoryRootUrl(url);
+                bool hasDistinctRoot = !string.IsNullOrWhiteSpace(repoRootUrl) &&
+                    !string.Equals(repoRootUrl.TrimEnd('/'), url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
+
+                long repoTotalBytes = 0;
+
+                if (hasDistinctRoot)
+                {
+                    Dictionary<string, long> rootMap = await GetRemoteFileSizesAsync(repoRootUrl, sshConfigForSizes, token)
+                        .ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    repoTotalBytes = rootMap.Values.Sum();
+                }
+                else
+                {
+                    // The URL is already the repository root: Target == full repository.
+                    repoTotalBytes = totalBytes;
+                }
+
+                if (repoTotalBytes <= 0)
+                    repoTotalBytes = totalBytes;
 
                 int fallbackTotal = 0;
                 if (isResume)
@@ -768,19 +889,21 @@ namespace SVN.Core
                     {
                         var incomingOnly = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
                         foreach (string p in outOfDate)
+                        {
                             if (sizeMap.TryGetValue(p, out long s))
                                 incomingOnly[p] = s;
+                        }
 
                         sizeMap = incomingOnly;
+                        totalBytes = sizeMap.Values.Sum();
                     }
                 }
 
-                long totalBytes = sizeMap.Values.Sum();
                 int itemTotal = sizeMap.Count > 0 ? sizeMap.Count : fallbackTotal;
                 Dictionary<string, long> weights = sizeMap;
 
                 _progress = new SvnUpdateProgressUI(svnUI?.CheckoutedFilesText);
-                _progress.SetTotal(itemTotal, totalBytes, sizeMap);
+                _progress.SetTotal(itemTotal, totalBytes, sizeMap, repoTotalBytes, estimatedWorkingCopyBytes);
 
                 PostToMainThread(() =>
                     SVNLogBridge.LogCheckoutConsole("<color=blue><b>[Download]</b> In progress...\n</color>"));
@@ -882,7 +1005,10 @@ namespace SVN.Core
                     _progress?.Clear();
                     lock (_stateLock) { _state = OperationState.Failed; }
 
-                    barModule?.EndUpdateFailed(svnManager?.CurrentSnapshot);
+                    if (hasWorkingCopy)
+                        barModule?.MarkCheckoutIncomplete(svnManager?.CurrentSnapshot, true);
+                    else
+                        barModule?.EndUpdateFailed(svnManager?.CurrentSnapshot);
 
                     PostToMainThread(() => SVNLogBridge.UpdateUIField(svnUI?.CheckoutStatusInfoText,
                         "<color=#FFAA00><b>Operation Failed</b></color>\nCheck console for details.", "SVN"));
@@ -926,6 +1052,8 @@ namespace SVN.Core
                     if (finalUpdated > 0)
                         report.AppendLine($"Updated:      <b>{finalUpdated}</b>");
                     report.AppendLine($"Disk usage:   <b>{FormatSize(finalSize)}</b>");
+                    if (!isExport && estimatedWorkingCopyBytes > 0)
+                        report.AppendLine($"Estimated working copy: <b>~{FormatSize(estimatedWorkingCopyBytes)}</b>");
                     report.AppendLine($"Downloaded:   <b>{FormatSize(downloadedBytes)}</b>");
                     report.AppendLine($"Duration:     <b>{elapsed.TotalSeconds:F1}s</b>");
                     report.AppendLine($"Avg speed:    <b>{avgSpeedMB:F2} MB/s</b>");
@@ -978,7 +1106,9 @@ namespace SVN.Core
                 }
 
                 string resolvedKey = keyPath ?? GetCachedKeyPath();
-                if (!isExport && Directory.Exists(Path.Combine(path, ".svn")))
+                bool hasWc = Directory.Exists(Path.Combine(path, ".svn"));
+
+                if (!isExport && hasWc)
                 {
                     RegisterProjectInList(path, url, resolvedKey);
                     SVNLogBridge.LogToOutput(
@@ -989,13 +1119,18 @@ namespace SVN.Core
                 if (!isPaused)
                     ClearPausedState();
 
-                if (Directory.Exists(Path.Combine(path, ".svn")))
+                if (hasWc)
                     _progress?.FinishIncomplete(isPaused ? "PAUSED" : "CANCELLED");
                 else
                     _progress?.Clear();
 
                 if (!isExport)
-                    barModule?.EndUpdateFailed(svnManager?.CurrentSnapshot);
+                {
+                    if (hasWc)
+                        barModule?.MarkCheckoutIncomplete(svnManager?.CurrentSnapshot, true);
+                    else
+                        barModule?.EndUpdateFailed(svnManager?.CurrentSnapshot);
+                }
 
                 string statusMsg = isPaused ? "PAUSED" : "CANCELLED";
 
@@ -1019,13 +1154,20 @@ namespace SVN.Core
             {
                 lock (_stateLock) { _state = OperationState.Failed; }
 
-                if (Directory.Exists(Path.Combine(path, ".svn")))
+                bool hasWc = Directory.Exists(Path.Combine(path, ".svn"));
+
+                if (hasWc)
                     _progress?.FinishIncomplete("FAILED");
                 else
                     _progress?.Clear();
 
                 if (!isExport)
-                    barModule?.EndUpdateFailed(svnManager?.CurrentSnapshot);
+                {
+                    if (hasWc)
+                        barModule?.MarkCheckoutIncomplete(svnManager?.CurrentSnapshot, true);
+                    else
+                        barModule?.EndUpdateFailed(svnManager?.CurrentSnapshot);
+                }
 
                 PostToMainThread(() =>
                 {

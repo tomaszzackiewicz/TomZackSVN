@@ -9,338 +9,395 @@ using TMPro;
 
 namespace SVN.Core
 {
-	public sealed class SvnUpdateProgressUI
-	{
-		private const char BarFilled = '█';
-		private const char BarEmpty = '░';
-		private const int BarWidth = 40;
-		private static readonly long RenderThrottleTicks = Stopwatch.Frequency / 10; // ~100 ms
+    public sealed class SvnUpdateProgressUI
+    {
+        private const char BarFilled = '█';
+        private const char BarEmpty = '░';
+        private const int BarWidth = 40;
+        private static readonly long RenderThrottleTicks = Stopwatch.Frequency / 10; // ~100 ms
 
-		private readonly TMP_Text _target;
-		private readonly object _syncLock = new object();
+        private readonly TMP_Text _target;
+        private readonly object _syncLock = new object();
 
-		private Dictionary<string, long> _sizes;
-		private long _totalBytes;
-		private long _doneBytes;
+        private Dictionary<string, long> _sizes;
+        private long _totalBytes;
+        private long _repoTotalBytes;
+        private long _estimatedWorkingCopyBytes;
+        private long _doneBytes;
 
-		private int _done;
-		private int _total = -1;
-		private int _conflicts;
-		private string _lastDisplayLine = string.Empty;
-		private string _lastProgressStr = string.Empty;
-		private bool _finished;
-		private long _lastRenderTimestamp;
+        private int _done;
+        private int _total = -1;
+        private int _conflicts;
+        private string _lastDisplayLine = string.Empty;
+        private string _lastProgressStr = string.Empty;
+        private bool _finished;
+        private long _lastRenderTimestamp;
 
-		private string _lastContent = string.Empty;
-		private int _sessionVersion;
-		private CancellationTokenSource _autoClearCts;
+        private string _lastContent = string.Empty;
+        private int _sessionVersion;
+        private CancellationTokenSource _autoClearCts;
 
-		public SvnUpdateProgressUI(TMP_Text target)
-		{
-			_target = target;
-		}
+        public SvnUpdateProgressUI(TMP_Text target)
+        {
+            _target = target;
+        }
 
-		public void SetTotal(int totalItems, long totalBytes, Dictionary<string, long> sizes)
-		{
-			if (SVNLogBridge.IsShuttingDown) return;
+        public void SetTotal(int totalItems, long totalBytes, Dictionary<string, long> sizes)
+        {
+            SetTotal(totalItems, totalBytes, sizes, repoTotalBytes: 0, estimatedWorkingCopyBytes: 0);
+        }
 
-			string contentToSet;
-			int version;
+        public void SetTotal(int totalItems, long totalBytes, Dictionary<string, long> sizes, long repoTotalBytes)
+        {
+            SetTotal(totalItems, totalBytes, sizes, repoTotalBytes, estimatedWorkingCopyBytes: 0);
+        }
 
-			lock (_syncLock)
-			{
-				CancelAutoClearLocked();
-				_sessionVersion++;
-				version = _sessionVersion;
+        public void SetTotal(
+            int totalItems,
+            long totalBytes,
+            Dictionary<string, long> sizes,
+            long repoTotalBytes,
+            long estimatedWorkingCopyBytes)
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
 
-				_finished = false;
-				_done = 0;
-				_conflicts = 0;
-				_doneBytes = 0;
-				_lastDisplayLine = string.Empty;
-				_lastProgressStr = string.Empty;
+            string contentToSet;
+            int version;
 
-				_total = totalItems > 0 ? totalItems : -1;
-				_totalBytes = totalBytes > 0 ? totalBytes : 0;
-				_sizes = (_totalBytes > 0 && sizes != null && sizes.Count > 0) ? sizes : null;
+            lock (_syncLock)
+            {
+                CancelAutoClearLocked();
+                _sessionVersion++;
+                version = _sessionVersion;
 
-				_lastRenderTimestamp = Stopwatch.GetTimestamp();
-				contentToSet = BuildContentLocked();
-				_lastContent = contentToSet;
-			}
+                _finished = false;
+                _done = 0;
+                _conflicts = 0;
+                _doneBytes = 0;
+                _lastDisplayLine = string.Empty;
+                _lastProgressStr = string.Empty;
 
-			EnqueueText(contentToSet, version, onlyIfMatchesLast: false);
-		}
+                _total = totalItems > 0 ? totalItems : -1;
+                _totalBytes = totalBytes > 0 ? totalBytes : 0;
+                _repoTotalBytes = repoTotalBytes > 0 ? repoTotalBytes : _totalBytes;
+                _estimatedWorkingCopyBytes = estimatedWorkingCopyBytes > 0 ? estimatedWorkingCopyBytes : 0;
+                _sizes = (_totalBytes > 0 && sizes != null && sizes.Count > 0) ? sizes : null;
 
-		public void OnItem(string path, string displayLine, string progressStr, bool isConflict = false)
-		{
-			if (SVNLogBridge.IsShuttingDown) return;
+                _lastRenderTimestamp = Stopwatch.GetTimestamp();
+                contentToSet = BuildContentLocked();
+                _lastContent = contentToSet;
+            }
 
-			string contentToSet = null;
-			int version;
+            EnqueueText(contentToSet, version, onlyIfMatchesLast: false);
+        }
 
-			lock (_syncLock)
-			{
-				if (_finished) return;
-				version = _sessionVersion;
+        public void OnItem(string path, string displayLine, string progressStr, bool isConflict = false)
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
 
-				_done++;
-				if (isConflict) _conflicts++;
+            string contentToSet = null;
+            int version;
 
-				if (_sizes != null && !string.IsNullOrEmpty(path))
-				{
-					if (_sizes.TryGetValue(path, out long size) && size > 0)
-					{
-						_doneBytes = SaturatingAdd(_doneBytes, size);
-					}
-					else
-					{
-						string normalized = path.Replace('\\', '/');
-						if (!string.Equals(normalized, path, StringComparison.Ordinal) &&
-							_sizes.TryGetValue(normalized, out size) && size > 0)
-						{
-							_doneBytes = SaturatingAdd(_doneBytes, size);
-						}
-					}
-				}
+            lock (_syncLock)
+            {
+                if (_finished) return;
+                version = _sessionVersion;
 
-				_lastDisplayLine = SanitizeRichText(displayLine);
-				_lastProgressStr = SanitizeRichText(progressStr);
+                _done++;
+                if (isConflict) _conflicts++;
 
-				long now = Stopwatch.GetTimestamp();
-				if ((now - _lastRenderTimestamp) < RenderThrottleTicks)
-					return;
+                if (_sizes != null && !string.IsNullOrEmpty(path))
+                {
+                    if (_sizes.TryGetValue(path, out long size) && size > 0)
+                    {
+                        _doneBytes = SaturatingAdd(_doneBytes, size);
+                    }
+                    else
+                    {
+                        string normalized = path.Replace('\\', '/');
+                        if (!string.Equals(normalized, path, StringComparison.Ordinal) &&
+                            _sizes.TryGetValue(normalized, out size) && size > 0)
+                        {
+                            _doneBytes = SaturatingAdd(_doneBytes, size);
+                        }
+                    }
+                }
 
-				_lastRenderTimestamp = now;
-				contentToSet = BuildContentLocked();
-				_lastContent = contentToSet;
-			}
+                _lastDisplayLine = SanitizeRichText(displayLine);
+                _lastProgressStr = SanitizeRichText(progressStr);
 
-			EnqueueText(contentToSet, version, onlyIfMatchesLast: false);
-		}
+                long now = Stopwatch.GetTimestamp();
+                if ((now - _lastRenderTimestamp) < RenderThrottleTicks)
+                    return;
 
-		public void Finish()
-		{
-			if (SVNLogBridge.IsShuttingDown) return;
+                _lastRenderTimestamp = now;
+                contentToSet = BuildContentLocked();
+                _lastContent = contentToSet;
+            }
 
-			string contentToSet;
-			int version;
-			CancellationToken token;
+            EnqueueText(contentToSet, version, onlyIfMatchesLast: false);
+        }
 
-			lock (_syncLock)
-			{
-				if (_total > 0 && _done < _total) _done = _total;
-				if (_totalBytes > 0 && _doneBytes < _totalBytes) _doneBytes = _totalBytes;
-				_finished = true;
+        public void Finish()
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
 
-				_lastRenderTimestamp = Stopwatch.GetTimestamp();
-				contentToSet = BuildContentLocked();
-				_lastContent = contentToSet;
+            string contentToSet;
+            int version;
+            CancellationToken token;
 
-				CancelAutoClearLocked();
-				_autoClearCts = new CancellationTokenSource();
-				token = _autoClearCts.Token;
-				version = _sessionVersion;
-			}
+            lock (_syncLock)
+            {
+                if (_total > 0 && _done < _total) _done = _total;
+                if (_totalBytes > 0 && _doneBytes < _totalBytes) _doneBytes = _totalBytes;
+                _finished = true;
 
-			EnqueueText(contentToSet, version, onlyIfMatchesLast: false);
-			_ = RemoveAfterDelayAsync(2500, version, contentToSet, token);
-		}
+                _lastRenderTimestamp = Stopwatch.GetTimestamp();
+                contentToSet = BuildContentLocked();
+                _lastContent = contentToSet;
 
-		public void Clear()
-		{
-			int version;
+                CancelAutoClearLocked();
+                _autoClearCts = new CancellationTokenSource();
+                token = _autoClearCts.Token;
+                version = _sessionVersion;
+            }
 
-			lock (_syncLock)
-			{
-				CancelAutoClearLocked();
-				_sessionVersion++;
-				version = _sessionVersion;
-				_finished = true;
-				_lastContent = string.Empty;
-			}
+            EnqueueText(contentToSet, version, onlyIfMatchesLast: false);
+            _ = RemoveAfterDelayAsync(2500, version, contentToSet, token);
+        }
 
-			EnqueueText(string.Empty, version, onlyIfMatchesLast: false);
-		}
+        public void Clear()
+        {
+            int version;
 
-		public void FinishIncomplete(string reason)
-		{
-			string line;
-			int version;
+            lock (_syncLock)
+            {
+                CancelAutoClearLocked();
+                _sessionVersion++;
+                version = _sessionVersion;
+                _finished = true;
+                _totalBytes = 0;
+                _repoTotalBytes = 0;
+                _estimatedWorkingCopyBytes = 0;
+                _doneBytes = 0;
+                _sizes = null;
+                _lastContent = string.Empty;
+            }
 
-			lock (_syncLock)
-			{
-				CancelAutoClearLocked();
-				_sessionVersion++;
-				version = _sessionVersion;
-				_finished = true;
+            EnqueueText(string.Empty, version, onlyIfMatchesLast: false);
+        }
 
-				string safeReason = SanitizeRichText(string.IsNullOrWhiteSpace(reason) ? "ABORTED" : reason.Trim());
-				string filesPart = _total > 0 ? $" ({_done}/{_total} files)" : $" ({_done} files)";
-				string bytesPart = _totalBytes > 0
-					? $", ~{FormatBytes(Math.Min(_doneBytes, _totalBytes))} of {FormatBytes(_totalBytes)}"
-					: string.Empty;
+        public void FinishIncomplete(string reason)
+        {
+            string content;
+            int version;
 
-				line = $"<color={SVNColors.StatusDeleted}><b>[{safeReason} — CHECKOUT INCOMPLETE]</b></color>" +
-					   $"<color={SVNColors.Warning}>{filesPart}{bytesPart}</color>";
+            lock (_syncLock)
+            {
+                CancelAutoClearLocked();
+                _sessionVersion++;
+                version = _sessionVersion;
+                _finished = true;
 
-				_lastContent = line;
-			}
+                string safeReason = SanitizeRichText(string.IsNullOrWhiteSpace(reason) ? "ABORTED" : reason.Trim());
+                string filesPart = _total > 0 ? $" ({_done}/{_total} files)" : $" ({_done} files)";
 
-			EnqueueText(line, version, onlyIfMatchesLast: false);
-		}
+                string targetBytesPart = string.Empty;
+                if (_totalBytes > 0)
+                {
+                    long doneBytes = Math.Min(_doneBytes, _totalBytes);
+                    targetBytesPart = $", ~{FormatBytes(doneBytes)} / ~{FormatBytes(_totalBytes)}";
+                }
 
-		private async Task RemoveAfterDelayAsync(int delayMs, int expectedVersion, string expectedContent, CancellationToken token)
-		{
-			try
-			{
-				await Task.Delay(delayMs, token).ConfigureAwait(false);
-			}
-			catch
-			{
-				return;
-			}
+                string metadataLine = BuildRepositoryMetadataLineLocked();
+                string statusLine = $"<color={SVNColors.StatusDeleted}><b>[{safeReason} — CHECKOUT INCOMPLETE]</b></color>" +
+                                    $"<color={SVNColors.Warning}>{filesPart}{targetBytesPart}</color>";
 
-			if (token.IsCancellationRequested || SVNLogBridge.IsShuttingDown)
-				return;
+                content = string.IsNullOrEmpty(metadataLine)
+                    ? statusLine
+                    : statusLine + "\n" + metadataLine;
 
-			lock (_syncLock)
-			{
-				if (_sessionVersion != expectedVersion || !string.Equals(_lastContent, expectedContent, StringComparison.Ordinal))
-					return;
+                _lastContent = content;
+            }
 
-				_lastContent = string.Empty;
-			}
+            EnqueueText(content, version, onlyIfMatchesLast: false);
+        }
 
-			EnqueueText(string.Empty, expectedVersion, onlyIfMatchesLast: true, expectedContent: expectedContent);
-		}
+        private async Task RemoveAfterDelayAsync(int delayMs, int expectedVersion, string expectedContent, CancellationToken token)
+        {
+            try
+            {
+                await Task.Delay(delayMs, token).ConfigureAwait(false);
+            }
+            catch
+            {
+                return;
+            }
 
-		private string BuildContentLocked()
-		{
-			string conflict = _conflicts > 0
-				? $" <color={SVNColors.StatusDeleted}><b>C:{_conflicts}</b></color>"
-				: string.Empty;
+            if (token.IsCancellationRequested || SVNLogBridge.IsShuttingDown)
+                return;
 
-			string line1;
-			if (_totalBytes > 0)
-			{
-				long doneBytes = Math.Min(_doneBytes, _totalBytes);
-				int pct = (int)Math.Min(100L, doneBytes * 100L / _totalBytes);
-				int filled = ClampBarFill((int)Math.Round(BarWidth * doneBytes / (double)_totalBytes));
+            lock (_syncLock)
+            {
+                if (_sessionVersion != expectedVersion || !string.Equals(_lastContent, expectedContent, StringComparison.Ordinal))
+                    return;
 
-				string bar = $"<color={SVNColors.StatusModified}>{new string(BarFilled, filled)}</color>" +
-							 $"<color={SVNColors.Metadata}>{new string(BarEmpty, BarWidth - filled)}</color>";
-				string bytes = $" <color={SVNColors.StatusModified}>~{FormatBytes(doneBytes)} / {FormatBytes(_totalBytes)} ({pct}%)</color>";
-				line1 = $"{bar}{bytes}{conflict}";
-			}
-			else if (_total > 0)
-			{
-				int clampedDone = Math.Max(0, Math.Min(_done, _total));
-				int pct = (int)Math.Min(100L, (long)clampedDone * 100L / _total);
-				int filled = ClampBarFill((int)Math.Round(BarWidth * clampedDone / (double)_total));
+                _lastContent = string.Empty;
+            }
 
-				string bar = $"<color={SVNColors.StatusModified}>{new string(BarFilled, filled)}</color>" +
-							 $"<color={SVNColors.Metadata}>{new string(BarEmpty, BarWidth - filled)}</color>";
-				line1 = $"{bar} <color={SVNColors.StatusModified}>({pct}%)</color>{conflict}";
-			}
-			else
-			{
-				string bar = $"<color={SVNColors.Metadata}>{new string(BarEmpty, BarWidth)}</color>";
-				string count = _done > 0
-					? $" <color={SVNColors.StatusModified}>{_done} items</color>"
-					: string.Empty;
-				line1 = $"{bar}{count}{conflict}";
-			}
+            EnqueueText(string.Empty, expectedVersion, onlyIfMatchesLast: true, expectedContent: expectedContent);
+        }
 
-			string filePart = string.IsNullOrEmpty(_lastDisplayLine)
-				? $"<color={SVNColors.StatusModified}>Preparing...</color>"
-				: $"<b>[SVN]</b> <color={SVNColors.Header}>{_lastDisplayLine}{_lastProgressStr}</color>";
+        private string BuildContentLocked()
+        {
+            string conflict = _conflicts > 0
+                ? $" <color={SVNColors.StatusDeleted}><b>C:{_conflicts}</b></color>"
+                : string.Empty;
 
-			return "\n" + line1 + "\n" + filePart;
-		}
+            string progressLine;
+            if (_totalBytes > 0)
+            {
+                long doneBytes = Math.Min(_doneBytes, _totalBytes);
+                int pct = (int)Math.Min(100L, doneBytes * 100L / _totalBytes);
+                int filled = ClampBarFill((int)Math.Round(BarWidth * doneBytes / (double)_totalBytes));
 
-		private void EnqueueText(string content, int expectedVersion, bool onlyIfMatchesLast, string expectedContent = null)
-		{
-			if (SVNLogBridge.IsShuttingDown) return;
+                string bar = $"<color={SVNColors.StatusModified}>{new string(BarFilled, filled)}</color>" +
+                             $"<color={SVNColors.Metadata}>{new string(BarEmpty, BarWidth - filled)}</color>";
 
-			string safeContent = content ?? string.Empty;
+                // Keep the first line dedicated to the selected Target download progress.
+                string bytes = $" <color={SVNColors.StatusModified}>~{FormatBytes(doneBytes)} / ~{FormatBytes(_totalBytes)} ({pct}%)</color>";
+                progressLine = bar + bytes + conflict;
+            }
+            else if (_total > 0)
+            {
+                int clampedDone = Math.Max(0, Math.Min(_done, _total));
+                int pct = (int)Math.Min(100L, (long)clampedDone * 100L / _total);
+                int filled = ClampBarFill((int)Math.Round(BarWidth * clampedDone / (double)_total));
 
-			try
-			{
-				UnityMainThreadDispatcher.Enqueue(() =>
-				{
-					if (SVNLogBridge.IsShuttingDown) return;
+                string bar = $"<color={SVNColors.StatusModified}>{new string(BarFilled, filled)}</color>" +
+                             $"<color={SVNColors.Metadata}>{new string(BarEmpty, BarWidth - filled)}</color>";
+                progressLine = $"{bar} <color={SVNColors.StatusModified}>({pct}%)</color>{conflict}";
+            }
+            else
+            {
+                string bar = $"<color={SVNColors.Metadata}>{new string(BarEmpty, BarWidth)}</color>";
+                string count = _done > 0
+                    ? $" <color={SVNColors.StatusModified}>{_done} items</color>"
+                    : string.Empty;
+                progressLine = bar + count + conflict;
+            }
 
-					TMP_Text text = _target;
-					if (text == null) return;
+            string metadataLine = BuildRepositoryMetadataLineLocked();
+            string filePart = string.IsNullOrEmpty(_lastDisplayLine)
+                ? $"<color={SVNColors.StatusModified}>Preparing...</color>"
+                : $"<b>[SVN]</b> <color={SVNColors.Header}>{_lastDisplayLine}{_lastProgressStr}</color>";
 
-					lock (_syncLock)
-					{
-						if (_sessionVersion != expectedVersion)
-							return;
-					}
+            // Layout: line 1 = Target progress, line 2 = Repo + estimated working copy,
+            // line 3 = current SVN item.
+            return string.IsNullOrEmpty(metadataLine)
+                ? "\n" + progressLine + "\n" + filePart
+                : "\n" + progressLine + "\n" + metadataLine + "\n" + filePart;
+        }
 
-					if (onlyIfMatchesLast && !string.Equals(text.text, expectedContent, StringComparison.Ordinal))
-						return;
+        private string BuildRepositoryMetadataLineLocked()
+        {
+            string repoPart = _repoTotalBytes > 0
+                ? $"(repo ~{FormatBytes(_repoTotalBytes)})"
+                : string.Empty;
+            string workingCopyPart = _estimatedWorkingCopyBytes > 0
+                ? $"(estimated working copy ~{FormatBytes(_estimatedWorkingCopyBytes)})"
+                : string.Empty;
 
-					text.text = safeContent;
-				});
-			}
-			catch
-			{
-				// Ignoruj błędy kolejkowania podczas zamykania aplikacji.
-			}
-		}
+            if (string.IsNullOrEmpty(repoPart))
+                return workingCopyPart;
+            if (string.IsNullOrEmpty(workingCopyPart))
+                return repoPart;
 
-		private void CancelAutoClearLocked()
-		{
-			if (_autoClearCts == null) return;
+            return repoPart + " " + workingCopyPart;
+        }
 
-			try { _autoClearCts.Cancel(); } catch { }
-			try { _autoClearCts.Dispose(); } catch { }
-			_autoClearCts = null;
-		}
+        private void EnqueueText(string content, int expectedVersion, bool onlyIfMatchesLast, string expectedContent = null)
+        {
+            if (SVNLogBridge.IsShuttingDown) return;
 
-		private static int ClampBarFill(int value)
-		{
-			if (value < 0) return 0;
-			return value > BarWidth ? BarWidth : value;
-		}
+            string safeContent = content ?? string.Empty;
 
-		private static long SaturatingAdd(long a, long b)
-		{
-			if (b > 0 && a > long.MaxValue - b)
-				return long.MaxValue;
-			return a + b;
-		}
+            try
+            {
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    if (SVNLogBridge.IsShuttingDown) return;
 
-		private static string SanitizeRichText(string input)
-		{
-			if (string.IsNullOrEmpty(input))
-				return string.Empty;
+                    TMP_Text text = _target;
+                    if (text == null) return;
 
-			int lt = input.IndexOf('<');
-			if (lt < 0 && input.IndexOf('>') < 0)
-				return input;
+                    lock (_syncLock)
+                    {
+                        if (_sessionVersion != expectedVersion)
+                            return;
+                    }
 
-			var sb = new StringBuilder(input.Length);
-			for (int i = 0; i < input.Length; i++)
-			{
-				char c = input[i];
-				if (c == '<' || c == '>')
-					continue;
-				sb.Append(c);
-			}
-			return sb.ToString();
-		}
+                    if (onlyIfMatchesLast && !string.Equals(text.text, expectedContent, StringComparison.Ordinal))
+                        return;
 
-		private static string FormatBytes(long bytes)
-		{
-			if (bytes <= 0) return "0 B";
-			if (bytes < 1024) return bytes.ToString(CultureInfo.InvariantCulture) + " B";
-			double mb = bytes / (1024.0 * 1024.0);
-			if (mb < 1024) return mb.ToString("F1", CultureInfo.InvariantCulture) + " MB";
-			return (mb / 1024.0).ToString("F2", CultureInfo.InvariantCulture) + " GB";
-		}
-	}
+                    text.text = safeContent;
+                });
+            }
+            catch
+            {
+                // Ignore dispatcher errors during application shutdown.
+            }
+        }
+
+        private void CancelAutoClearLocked()
+        {
+            if (_autoClearCts == null) return;
+
+            try { _autoClearCts.Cancel(); } catch { }
+            try { _autoClearCts.Dispose(); } catch { }
+            _autoClearCts = null;
+        }
+
+        private static int ClampBarFill(int value)
+        {
+            if (value < 0) return 0;
+            return value > BarWidth ? BarWidth : value;
+        }
+
+        private static long SaturatingAdd(long a, long b)
+        {
+            if (b > 0 && a > long.MaxValue - b)
+                return long.MaxValue;
+            return a + b;
+        }
+
+        private static string SanitizeRichText(string input)
+        {
+            if (string.IsNullOrEmpty(input))
+                return string.Empty;
+
+            int lt = input.IndexOf('<');
+            if (lt < 0 && input.IndexOf('>') < 0)
+                return input;
+
+            var sb = new StringBuilder(input.Length);
+            for (int i = 0; i < input.Length; i++)
+            {
+                char c = input[i];
+                if (c == '<' || c == '>')
+                    continue;
+                sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        private static string FormatBytes(long bytes)
+        {
+            if (bytes <= 0) return "0 B";
+            if (bytes < 1024) return bytes.ToString(CultureInfo.InvariantCulture) + " B";
+            double mb = bytes / (1024.0 * 1024.0);
+            if (mb < 1024) return mb.ToString("F1", CultureInfo.InvariantCulture) + " MB";
+            return (mb / 1024.0).ToString("F2", CultureInfo.InvariantCulture) + " GB";
+        }
+    }
 }

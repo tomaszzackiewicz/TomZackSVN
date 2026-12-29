@@ -1,7 +1,9 @@
+using NUnit.Framework.Internal;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -629,9 +631,9 @@ namespace SVN.Core
         }
 
         private async Task RefreshAfterFailedUpdateAsync(
-            SVNProjectInfoSnapshot oldSnapshot,
-            string workingDir,
-            CancellationTokenSource refreshCts)
+    SVNProjectInfoSnapshot oldSnapshot,
+    string workingDir,
+    CancellationTokenSource refreshCts)
         {
             CancellationToken token = refreshCts.Token;
 
@@ -669,6 +671,15 @@ namespace SVN.Core
                     }
 
                     if (oldSnapshot != null &&
+                        oldSnapshot.CheckoutIncomplete &&
+                        !snapshot.CheckoutIncomplete)
+                    {
+                        snapshot.CheckoutIncomplete = true;
+                        snapshot.IsOutdated = false;
+                        _checkoutIncomplete = true;
+                    }
+
+                    if (oldSnapshot != null &&
                         oldSnapshot.UpdateInterrupted &&
                         !snapshot.UpdateInterrupted)
                     {
@@ -678,7 +689,10 @@ namespace SVN.Core
                     }
 
                     SetCurrentSnapshotSafe(snapshot);
-                    _lastRenderedContent = "";
+                    lock (_renderLock)
+                    {
+                        _lastRenderedContent = string.Empty;
+                    }
 
                     SetContent(
                         BuildNormalContent(snapshot, false),
@@ -709,7 +723,10 @@ namespace SVN.Core
                     oldSnapshot.IsValid = validWorkingCopy;
 
                     SetCurrentSnapshotSafe(oldSnapshot);
-                    _lastRenderedContent = "";
+                    lock (_renderLock)
+                    {
+                        _lastRenderedContent = string.Empty;
+                    }
 
                     if (validWorkingCopy)
                     {
@@ -841,6 +858,10 @@ namespace SVN.Core
                 !string.IsNullOrEmpty(interruptReason) ||
                 snapshot.UpdateInterrupted;
 
+            bool checkoutIncomplete =
+                snapshot.CheckoutIncomplete ||
+                _checkoutIncomplete;
+
             string headValue =
                 !string.IsNullOrEmpty(snapshot.RemoteRevision) &&
                 snapshot.RemoteRevision != "unknown"
@@ -854,14 +875,15 @@ namespace SVN.Core
             bool hasValidRevs = hasLocalRev && hasRemoteRev;
 
             bool actuallyOutdated =
-                (hasValidRevs && remoteRevNum > localRevNum) ||
-                (snapshot.IsOutdated && (!hasValidRevs || remoteRevNum >= localRevNum));
+                !checkoutIncomplete &&
+                ((hasValidRevs && remoteRevNum > localRevNum) ||
+                 (snapshot.IsOutdated && (!hasValidRevs || remoteRevNum >= localRevNum)));
 
             string statusColor;
 
             if (isRefreshing)
                 statusColor = BarColorRefreshing;
-            else if (interrupted)
+            else if (interrupted || checkoutIncomplete)
                 statusColor = BarColorInterrupted;
             else if (actuallyOutdated)
                 statusColor = BarColorOutdated;
@@ -902,6 +924,13 @@ namespace SVN.Core
                 revDisplay =
                     $"<color={BarColorInterrupted}><b>{displayRevision}</b>{headPart}</color>";
             }
+            else if (checkoutIncomplete)
+            {
+                string localPart = $"<b>{revision}</b> (incomplete)";
+                string headPart = headValue != null ? $" / {headValue}" : string.Empty;
+                revDisplay =
+                    $"<color={BarColorInterrupted}>{localPart}{headPart}</color>";
+            }
             else if (actuallyOutdated)
             {
                 revDisplay =
@@ -918,10 +947,11 @@ namespace SVN.Core
             string server = snapshot.Server ?? "unknown";
             string appVersion = snapshot.AppVersion ?? "unknown";
             string svnVersion = snapshot.SvnVersion ?? "unknown";
+            string sizePart = FormatSizeDisplay(snapshot.WorkingCopySize, snapshot.RepoTotalSize);
 
             return
                 $"<size=150%><color={statusColor}>●</color></size> " +
-                $"<color={BarColorProject}><b>{projectName}</b> ({FormatSizeDisplay(snapshot.WorkingCopySize, snapshot.RepoTotalSize)})</color> | " +
+                $"<color={BarColorProject}><b>{projectName}</b> ({sizePart})</color> | " +
                 $"<color={SVNColors.Header}>User:</color> <color={SVNColors.Info}>{currentUser}</color> | " +
                 $"<color={SVNColors.Header}>Branch:</color> <color={SVNColors.Info}>{branch}</color> | " +
                 $"<color={SVNColors.Header}>Rev:</color> <color={SVNColors.Info}>{revDisplay}</color> | " +
@@ -930,6 +960,49 @@ namespace SVN.Core
                 $"<color={SVNColors.Info}>Srv: {server}</color> | " +
                 $"<color={SVNColors.Info}>App: {appVersion}</color> | " +
                 $"<color={SVNColors.Info}>SVN: {svnVersion}</color>";
+        }
+
+        private static (string WorkingSize, string TotalSize) NormalizeSizePair(
+            (string WorkingSize, string TotalSize) sizes,
+            string fallbackWorking = "...",
+            string fallbackTotal = "...")
+        {
+            string working =
+                !string.IsNullOrWhiteSpace(sizes.WorkingSize) &&
+                !string.Equals(sizes.WorkingSize, "Size unknown", StringComparison.OrdinalIgnoreCase)
+                    ? sizes.WorkingSize.Trim()
+                    : (string.IsNullOrWhiteSpace(fallbackWorking) ? "..." : fallbackWorking.Trim());
+
+            string total =
+                !string.IsNullOrWhiteSpace(sizes.TotalSize) &&
+                !string.Equals(sizes.TotalSize, "Size unknown", StringComparison.OrdinalIgnoreCase)
+                    ? sizes.TotalSize.Trim()
+                    : (string.IsNullOrWhiteSpace(fallbackTotal) ? "..." : fallbackTotal.Trim());
+
+            return (working, total);
+        }
+
+        public void MarkCheckoutIncomplete(
+    SVNProjectInfoSnapshot fallbackSnapshot,
+    bool incomplete = true)
+        {
+            if (IsInactive())
+                return;
+
+            _checkoutIncomplete = incomplete;
+
+            var target = fallbackSnapshot ?? GetCurrentSnapshotSafe();
+            if (target != null)
+            {
+                lock (_snapshotLock)
+                {
+                    target.CheckoutIncomplete = incomplete;
+                    if (incomplete)
+                        target.IsOutdated = false;
+                }
+            }
+
+            EndUpdateFailed(target);
         }
 
         public void ClearSizeCache()
@@ -1458,30 +1531,25 @@ namespace SVN.Core
             return sizes;
         }
 
-        private static string FormatSizeDisplay(
-            string workingSize,
-            string totalSize)
+        private static string FormatSizeDisplay(string workingSize, string totalSize)
         {
-            string working =
-                string.IsNullOrWhiteSpace(workingSize) ||
-                workingSize == "Size unknown"
-                    ? "..."
-                    : workingSize;
+            string local = FormatApproxSize(workingSize);
+            string remote = FormatApproxSize(totalSize);
+            return $"{local} / {remote}";
+        }
 
-            string workingDisplay = working == "..." ? working : "~" + working;
-
-            if (string.IsNullOrWhiteSpace(totalSize) ||
-                totalSize == "unknown" ||
-                totalSize == "Size unknown")
+        private static string FormatApproxSize(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value) ||
+                string.Equals(value, "Size unknown", StringComparison.OrdinalIgnoreCase))
             {
-                return $"<color={SVNColors.Header}>Project:</color> {workingDisplay}";
+                return "...";
             }
 
-            string totalDisplay = totalSize == "..." ? totalSize : "~" + totalSize;
-
-            return
-                $"<color={SVNColors.Header}>Project:</color> {workingDisplay} " +
-                $"/ <color={SVNColors.Header}>Repo:</color> {totalDisplay}";
+            string trimmed = value.Trim();
+            return trimmed.StartsWith("~", StringComparison.Ordinal)
+                ? trimmed
+                : $"~{trimmed}";
         }
 
         private async Task<bool?> CheckCheckoutIncompleteAsync(
