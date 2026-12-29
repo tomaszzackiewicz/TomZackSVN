@@ -254,7 +254,7 @@ namespace SVN.Core
                 ? $" <color={SVNColors.StatusDeleted}><b>C:{_conflicts}</b></color>"
                 : string.Empty;
 
-            string progressLine;
+            string line1;
             if (_totalBytes > 0)
             {
                 long doneBytes = Math.Min(_doneBytes, _totalBytes);
@@ -263,10 +263,11 @@ namespace SVN.Core
 
                 string bar = $"<color={SVNColors.StatusModified}>{new string(BarFilled, filled)}</color>" +
                              $"<color={SVNColors.Metadata}>{new string(BarEmpty, BarWidth - filled)}</color>";
-
-                // Keep the first line dedicated to the selected Target download progress.
-                string bytes = $" <color={SVNColors.StatusModified}>~{FormatBytes(doneBytes)} / ~{FormatBytes(_totalBytes)} ({pct}%)</color>";
-                progressLine = bar + bytes + conflict;
+                string repoPart = _repoTotalBytes > 0 && _repoTotalBytes != _totalBytes
+                    ? $" (repo ~{FormatBytes(_repoTotalBytes)})"
+                    : string.Empty;
+                string bytes = $" <color={SVNColors.StatusModified}>~{FormatBytes(doneBytes)} / ~{FormatBytes(_totalBytes)} ({pct}%){repoPart}</color>";
+                line1 = $"{bar}{bytes}{conflict}";
             }
             else if (_total > 0)
             {
@@ -276,7 +277,10 @@ namespace SVN.Core
 
                 string bar = $"<color={SVNColors.StatusModified}>{new string(BarFilled, filled)}</color>" +
                              $"<color={SVNColors.Metadata}>{new string(BarEmpty, BarWidth - filled)}</color>";
-                progressLine = $"{bar} <color={SVNColors.StatusModified}>({pct}%)</color>{conflict}";
+                string repoPart = _repoTotalBytes > 0
+                    ? $" <color={SVNColors.Metadata}>(repo ~{FormatBytes(_repoTotalBytes)})</color>"
+                    : string.Empty;
+                line1 = $"{bar} <color={SVNColors.StatusModified}>({pct}%)</color>{repoPart}{conflict}";
             }
             else
             {
@@ -284,19 +288,25 @@ namespace SVN.Core
                 string count = _done > 0
                     ? $" <color={SVNColors.StatusModified}>{_done} items</color>"
                     : string.Empty;
-                progressLine = bar + count + conflict;
+                string repoPart = _repoTotalBytes > 0
+                    ? $" <color={SVNColors.Metadata}>(repo ~{FormatBytes(_repoTotalBytes)})</color>"
+                    : string.Empty;
+                line1 = $"{bar}{count}{repoPart}{conflict}";
             }
 
-            string metadataLine = BuildRepositoryMetadataLineLocked();
+            string trimmedProgress = string.IsNullOrWhiteSpace(_lastProgressStr)
+                ? string.Empty
+                : _lastProgressStr.Trim().Trim('(', ')');
+
+            string progressPart = string.IsNullOrEmpty(trimmedProgress)
+                ? string.Empty
+                : $" <color={SVNColors.FileHex}>({trimmedProgress})</color>";
+
             string filePart = string.IsNullOrEmpty(_lastDisplayLine)
                 ? $"<color={SVNColors.StatusModified}>Preparing...</color>"
-                : $"<b>[SVN]</b> <color={SVNColors.Header}>{_lastDisplayLine}{_lastProgressStr}</color>";
+                : $"<b>[SVN]</b> <color={SVNColors.FileHex}>{_lastDisplayLine}</color>{progressPart}";
 
-            // Layout: line 1 = Target progress, line 2 = Repo + estimated working copy,
-            // line 3 = current SVN item.
-            return string.IsNullOrEmpty(metadataLine)
-                ? "\n" + progressLine + "\n" + filePart
-                : "\n" + progressLine + "\n" + metadataLine + "\n" + filePart;
+            return "\n" + line1 + "\n" + filePart;
         }
 
         private string BuildRepositoryMetadataLineLocked()
