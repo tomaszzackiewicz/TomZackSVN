@@ -1666,7 +1666,7 @@ namespace SVN.Core
 
             string normalized = source.Replace("^/", "").Trim('/');
             if (string.IsNullOrEmpty(normalized))
-                return "(repo root)";
+                return "unknown";
 
             if (normalized.StartsWith("branches/", StringComparison.OrdinalIgnoreCase) ||
                 normalized.StartsWith("tags/", StringComparison.OrdinalIgnoreCase))
@@ -1752,26 +1752,44 @@ namespace SVN.Core
             }
         }
 
-        /// <summary>
-        /// Zwraca katalog operacyjny (workingDir + WC anchor), z ktorego maja byc
-        /// robione zapytania svn info / status -u. Tylko anchor jest przelaczany
-        /// przez svn switch, wiec tylko on odzwierciedla aktualny branch.
-        /// Dla korzenia WC svn info zwraca '^/' (repo root), co nie reprezentuje
-        /// brancha i powodowalo "wisanie" bara na trunk.
-        /// </summary>
-        private string ResolveInfoPath(string workingDir)
+        private async Task<string> ResolveInfoPathAsync(
+            string workingDir,
+            CancellationToken token = default)
         {
-            if (string.IsNullOrWhiteSpace(workingDir)) return workingDir;
+            if (string.IsNullOrWhiteSpace(workingDir))
+                return workingDir;
+
+            try
+            {
+                SvnPathSettings paths = await SvnPathSettings
+                    .LoadForAsync(workingDir, token)
+                    .ConfigureAwait(false);
+
+                string opDir = await paths
+                    .ResolveOperationDirAsync(workingDir, token)
+                    .ConfigureAwait(false);
+
+                if (!string.IsNullOrWhiteSpace(opDir) && Directory.Exists(opDir))
+                    return opDir;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Fall through to sync anchor / WorkingDir below.
+            }
 
             try
             {
                 var paths = SvnPathSettings.LoadFor(workingDir);
-                if (paths == null || string.IsNullOrWhiteSpace(paths.WcAnchorLocalPath))
-                    return workingDir;
-
-                string opDir = paths.GetOperationDir(workingDir);
-                if (!string.IsNullOrWhiteSpace(opDir) && Directory.Exists(opDir))
-                    return opDir;
+                if (paths != null && !string.IsNullOrWhiteSpace(paths.WcAnchorLocalPath))
+                {
+                    string opDir = paths.GetOperationDir(workingDir);
+                    if (!string.IsNullOrWhiteSpace(opDir) && Directory.Exists(opDir))
+                        return opDir;
+                }
             }
             catch (SvnPathException) { }
             catch { }
@@ -1801,7 +1819,7 @@ namespace SVN.Core
                 // Anchor przelaczany przez svn switch — tylko jego svn info
                 // reprezentuje aktualny branch. Rozmiary i klucze cache zostaja
                 // na oryginalnym path (tozsamosc projektu).
-                string infoPath = ResolveInfoPath(path);
+                string infoPath = await ResolveInfoPathAsync(path, token).ConfigureAwait(false);
 
                 string projectName =
                     svnProject != null &&
@@ -2012,7 +2030,7 @@ namespace SVN.Core
                 if (snapshot == null || string.IsNullOrWhiteSpace(path) || IsInactive())
                     return;
 
-                infoPath ??= ResolveInfoPath(path);
+                infoPath = await ResolveInfoPathAsync(path, token).ConfigureAwait(false);
 
                 while (SvnRunner.ActiveOperationsCount > 0)
                 {

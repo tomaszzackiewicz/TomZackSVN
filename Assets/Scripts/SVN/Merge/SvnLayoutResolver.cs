@@ -7,13 +7,21 @@ namespace SVN.Core
 {
     public static class SvnLayoutResolver
     {
-        static readonly Regex SchemeRx = new Regex(@"^[a-zA-Z][a-zA-Z0-9+.\-]*://", RegexOptions.Compiled);
+        private static readonly Regex SchemeRx = new Regex(
+            @"^[a-zA-Z][a-zA-Z0-9+.\-]*://",
+            RegexOptions.Compiled);
 
-        public static bool TryNormalizeRepoPath(string raw, out string path, out string error)
+        public static bool TryNormalizeRepoPath(
+            string raw,
+            out string path,
+            out string error)
         {
             path = null;
             error = null;
-            string p = (raw ?? string.Empty).Trim().Replace('\\', '/');
+
+            string p = (raw ?? string.Empty)
+                .Trim()
+                .Replace('\\', '/');
 
             if (p.Length == 0)
             {
@@ -21,19 +29,32 @@ namespace SVN.Core
                 return false;
             }
 
-            if (SchemeRx.IsMatch(p) || p.StartsWith("^/", StringComparison.Ordinal))
+            if (SchemeRx.IsMatch(p) ||
+                p.StartsWith("^/", StringComparison.Ordinal))
             {
-                error = "Provide a repo-relative path (e.g. 'branches/New'), not a full URL.";
+                error =
+                    "Provide a repo-relative path (e.g. 'branches/New'), " +
+                    "not a full URL.";
                 return false;
             }
 
-            if (p.Any(c => c == '"' || c == '\'' || c == '@' || c == ':' || char.IsControl(c)))
+            if (p.Any(c =>
+                    c == '"' ||
+                    c == '\'' ||
+                    c == '@' ||
+                    c == ':' ||
+                    char.IsControl(c)))
             {
-                error = "Path contains invalid characters (peg revision, quote or control character).";
+                error =
+                    "Path contains invalid characters " +
+                    "(peg revision, quote or control character).";
                 return false;
             }
 
-            string[] segments = p.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            string[] segments = p.Split(
+                new[] { '/' },
+                StringSplitOptions.RemoveEmptyEntries);
+
             if (segments.Length == 0)
             {
                 error = "Path is empty.";
@@ -43,6 +64,13 @@ namespace SVN.Core
             if (segments.Any(s => s == "." || s == ".."))
             {
                 error = "Path must not contain '.' or '..' segments.";
+                return false;
+            }
+
+            if (segments.Any(s => s != s.Trim()))
+            {
+                error =
+                    "Path segments must not start or end with whitespace.";
                 return false;
             }
 
@@ -61,43 +89,93 @@ namespace SVN.Core
         public static string BuildUrl(string repoRoot, string repoPath)
         {
             if (string.IsNullOrWhiteSpace(repoRoot))
-                throw new SvnPathException("RepoRootUrl is not set.");
+            {
+                throw new SvnPathException(
+                    "RepoRootUrl is not set (use Detect in Path Settings).");
+            }
 
             string root = repoRoot.Trim().TrimEnd('/');
-            string path = (repoPath ?? "").Trim().Trim('/');
+            string path = (repoPath ?? string.Empty).Trim().Trim('/');
 
             if (path.Length == 0)
                 return root;
 
-            return root + "/" + string.Join(
+            string escapedPath = string.Join(
                 "/",
-                path.Split('/')
-                    .Where(s => s.Length > 0)
+                path.Split(
+                        new[] { '/' },
+                        StringSplitOptions.RemoveEmptyEntries)
                     .Select(Uri.EscapeDataString));
+
+            return $"{root}/{escapedPath}";
         }
 
-        public static string ResolveSourceRepoPath(string input, SvnPathSettings s)
+        public static string ResolveSourceRepoPath(
+            string input,
+            SvnPathSettings s)
         {
-            if (!TryNormalizeRepoPath(input, out string path, out string error))
+            if (s == null)
+                throw new ArgumentNullException(nameof(s));
+
+            if (!TryNormalizeRepoPath(
+                    input,
+                    out string path,
+                    out string error))
+            {
                 throw new SvnPathException(error);
+            }
 
             string layout = s.LayoutRootNorm;
-            if (layout.Length == 0) return path;
 
-            bool alreadyRooted = path.Equals(layout, StringComparison.Ordinal) ||
-                                 path.StartsWith(layout + "/", StringComparison.Ordinal);
+            if (layout.Length == 0)
+                return path;
+
+            bool alreadyRooted =
+                path.Equals(layout, StringComparison.Ordinal) ||
+                path.StartsWith(
+                    layout + "/",
+                    StringComparison.Ordinal);
+
             return alreadyRooted ? path : $"{layout}/{path}";
         }
 
-        public static List<string> GetBareNameCandidates(string name, SvnPathSettings s)
+        public static List<string> GetBareNameCandidates(
+            string name,
+            SvnPathSettings s)
         {
-            if (!TryNormalizeRepoPath(name, out string p, out string err))
-                throw new SvnPathException(err);
+            if (s == null)
+                throw new ArgumentNullException(nameof(s));
 
-            if (p.Contains("/")) return new List<string> { ResolveSourceRepoPath(p, s) };
+            if (!TryNormalizeRepoPath(
+                    name,
+                    out string p,
+                    out string err))
+            {
+                throw new SvnPathException(err);
+            }
+
+            if (p.Contains("/"))
+            {
+                return new List<string>
+                {
+                    ResolveSourceRepoPath(p, s)
+                };
+            }
 
             if (p.Equals(s.TrunkPath, StringComparison.Ordinal))
-                return new List<string> { s.TrunkRepoPath };
+            {
+                return new List<string>
+                {
+                    s.TrunkRepoPath
+                };
+            }
+
+            if (p.Equals(s.BranchesPath, StringComparison.Ordinal) ||
+                p.Equals(s.TagsPath, StringComparison.Ordinal))
+            {
+                throw new SvnPathException(
+                    $"'{p}' is a container, not a branch/tag name.");
+            }
 
             return new List<string>
             {
@@ -106,6 +184,15 @@ namespace SVN.Core
             };
         }
 
-        static string Join(string a, string b) => string.IsNullOrEmpty(a) ? b : $"{a}/{b}";
+        private static string Join(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a))
+                return b;
+
+            if (string.IsNullOrEmpty(b))
+                return a;
+
+            return $"{a}/{b}";
+        }
     }
 }

@@ -1,824 +1,1209 @@
-using SVN.Core;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using UnityEngine;
 
-[Serializable]
-public class SvnPathSettings
+namespace SVN.Core
 {
-    public string RepoRootUrl = "";
-    public bool AutoDetectRepoRoot = true;
-    public string LayoutRoot = "";
-    public string TrunkPath = "trunk";
-    public string BranchesPath = "branches";
-    public string TagsPath = "tags";
-    public string WcAnchorLocalPath = "";
-    public string MergeSourcePath = "";
-
-    public string LayoutRootNorm => (LayoutRoot ?? "").Trim().Replace('\\', '/').Trim('/');
-    public string TrunkRepoPath => Join(LayoutRootNorm, Def(TrunkPath, "trunk"));
-    public string BranchesRepoPath => Join(LayoutRootNorm, Def(BranchesPath, "branches"));
-    public string TagsRepoPath => Join(LayoutRootNorm, Def(TagsPath, "tags"));
-
-    public string TrunkUrl => SvnLayoutResolver.BuildUrl(RepoRootUrl, TrunkRepoPath);
-    public string BranchesUrl => SvnLayoutResolver.BuildUrl(RepoRootUrl, BranchesRepoPath);
-    public string TagsUrl => SvnLayoutResolver.BuildUrl(RepoRootUrl, TagsRepoPath);
-
-    private static readonly Dictionary<string, SvnPathSettings> Cache =
-        new Dictionary<string, SvnPathSettings>(StringComparer.OrdinalIgnoreCase);
-
-    private static readonly object CacheLock = new object();
-    private const string SessionKey = "";
-
-    private sealed class ResolvedAnchor
+    [Serializable]
+    public class SvnPathSettings
     {
-        public string Anchor;
-        public string Dir;
-        public string RepoPath;
-        public string TrunkPathOverride;
-    }
+        public string RepoRootUrl = "";
+        public bool AutoDetectRepoRoot = true;
+        public string LayoutRoot = "";
+        public string TrunkPath = "trunk";
+        public string BranchesPath = "branches";
+        public string TagsPath = "tags";
+        public string WcAnchorLocalPath = "";
+        public string MergeSourcePath = "";
 
-    private sealed class AnchorCandidateRequest
-    {
-        public string Anchor;
-        public string TrunkPathOverride;
-    }
+        public string LayoutRootNorm => NormalizeLayoutPath(LayoutRoot, string.Empty);
+        public string TrunkRepoPath => Join(LayoutRootNorm, Def(TrunkPath, "trunk"));
+        public string BranchesRepoPath => Join(LayoutRootNorm, Def(BranchesPath, "branches"));
+        public string TagsRepoPath => Join(LayoutRootNorm, Def(TagsPath, "tags"));
 
-    public static void InvalidateCache()
-    {
-        lock (CacheLock)
-            Cache.Clear();
-    }
+        public string TrunkUrl => SvnLayoutResolver.BuildUrl(RepoRootUrl, TrunkRepoPath);
+        public string BranchesUrl => SvnLayoutResolver.BuildUrl(RepoRootUrl, BranchesRepoPath);
+        public string TagsUrl => SvnLayoutResolver.BuildUrl(RepoRootUrl, TagsRepoPath);
 
-    public static SvnPathSettings Load() => LoadFor(SVNManager.Instance?.WorkingDir);
+        private static readonly StringComparison PathComparison = Path.DirectorySeparatorChar == '\\'
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
 
-    public void Save() => SaveFor(SVNManager.Instance?.WorkingDir);
+        private static readonly StringComparer PathComparer = Path.DirectorySeparatorChar == '\\'
+                ? StringComparer.OrdinalIgnoreCase
+                : StringComparer.Ordinal;
 
-    public void SaveFor(string workingDir) => SaveForInternal(workingDir, preserveEmptyAnchor: true);
+        private static readonly object CacheLock = new object();
 
-    private void SaveForInternal(string workingDir, bool preserveEmptyAnchor)
-    {
-        string key = Norm(workingDir);
+        private static readonly Dictionary<string, SvnPathSettings> Cache =
+            new Dictionary<string, SvnPathSettings>(PathComparer);
 
-        // UI potrafi zapisać pusty anchor po Detect. Nie pozwalamy, żeby pusty
-        // zapis kasował wcześniej wykryty anchor. Resolver i tak zweryfikuje go
-        // przed operacją, więc zachowanie starej wartości jest bezpieczne.
-        if (preserveEmptyAnchor && string.IsNullOrWhiteSpace(WcAnchorLocalPath) && key.Length > 0)
+        private static readonly Dictionary<string, long> CacheGenerations =
+            new Dictionary<string, long>(PathComparer);
+
+        private const string SessionKey = "";
+
+        private bool _loadedFromCache;
+        private long _cacheGeneration;
+
+        public static void InvalidateCache()
         {
-            string existingAnchor = null;
-
             lock (CacheLock)
             {
-                if (Cache.TryGetValue(key, out SvnPathSettings cached))
-                    existingAnchor = cached.WcAnchorLocalPath;
+                Cache.Clear();
+                ValidatedAnchors.Clear();
+
+                foreach (string key in CacheGenerations.Keys.ToList())
+                    CacheGenerations[key]++;
+            }
+        }
+
+        private static readonly Dictionary<string, DateTime> ValidatedAnchors =
+            new Dictionary<string, DateTime>(PathComparer);
+
+        private static readonly HashSet<string> AnchorSaveWarningKeys = new HashSet<string>(PathComparer);
+
+        public static SvnPathSettings Load() => LoadFor(SVNManager.Instance?.WorkingDir);
+
+        public void Save() => SaveFor(SVNManager.Instance?.WorkingDir);
+
+        public void SaveFor(string workingDir)
+        {
+            NormalizeSettingsFields();
+
+            string key = Norm(workingDir);
+
+            if (key.Length == 0)
+            {
+                SetCacheAndStamp(SessionKey, incrementGeneration: true);
+                return;
             }
 
-            if (string.IsNullOrWhiteSpace(existingAnchor))
-                existingAnchor = FindProject(key)?.wcAnchorLocalPath;
+            string anchor = NormalizeAnchorValue(WcAnchorLocalPath);
+            WcAnchorLocalPath = anchor;
 
-            if (!string.IsNullOrWhiteSpace(existingAnchor))
-                WcAnchorLocalPath = NormalizeAnchor(existingAnchor);
-        }
+            // Backup anchor outside ProjectSettings. PlayerPrefs is
+            // main-thread only, so persist it through the dispatcher.
+            PersistAnchorBackup(key, anchor);
 
-        if (key.Length == 0)
-        {
-            lock (CacheLock)
-                Cache[SessionKey] = Clone();
-            return;
-        }
-
-        try
-        {
-            ProjectSettings.UpdateProject(key, WriteTo);
-        }
-        catch (Exception ex)
-        {
-            SVNLogBridge.LogLine($"<color=#991B1B>[Paths]</color> Failed to save to ProjectSettings: {ex.Message}");
-        }
-
-        lock (CacheLock)
-            Cache[key] = Clone();
-    }
-
-    public void ReadFrom(SVNProject p)
-    {
-        if (p == null) return;
-
-        RepoRootUrl = p.repoRootUrl ?? "";
-        AutoDetectRepoRoot = p.autoDetectRepoRoot;
-        LayoutRoot = p.layoutRoot ?? "";
-        TrunkPath = Def(p.trunkPath, "trunk");
-        BranchesPath = Def(p.branchesPath, "branches");
-        TagsPath = Def(p.tagsPath, "tags");
-        WcAnchorLocalPath = NormalizeAnchor(p.wcAnchorLocalPath ?? "");
-        MergeSourcePath = p.mergeSourcePath ?? "";
-    }
-
-    public void WriteTo(SVNProject p)
-    {
-        if (p == null) return;
-
-        p.repoRootUrl = RepoRootUrl ?? "";
-        p.autoDetectRepoRoot = AutoDetectRepoRoot;
-        p.layoutRoot = LayoutRootNorm;
-        p.trunkPath = Def(TrunkPath, "trunk");
-        p.branchesPath = Def(BranchesPath, "branches");
-        p.tagsPath = Def(TagsPath, "tags");
-        p.wcAnchorLocalPath = NormalizeAnchor(WcAnchorLocalPath ?? "");
-        p.mergeSourcePath = MergeSourcePath ?? "";
-    }
-
-    public SvnPathSettings Clone() => (SvnPathSettings)MemberwiseClone();
-
-    public string GetOperationDir(string workingDir)
-    {
-        if (string.IsNullOrWhiteSpace(workingDir))
-            throw new SvnPathException("WorkingDir is empty: load a project first.");
-
-        string anchor = NormalizeAnchor(WcAnchorLocalPath);
-        if (anchor.Length == 0) return workingDir;
-
-        string workingDirFull = NormalizeDirectoryFullPath(workingDir);
-        string full = NormalizeDirectoryFullPath(
-            Path.Combine(workingDirFull, anchor.Replace('/', Path.DirectorySeparatorChar)));
-
-        if (!Directory.Exists(full))
-            throw new SvnPathException($"WC anchor does not exist: {anchor}");
-
-        if (!IsPathWithin(workingDirFull, full) &&
-            !IsPathWithin(full, workingDirFull) &&
-            !HasCommonSvnAncestor(workingDirFull, full))
-        {
-            throw new SvnPathException("WC anchor points outside the working copy tree.");
-        }
-
-        if (!Directory.Exists(Path.Combine(full, ".svn")) &&
-            !HasCommonSvnAncestor(workingDirFull, full))
-        {
-            throw new SvnPathException("Neither anchor nor working copy root is an SVN working copy.");
-        }
-
-        return full.Replace('\\', '/');
-    }
-
-    static SVNProject FindProject(string normalizedWorkingDir)
-    {
-        if (normalizedWorkingDir.Length == 0) return null;
-
-        try
-        {
-            List<SVNProject> projects = ProjectSettings.LoadProjects();
-
-            return projects?.Find(p =>
-                !string.IsNullOrEmpty(p.workingDir) &&
-                string.Equals(Norm(p.workingDir), normalizedWorkingDir, StringComparison.OrdinalIgnoreCase));
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    public static async Task<SvnPathSettings> LoadForAsync(
-        string workingDir,
-        CancellationToken token = default)
-    {
-        SvnPathSettings settings = LoadFor(workingDir);
-
-        if (string.IsNullOrWhiteSpace(workingDir) || !Directory.Exists(workingDir))
-            return settings;
-
-        try
-        {
-            await settings.ResolveOperationDirAsync(workingDir, token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            SVNLogBridge.LogLine(
-                $"<color=#FFAA00>[Paths]</color> WC anchor auto-repair failed: {ex.Message}");
-        }
-
-        return settings;
-    }
-
-    // Synchronous version only loads saved settings. It does not validate the
-    // anchor. Switch and merge must call ResolveOperationDirAsync.
-    public static SvnPathSettings LoadFor(string workingDir)
-    {
-        string key = Norm(workingDir);
-
-        lock (CacheLock)
-        {
-            if (Cache.TryGetValue(key, out SvnPathSettings cached))
-                return cached.Clone();
-        }
-
-        SvnPathSettings settings = new SvnPathSettings();
-        SVNProject project = FindProject(key);
-
-        if (project != null)
-            settings.ReadFrom(project);
-
-        lock (CacheLock)
-        {
-            if (Cache.TryGetValue(key, out SvnPathSettings cachedAgain))
-                return cachedAgain.Clone();
-
-            Cache[key] = settings.Clone();
-        }
-
-        return settings;
-    }
-
-    // Single source of truth for switch and merge operation directory.
-    // The saved WC anchor is only a hint. The real anchor is derived from
-    // svn info every time, repaired when empty or invalid, and persisted.
-    public async Task<string> ResolveOperationDirAsync(
-        string workingDir,
-        CancellationToken token = default)
-    {
-        if (string.IsNullOrWhiteSpace(workingDir))
-            throw new SvnPathException("WorkingDir is empty: load a project first.");
-
-        if (!Directory.Exists(workingDir))
-            throw new SvnPathException($"Working directory does not exist: '{workingDir}'.");
-
-        token.ThrowIfCancellationRequested();
-
-        string workingDirFull = NormalizeDirectoryFullPath(workingDir);
-        SvnWcInfo rootInfo = await ReadWcInfoAsync(workingDirFull, token).ConfigureAwait(false);
-
-        if (rootInfo == null || string.IsNullOrWhiteSpace(rootInfo.Url))
-            throw new SvnPathException($"Failed to read SVN working-copy info from '{workingDirFull}'.");
-
-        UpdateRepoRootFromWc(rootInfo);
-
-        string rootRepoPath = DecodeRepoPath(rootInfo.RepoPath);
-        string oldAnchor = NormalizeAnchor(WcAnchorLocalPath);
-
-        string allowedRootFull = workingDirFull;
-        if (!string.IsNullOrWhiteSpace(rootInfo.WcRootAbsPath) &&
-            Directory.Exists(rootInfo.WcRootAbsPath))
-        {
-            allowedRootFull = NormalizeDirectoryFullPath(rootInfo.WcRootAbsPath);
-        }
-
-        ResolvedAnchor resolved = null;
-
-        // Case 1: the working copy itself is trunk, a branch or a tag.
-        // Anchor must be empty, even if settings contain a stale value.
-        if (IsBranchRootRepoPath(rootRepoPath))
-        {
-            resolved = new ResolvedAnchor
+            try
             {
-                Anchor = "",
-                Dir = workingDirFull,
-                RepoPath = rootRepoPath
-            };
-        }
-        // Case 2: WorkingDir is inside trunk, a branch or a tag.
-        // Operation directory is the working-copy root.
-        else if (TryGetBranchRootRepoPath(rootRepoPath, TrunkRepoPath, out string containingBranchRoot))
-        {
-            string wcRoot = rootInfo.WcRootAbsPath?.Trim();
-            if (!string.IsNullOrWhiteSpace(wcRoot) && Directory.Exists(wcRoot))
-            {
-                string wcRootFull = NormalizeDirectoryFullPath(wcRoot);
-                resolved = new ResolvedAnchor
+                bool found = TryFindProject(key, out SVNProject project, out bool loadFailed);
+
+                if (loadFailed)
                 {
-                    Anchor = MakeRelativePath(workingDirFull, wcRootFull),
-                    Dir = wcRootFull,
-                    RepoPath = containingBranchRoot
-                };
+                    SVNLogBridge.LogLine("<color=#991B1B>[Paths]</color> Failed to read " +
+                        "ProjectSettings; settings were not saved.");
+                    SetCacheAndStamp(key, incrementGeneration: true);
+                    return;
+                }
+
+                // UpdateProject must get the exact stored workingDir,
+                // not our normalized key (slashes / trailing slash).
+                string updateKey = found && project != null
+                    ? project.workingDir
+                    : workingDir;
+
+                ProjectSettings.UpdateProject(updateKey, WriteTo);
+                SetCacheAndStamp(key, incrementGeneration: true);
+
+                if (anchor.Length > 0)
+                {
+                    bool reloadedFound = TryFindProject(key, out SVNProject reloaded, out bool reloadFailed);
+
+                    string saved = reloadedFound && reloaded != null
+                        ? NormalizeAnchorValue(reloaded.wcAnchorLocalPath)
+                        : string.Empty;
+
+                    if (!reloadFailed && !string.Equals(saved, anchor, StringComparison.Ordinal) &&
+                        TryAddAnchorSaveWarning(key))
+                    {
+                        SVNLogBridge.LogLine("<color=#FFAA00>[Paths]</color> WC anchor '" + anchor +
+                            "' was not persisted to ProjectSettings " +
+                            "(UpdateProject key mismatch?). Kept in PlayerPrefs backup.");
+                    }
+                }
             }
-        }
-
-        // Case 3: container checkout, for example ^/ with trunk, branches and
-        // tags subdirectories. A saved anchor is accepted only when svn info
-        // proves that it points at a branch root in the same repository.
-        if (resolved == null && oldAnchor.Length > 0)
-        {
-            resolved = await TryResolveAnchorCandidateAsync(
-                workingDirFull,
-                allowedRootFull,
-                rootInfo,
-                new AnchorCandidateRequest { Anchor = oldAnchor },
-                token).ConfigureAwait(false);
-        }
-
-        // Case 4: saved anchor is empty or invalid. Derive it from the layout.
-        // For ^/ this is local "trunk". After switching that directory to a
-        // branch, its URL is branches/<name>, so it still validates as a
-        // branch root and the same local anchor is kept.
-        if (resolved == null)
-        {
-            foreach (AnchorCandidateRequest candidate in GetAutoAnchorCandidates(rootRepoPath))
+            catch (Exception ex)
             {
-                token.ThrowIfCancellationRequested();
-
-                resolved = await TryResolveAnchorCandidateAsync(
-                    workingDirFull,
-                    allowedRootFull,
-                    rootInfo,
-                    candidate,
-                    token).ConfigureAwait(false);
-
-                if (resolved != null)
-                    break;
+                SVNLogBridge.LogLine(
+                    $"<color=#991B1B>[Paths]</color> Failed to save to ProjectSettings: {ex.Message}");
+                SetCacheAndStamp(key, incrementGeneration: true);
             }
         }
 
-        if (resolved == null)
+        private bool TrySaveForIfCurrent(string workingDir)
         {
-            string expectedAnchor = MakeRelativeRepoPath(rootRepoPath, TrunkRepoPath);
-            string savedInfo = oldAnchor.Length > 0
-                ? $"Saved WC anchor '{oldAnchor}' is invalid for this working copy.\n"
-                : "";
+            string key = Norm(workingDir);
 
-            throw new SvnPathException(
-                $"Working copy '{workingDirFull}' is at '^/{rootRepoPath}' and is not a branch root.\n" +
-                savedInfo +
-                $"Expected local anchor '{expectedAnchor}' pointing to '^/{TrunkRepoPath}', " +
-                "but that directory is missing or is not versioned as the trunk.\n" +
-                $"Run 'svn update {TrunkRepoPath}' in the working-copy root or checkout '^/{TrunkRepoPath}' there. " +
-                "Switch and merge will not run on the container directory.");
+            if (_loadedFromCache && key.Length > 0)
+            {
+                lock (CacheLock)
+                {
+                    if (GetCacheGenerationLocked(key) != _cacheGeneration)
+                    {
+                        SVNLogBridge.LogLine("<color=#FFAA00>[Paths]</color> Settings changed " +
+                            "during the operation; stale settings were not saved.");
+                        return false;
+                    }
+                }
+            }
+
+            SaveFor(workingDir);
+            return true;
         }
 
-        if (!string.IsNullOrWhiteSpace(resolved.TrunkPathOverride))
-            TrunkPath = resolved.TrunkPathOverride;
-
-        bool changed =
-            !string.Equals(oldAnchor, resolved.Anchor, StringComparison.Ordinal) ||
-            !string.IsNullOrWhiteSpace(resolved.TrunkPathOverride);
-
-        WcAnchorLocalPath = resolved.Anchor;
-
-        if (changed)
+        private void NormalizeSettingsFields()
         {
-            SaveForInternal(workingDir, preserveEmptyAnchor: false);
-            SVNLogBridge.LogLine(
-                $"<color=green>[Paths]</color> WC anchor auto-repaired: '{oldAnchor}' -> '{resolved.Anchor}' " +
-                $"({resolved.Dir.Replace('\\', '/')} @ ^/{resolved.RepoPath})");
+            RepoRootUrl = (RepoRootUrl ?? string.Empty).Trim().TrimEnd('/');
+            LayoutRoot = NormalizeLayoutPath(LayoutRoot, string.Empty);
+            TrunkPath = Def(TrunkPath, "trunk");
+            BranchesPath = Def(BranchesPath, "branches");
+            TagsPath = Def(TagsPath, "tags");
+            WcAnchorLocalPath = NormalizeAnchorValue(WcAnchorLocalPath);
+            MergeSourcePath = (MergeSourcePath ?? string.Empty).Trim();
         }
-        else
+
+        private static string NormalizeAnchorValue(string value)
+        {
+            return (value ?? string.Empty).Trim().Replace('\\', '/').Trim('/');
+        }
+
+        private static bool TryAddAnchorSaveWarning(string key)
         {
             lock (CacheLock)
-                Cache[Norm(workingDir)] = Clone();
+                return AnchorSaveWarningKeys.Add(key);
         }
 
-        return resolved.Dir.Replace('\\', '/');
-    }
-
-    private async Task<ResolvedAnchor> TryResolveAnchorCandidateAsync(
-        string workingDirFull,
-        string allowedRootFull,
-        SvnWcInfo rootInfo,
-        AnchorCandidateRequest request,
-        CancellationToken token)
-    {
-        if (request == null)
-            return null;
-
-        string anchor = NormalizeAnchor(request.Anchor);
-        if (anchor.Length == 0)
-            return null;
-
-        string dir;
-        try
+        private static long GetCacheGenerationLocked(string key)
         {
-            dir = NormalizeDirectoryFullPath(
-                Path.Combine(workingDirFull, anchor.Replace('/', Path.DirectorySeparatorChar)));
-        }
-        catch
-        {
-            return null;
+            return CacheGenerations.TryGetValue(key, out long generation)
+                ? generation
+                : 0;
         }
 
-        if (!Directory.Exists(dir))
-            return null;
-
-        if (!IsPathWithin(allowedRootFull, dir) && !IsPathWithin(dir, workingDirFull))
-            return null;
-
-        if (!string.IsNullOrWhiteSpace(request.TrunkPathOverride) && !HasLayoutSiblings(dir))
-            return null;
-
-        SvnWcInfo info;
-        try
+        private void SetCacheAndStamp(string key, bool incrementGeneration)
         {
-            info = await SvnWcInfo.ReadAsync(dir, token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch
-        {
-            return null;
-        }
-
-        if (info == null || string.IsNullOrWhiteSpace(info.Url))
-            return null;
-
-        if (!string.IsNullOrWhiteSpace(rootInfo.Uuid) &&
-            !string.IsNullOrWhiteSpace(info.Uuid) &&
-            !string.Equals(rootInfo.Uuid, info.Uuid, StringComparison.Ordinal))
-        {
-            return null;
-        }
-
-        if (!string.IsNullOrWhiteSpace(rootInfo.RepoRoot) &&
-            !string.IsNullOrWhiteSpace(info.RepoRoot) &&
-            !string.Equals(
-                NormalizeUrlForCompare(rootInfo.RepoRoot),
-                NormalizeUrlForCompare(info.RepoRoot),
-                StringComparison.Ordinal))
-        {
-            return null;
-        }
-
-        string repoPath = DecodeRepoPath(info.RepoPath);
-        string effectiveTrunkRepoPath = string.IsNullOrWhiteSpace(request.TrunkPathOverride)
-            ? TrunkRepoPath
-            : Join(LayoutRootNorm, request.TrunkPathOverride);
-
-        if (IsBranchRootRepoPath(repoPath, effectiveTrunkRepoPath))
-        {
-            return new ResolvedAnchor
+            lock (CacheLock)
             {
-                Anchor = anchor,
-                Dir = dir,
-                RepoPath = repoPath,
-                TrunkPathOverride = request.TrunkPathOverride
-            };
+                long generation = GetCacheGenerationLocked(key);
+
+                if (incrementGeneration)
+                    generation++;
+
+                CacheGenerations[key] = generation;
+                _cacheGeneration = generation;
+                _loadedFromCache = true;
+                Cache[key] = Clone();
+            }
         }
 
-        // Saved anchor points inside a branch, for example trunk/Assets.
-        // Normalize it up to the branch root instead of failing.
-        if (TryGetBranchRootRepoPath(repoPath, effectiveTrunkRepoPath, out string branchRoot))
+        private bool TrySetCacheIfAbsent(string key, out SvnPathSettings cached)
         {
-            int extraSegments = SplitRepoPath(repoPath).Length - SplitRepoPath(branchRoot).Length;
-            string[] anchorSegments = anchor.Split('/');
-
-            if (extraSegments > 0 && anchorSegments.Length > extraSegments)
+            lock (CacheLock)
             {
-                string parentAnchor = string.Join(
-                    "/",
-                    anchorSegments.Take(anchorSegments.Length - extraSegments));
+                if (Cache.TryGetValue(key, out cached))
+                    return false;
 
-                if (parentAnchor.Length > 0)
+                _cacheGeneration = GetCacheGenerationLocked(key);
+                _loadedFromCache = true;
+                Cache[key] = Clone();
+                cached = null;
+                return true;
+            }
+        }
+
+        private void RefreshFromCacheIfStale(string workingDir)
+        {
+            if (!_loadedFromCache)
+                return;
+
+            string key = Norm(workingDir);
+            if (key.Length == 0)
+                return;
+
+            lock (CacheLock)
+            {
+                long generation = GetCacheGenerationLocked(key);
+
+                if (generation == _cacheGeneration || !Cache.TryGetValue(key, out SvnPathSettings cached))
                 {
-                    return await TryResolveAnchorCandidateAsync(
-                        workingDirFull,
-                        allowedRootFull,
-                        rootInfo,
-                        new AnchorCandidateRequest
-                        {
-                            Anchor = parentAnchor,
-                            TrunkPathOverride = request.TrunkPathOverride
-                        },
-                        token).ConfigureAwait(false);
+                    return;
+                }
+
+                CopySettingsFrom(cached);
+                _cacheGeneration = generation;
+            }
+        }
+
+        private void CopySettingsFrom(SvnPathSettings other)
+        {
+            RepoRootUrl = other.RepoRootUrl;
+            AutoDetectRepoRoot = other.AutoDetectRepoRoot;
+            LayoutRoot = other.LayoutRoot;
+            TrunkPath = other.TrunkPath;
+            BranchesPath = other.BranchesPath;
+            TagsPath = other.TagsPath;
+            WcAnchorLocalPath = other.WcAnchorLocalPath;
+            MergeSourcePath = other.MergeSourcePath;
+        }
+
+        private static void PersistAnchorBackup(string key, string anchor)
+        {
+            try
+            {
+                UnityMainThreadDispatcher.Enqueue(() => PersistAnchorBackupNow(key, anchor));
+            }
+            catch
+            {
+                PersistAnchorBackupNow(key, anchor);
+            }
+        }
+
+        private static void PersistAnchorBackupNow(string key, string anchor)
+        {
+            try
+            {
+                if (anchor.Length > 0)
+                    PlayerPrefs.SetString(AnchorPrefsKey(key), anchor);
+                else
+                    PlayerPrefs.DeleteKey(AnchorPrefsKey(key));
+
+                PlayerPrefs.DeleteKey(LegacyAnchorPrefsKey(key));
+                PlayerPrefs.Save();
+            }
+            catch (Exception ex)
+            {
+                if (TryAddAnchorSaveWarning("prefs|" + key))
+                {
+                    SVNLogBridge.LogLine("<color=#FFAA00>[Paths]</color> Failed to save WC anchor " +
+                        "backup to PlayerPrefs: " + ex.Message);
                 }
             }
         }
 
-        return null;
-    }
-
-    private List<AnchorCandidateRequest> GetAutoAnchorCandidates(string rootRepoPath)
-    {
-        var result = new List<AnchorCandidateRequest>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        AddAutoCandidate(
-            result,
-            seen,
-            MakeRelativeRepoPath(rootRepoPath, TrunkRepoPath),
-            null);
-
-        // Only as a conservative fallback for repositories using main or master
-        // while settings still contain the default trunk. The candidate must
-        // also have branches and tags siblings, checked during validation.
-        if (string.Equals(Def(TrunkPath, "trunk"), "trunk", StringComparison.Ordinal))
+        public void ReadFrom(SVNProject p)
         {
-            foreach (string name in new[] { "main", "master" })
+            if (p == null) return;
+
+            RepoRootUrl = (p.repoRootUrl ?? string.Empty).Trim().TrimEnd('/');
+            AutoDetectRepoRoot = p.autoDetectRepoRoot;
+            LayoutRoot = NormalizeLayoutPath(p.layoutRoot, string.Empty);
+            TrunkPath = Def(p.trunkPath, "trunk");
+            BranchesPath = Def(p.branchesPath, "branches");
+            TagsPath = Def(p.tagsPath, "tags");
+            WcAnchorLocalPath = NormalizeAnchorValue(p.wcAnchorLocalPath);
+            MergeSourcePath = (p.mergeSourcePath ?? string.Empty).Trim();
+        }
+
+        public void WriteTo(SVNProject p)
+        {
+            if (p == null) return;
+
+            p.repoRootUrl = (RepoRootUrl ?? string.Empty).Trim().TrimEnd('/');
+            p.autoDetectRepoRoot = AutoDetectRepoRoot;
+            p.layoutRoot = LayoutRootNorm;
+            p.trunkPath = Def(TrunkPath, "trunk");
+            p.branchesPath = Def(BranchesPath, "branches");
+            p.tagsPath = Def(TagsPath, "tags");
+            p.wcAnchorLocalPath = NormalizeAnchorValue(WcAnchorLocalPath);
+            p.mergeSourcePath = (MergeSourcePath ?? string.Empty).Trim();
+        }
+
+        public SvnPathSettings Clone() => (SvnPathSettings)MemberwiseClone();
+
+        public string GetOperationDir(string workingDir)
+        {
+            if (string.IsNullOrWhiteSpace(workingDir))
+                throw new SvnPathException("WorkingDir is empty - load a project first.");
+
+            string rootFull = FullDirectoryPath(workingDir);
+            string anchor = NormalizeSavedAnchor(rootFull, WcAnchorLocalPath);
+
+            if (anchor == null)
             {
-                AddAutoCandidate(
-                    result,
-                    seen,
-                    MakeRelativeRepoPath(rootRepoPath, Join(LayoutRootNorm, name)),
-                    name);
+                throw new SvnPathException("WC anchor is invalid or points outside the working copy: " +
+                    WcAnchorLocalPath);
+            }
+
+            if (anchor.Length == 0)
+                return rootFull.Replace('\\', '/');
+
+            string full = CombineUnderWorkingDir(rootFull, anchor);
+
+            if (full == null)
+                throw new SvnPathException("WC anchor points outside the working copy.");
+
+            if (!Directory.Exists(full))
+                throw new SvnPathException($"WC anchor does not exist: {anchor}");
+
+            if (!HasSvnMetadata(full, rootFull))
+                throw new SvnPathException("Neither anchor nor root is an SVN working copy.");
+
+            return full.Replace('\\', '/');
+        }
+
+        private static bool HasSvnMetadata(string dirFull, string rootFull)
+        {
+            string current = FullDirectoryPath(dirFull);
+            string root = FullDirectoryPath(rootFull);
+
+            while (true)
+            {
+                if (Directory.Exists(Path.Combine(current, ".svn")))
+                    return true;
+
+                if (string.Equals(current, root, PathComparison))
+                    return false;
+
+                string parent = Path.GetDirectoryName(current);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, PathComparison))
+                {
+                    return false;
+                }
+
+                current = FullDirectoryPath(parent);
             }
         }
 
-        return result;
-    }
-
-    private static void AddAutoCandidate(
-        List<AnchorCandidateRequest> result,
-        HashSet<string> seen,
-        string anchor,
-        string trunkPathOverride)
-    {
-        string normalized = NormalizeAnchor(anchor);
-        if (normalized.Length == 0)
-            return;
-
-        string key = normalized + "|" + (trunkPathOverride ?? "");
-        if (!seen.Add(key))
-            return;
-
-        result.Add(new AnchorCandidateRequest
+        private static bool TryFindProject(string normalizedWorkingDir, out SVNProject project, out bool loadFailed)
         {
-            Anchor = normalized,
-            TrunkPathOverride = trunkPathOverride
-        });
-    }
+            project = null;
+            loadFailed = false;
 
-    private bool HasLayoutSiblings(string candidateDir)
-    {
-        string parent = Directory.GetParent(candidateDir)?.FullName;
-        if (string.IsNullOrWhiteSpace(parent))
-            return false;
-
-        string branchesDir = Path.Combine(
-            parent,
-            Def(BranchesPath, "branches").Replace('/', Path.DirectorySeparatorChar));
-
-        string tagsDir = Path.Combine(
-            parent,
-            Def(TagsPath, "tags").Replace('/', Path.DirectorySeparatorChar));
-
-        return Directory.Exists(branchesDir) && Directory.Exists(tagsDir);
-    }
-
-    private void UpdateRepoRootFromWc(SvnWcInfo wc)
-    {
-        if (wc == null || string.IsNullOrWhiteSpace(wc.RepoRoot))
-            return;
-
-        if (AutoDetectRepoRoot || string.IsNullOrWhiteSpace(RepoRootUrl))
-            RepoRootUrl = wc.RepoRoot.Trim().TrimEnd('/');
-    }
-
-    private static async Task<SvnWcInfo> ReadWcInfoAsync(string dir, CancellationToken token)
-    {
-        try
-        {
-            return await SvnWcInfo.ReadAsync(dir, token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            throw new SvnPathException($"Failed to read 'svn info' in '{dir}': {ex.Message}");
-        }
-    }
-
-    private bool IsBranchRootRepoPath(string repoPath) =>
-        IsBranchRootRepoPath(repoPath, TrunkRepoPath);
-
-    private bool IsBranchRootRepoPath(string repoPath, string trunkRepoPath)
-    {
-        string path = NormalizeRepoPath(repoPath);
-        if (path.Length == 0)
-            return false;
-
-        return string.Equals(path, trunkRepoPath, StringComparison.Ordinal) ||
-               IsDirectChildRepoPath(path, BranchesRepoPath) ||
-               IsDirectChildRepoPath(path, TagsRepoPath);
-    }
-
-    private bool TryGetBranchRootRepoPath(
-        string repoPath,
-        string trunkRepoPath,
-        out string branchRoot)
-    {
-        branchRoot = null;
-        string path = NormalizeRepoPath(repoPath);
-        if (path.Length == 0)
-            return false;
-
-        if (string.Equals(path, trunkRepoPath, StringComparison.Ordinal) ||
-            path.StartsWith(trunkRepoPath + "/", StringComparison.Ordinal))
-        {
-            branchRoot = trunkRepoPath;
-            return true;
-        }
-
-        if (TryGetDirectChildRoot(path, BranchesRepoPath, out branchRoot))
-            return true;
-
-        if (TryGetDirectChildRoot(path, TagsRepoPath, out branchRoot))
-            return true;
-
-        return false;
-    }
-
-    private static bool IsDirectChildRepoPath(string path, string parent)
-    {
-        return TryGetDirectChildRoot(path, parent, out string branchRoot) &&
-               string.Equals(path, branchRoot, StringComparison.Ordinal);
-    }
-
-    private static bool TryGetDirectChildRoot(string path, string parent, out string branchRoot)
-    {
-        branchRoot = null;
-
-        if (string.IsNullOrEmpty(parent) ||
-            !path.StartsWith(parent + "/", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        string remainder = path.Substring(parent.Length + 1);
-        if (remainder.Length == 0)
-            return false;
-
-        string first = remainder.Split('/')[0];
-        if (first.Length == 0)
-            return false;
-
-        branchRoot = parent + "/" + first;
-        return true;
-    }
-
-    private static string NormalizeAnchor(string anchor)
-    {
-        if (string.IsNullOrWhiteSpace(anchor))
-            return "";
-
-        string[] parts = anchor.Trim().Replace('\\', '/')
-            .Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
-
-        var kept = new List<string>();
-        foreach (string part in parts)
-        {
-            if (part == ".")
-                continue;
-            kept.Add(part);
-        }
-
-        return string.Join("/", kept);
-    }
-
-    private static string DecodeRepoPath(string repoPath)
-    {
-        if (string.IsNullOrWhiteSpace(repoPath))
-            return "";
-
-        string[] parts = repoPath.Trim().Trim('/')
-            .Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
-
-        for (int i = 0; i < parts.Length; i++)
-        {
-            try { parts[i] = Uri.UnescapeDataString(parts[i]); }
-            catch (UriFormatException) { }
-        }
-
-        return string.Join("/", parts);
-    }
-
-    private static string NormalizeRepoPath(string repoPath) =>
-        (repoPath ?? "").Trim().Trim('/');
-
-    private static string[] SplitRepoPath(string repoPath)
-    {
-        string path = NormalizeRepoPath(repoPath);
-        return path.Length == 0
-            ? Array.Empty<string>()
-            : path.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
-    }
-
-    private static string MakeRelativeRepoPath(string fromRepoPath, string toRepoPath)
-    {
-        string[] fromParts = SplitRepoPath(fromRepoPath);
-        string[] toParts = SplitRepoPath(toRepoPath);
-
-        int common = 0;
-        while (common < fromParts.Length &&
-               common < toParts.Length &&
-               string.Equals(fromParts[common], toParts[common], StringComparison.Ordinal))
-        {
-            common++;
-        }
-
-        var parts = new List<string>();
-        for (int i = common; i < fromParts.Length; i++)
-            parts.Add("..");
-        for (int i = common; i < toParts.Length; i++)
-            parts.Add(toParts[i]);
-
-        return string.Join("/", parts);
-    }
-
-    private static string NormalizeDirectoryFullPath(string path)
-    {
-        string full = Path.GetFullPath(path);
-        string root = Path.GetPathRoot(full) ?? "";
-        string trimmed = full.TrimEnd('\\', '/');
-        return trimmed.Length < root.Length ? root : trimmed;
-    }
-
-    private static bool IsPathWithin(string parent, string child)
-    {
-        if (string.IsNullOrWhiteSpace(parent) || string.IsNullOrWhiteSpace(child))
-            return false;
-
-        string parentTrimmed = parent.TrimEnd('\\', '/');
-        string childTrimmed = child.TrimEnd('\\', '/');
-
-        if (string.Equals(parentTrimmed, childTrimmed, StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        return childTrimmed.StartsWith(
-                   parentTrimmed + Path.DirectorySeparatorChar,
-                   StringComparison.OrdinalIgnoreCase) ||
-               childTrimmed.StartsWith(
-                   parentTrimmed + Path.AltDirectorySeparatorChar,
-                   StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool HasCommonSvnAncestor(string first, string second)
-    {
-        string common = first;
-
-        while (!IsPathWithin(common, second))
-        {
-            DirectoryInfo parent = Directory.GetParent(common);
-            if (parent == null)
+            if (normalizedWorkingDir.Length == 0)
                 return false;
-            common = parent.FullName;
+
+            try
+            {
+                List<SVNProject> projects = ProjectSettings.LoadProjects();
+
+                project = projects?.Find(p => !string.IsNullOrEmpty(p.workingDir) && string.Equals(
+                        Norm(p.workingDir), normalizedWorkingDir, PathComparison));
+
+                return project != null;
+            }
+            catch
+            {
+                loadFailed = true;
+                return false;
+            }
         }
 
-        while (!string.IsNullOrEmpty(common))
+        public static async Task<SvnPathSettings> LoadForAsync(string workingDir, CancellationToken token = default)
         {
-            if (Directory.Exists(Path.Combine(common, ".svn")))
+            SvnPathSettings settings = LoadFor(workingDir);
+            bool autoDetected = false;
+
+            // First-time layout/repo detection only. Guessed values are
+            // not saved until ResolveOperationDirAsync validates them.
+            if (string.IsNullOrWhiteSpace(settings.WcAnchorLocalPath) &&
+                string.IsNullOrWhiteSpace(settings.RepoRootUrl))
+            {
+                autoDetected = await AutoDetectSettingsAsync(settings, workingDir, token).ConfigureAwait(false);
+            }
+
+            try
+            {
+                // Every async load re-checks the anchor against the real WC.
+                // Empty/stale/container anchor cannot override detection.
+                await settings.ResolveOperationDirAsync(workingDir, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (SvnPathException)
+            {
+                // Settings UI / Detect may still need the settings object even
+                // when no operation root exists yet. Do not cache guessed or
+                // partially mutated settings. Operations must call
+                // ResolveOperationDirAsync themselves and surface this error.
+                return settings;
+            }
+
+            if (autoDetected)
+                settings.TrySaveForIfCurrent(workingDir);
+            else
+                settings.SetCacheAndStamp(Norm(workingDir), incrementGeneration: false);
+
+            return settings;
+        }
+
+        // Keep synchronous version for compatibility
+        public static SvnPathSettings LoadFor(string workingDir)
+        {
+            string key = Norm(workingDir);
+
+            lock (CacheLock)
+            {
+                if (Cache.TryGetValue(key, out SvnPathSettings cached))
+                    return cached.Clone();
+            }
+
+            SvnPathSettings settings = new SvnPathSettings();
+            bool found = TryFindProject(key, out SVNProject project, out bool loadFailed);
+
+            if (found && project != null)
+                settings.ReadFrom(project);
+
+            ApplySavedAnchorFallback(settings, key);
+
+            if (loadFailed)
+            {
+                // Do not cache defaults over real settings after a read
+                // error; the next load should retry ProjectSettings.
+                return settings;
+            }
+
+            if (!settings.TrySetCacheIfAbsent(key, out SvnPathSettings raced))
+                return raced.Clone();
+
+            return settings;
+        }
+
+        private static string AnchorPrefsKey(string normalizedWorkingDir)
+        {
+            string key = normalizedWorkingDir ?? string.Empty;
+
+            if (Path.DirectorySeparatorChar == '\\')
+                key = key.ToLowerInvariant();
+
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(key));
+                var result = new StringBuilder("SVN_WcAnchor_", 13 + hash.Length * 2);
+
+                foreach (byte b in hash)
+                    result.Append(b.ToString("x2"));
+
+                return result.ToString();
+            }
+        }
+
+        private static string LegacyAnchorPrefsKey(string normalizedWorkingDir)
+        {
+            return "SVN_WcAnchor_" + (normalizedWorkingDir ?? string.Empty).ToLowerInvariant();
+        }
+
+        private static void ApplySavedAnchorFallback(SvnPathSettings settings, string normalizedWorkingDir)
+        {
+            if (settings == null || normalizedWorkingDir.Length == 0 ||
+                !string.IsNullOrWhiteSpace(settings.WcAnchorLocalPath))
+            {
+                return;
+            }
+
+            try
+            {
+                string saved = PlayerPrefs.GetString(AnchorPrefsKey(normalizedWorkingDir), string.Empty);
+
+                if (string.IsNullOrWhiteSpace(saved))
+                {
+                    saved = PlayerPrefs.GetString(LegacyAnchorPrefsKey(normalizedWorkingDir), string.Empty);
+                }
+
+                if (!string.IsNullOrWhiteSpace(saved))
+                    settings.WcAnchorLocalPath = NormalizeAnchorValue(saved);
+            }
+            catch
+            {
+                // PlayerPrefs is main-thread only. The ProjectSettings
+                // anchor and auto-anchor remain available.
+            }
+        }
+
+        private static readonly SemaphoreSlim AutoAnchorGate = new SemaphoreSlim(1, 1);
+
+        private sealed class AutoAnchorCandidate
+        {
+            public string Anchor;
+            public string Dir;
+            public int Priority; // 0 = local trunk folder, 1 = branch, 2 = tag
+            public SvnWcInfo Info;
+        }
+
+        public async Task<string> ResolveOperationDirAsync(string workingDir, CancellationToken token = default)
+        {
+            if (string.IsNullOrWhiteSpace(workingDir))
+                throw new SvnPathException("WorkingDir is empty - load a project first.");
+
+            token.ThrowIfCancellationRequested();
+            RefreshFromCacheIfStale(workingDir);
+            NormalizeSettingsFields();
+
+            // Fast path: anchor validated against the WC in the last
+            // 30 s. Bar refresh / LoadForAsync no longer runs two
+            // 'svn info' calls every time. Operations still read
+            // svn info themselves and reject a container.
+            string validatedKey = ValidatedAnchorKey(workingDir);
+            bool validated;
+
+            lock (CacheLock)
+            {
+                validated = ValidatedAnchors.TryGetValue(validatedKey, out DateTime until) &&
+                    until > DateTime.UtcNow;
+            }
+
+            if (validated)
+            {
+                try
+                {
+                    return GetOperationDir(workingDir);
+                }
+                catch (SvnPathException)
+                {
+                    lock (CacheLock)
+                        ValidatedAnchors.Remove(validatedKey);
+                }
+            }
+
+            await AutoAnchorGate.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                RefreshFromCacheIfStale(workingDir);
+                NormalizeSettingsFields();
+
+                string opDir = await ResolveOperationDirLockedAsync(workingDir, token).ConfigureAwait(false);
+
+                lock (CacheLock)
+                {
+                    ValidatedAnchors[ValidatedAnchorKey(workingDir)] = DateTime.UtcNow.AddSeconds(30);
+                }
+
+                return opDir;
+            }
+            finally
+            {
+                AutoAnchorGate.Release();
+            }
+        }
+
+        private string ValidatedAnchorKey(string workingDir)
+        {
+            return Norm(workingDir) + "|" + NormalizeAnchorValue(WcAnchorLocalPath) + "|" + LayoutRootNorm + "|" +
+                   TrunkRepoPath + "|" + BranchesRepoPath + "|" + TagsRepoPath + "|" + (RepoRootUrl ?? string.Empty);
+        }
+
+        /// <summary>
+        /// Remember the local folder an operation just used (for example after
+        /// a successful branch switch) as the anchor for this project.
+        /// </summary>
+        public async Task RememberAnchorAsync(string workingDir, string operationDir,
+            CancellationToken token = default)
+        {
+            if (string.IsNullOrWhiteSpace(workingDir) || string.IsNullOrWhiteSpace(operationDir))
+            {
+                return;
+            }
+
+            await AutoAnchorGate.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                RefreshFromCacheIfStale(workingDir);
+                NormalizeSettingsFields();
+
+                string rootFull = FullDirectoryPath(workingDir);
+                string opFull = FullDirectoryPath(operationDir);
+                string anchor = RelativeAnchorPath(rootFull, opFull);
+                if (anchor == null)
+                    return; // operation dir outside WorkingDir: do not persist
+
+                SvnWcInfo rootInfo = await TryReadWcInfoAsync(rootFull, token).ConfigureAwait(false);
+                SvnWcInfo opInfo = await TryReadWcInfoAsync(opFull, token).ConfigureAwait(false);
+
+                if (!IsUsableOperationRoot(opInfo, rootInfo))
+                    return;
+
+                bool changed = !string.Equals(WcAnchorLocalPath ?? string.Empty, anchor, StringComparison.Ordinal);
+
+                WcAnchorLocalPath = anchor;
+                TrySaveForIfCurrent(workingDir);
+
+                if (changed)
+                {
+                    SVNLogBridge.LogLine("<color=green>[Paths]</color> WC anchor auto-set: '" +
+                        anchor + "' (" + opFull.Replace('\\', '/') + ")");
+                }
+            }
+            finally
+            {
+                AutoAnchorGate.Release();
+            }
+        }
+
+        /// <summary>
+        /// Project-change / warm-up entry point: load settings for the project,
+        /// auto-resolve and save the anchor, return the operation directory.
+        /// </summary>
+        public static async Task<string> EnsureAnchorAsync(string workingDir, CancellationToken token = default)
+        {
+            SvnPathSettings settings = LoadFor(workingDir);
+            return await settings.ResolveOperationDirAsync(workingDir, token).ConfigureAwait(false);
+        }
+
+        public static async Task RememberAnchorForAsync(string workingDir, string operationDir,
+            CancellationToken token = default)
+        {
+            SvnPathSettings settings = LoadFor(workingDir);
+            await settings.RememberAnchorAsync(workingDir, operationDir, token).ConfigureAwait(false);
+        }
+
+        // Called by LoadForAsync on first use, when both repo root and anchor
+        // are empty. This only seeds settings; ResolveOperationDirAsync then
+        // validates/repairs the anchor against the real working copy.
+        private static async Task<bool> AutoDetectSettingsAsync(SvnPathSettings settings, string workingDir,
+            CancellationToken token = default)
+        {
+            if (settings == null || string.IsNullOrWhiteSpace(workingDir))
+                return false;
+
+            try
+            {
+                token.ThrowIfCancellationRequested();
+
+                SvnWcInfo info = await SvnWcInfo.ReadAsync(workingDir, token).ConfigureAwait(false);
+
+                if (info == null)
+                    return false;
+
+                if (settings.AutoDetectRepoRoot && !string.IsNullOrWhiteSpace(info.RepoRoot))
+                {
+                    settings.RepoRootUrl = info.RepoRoot.Trim().TrimEnd('/');
+                }
+
+                if (info.RepoPath.Length > 0)
+                {
+                    // WorkingDir itself is below repo root. Anchor may still
+                    // be repaired by ResolveOperationDirAsync if this is a
+                    // container such as ^/branches.
+                    settings.WcAnchorLocalPath = string.Empty;
+                }
+                else
+                {
+                    // Container checkout ^/. Seed the usual local trunk
+                    // folder only when it exists. ResolveOperationDirAsync
+                    // validates it with svn info before anything is saved.
+                    bool hasTrunk = Directory.Exists(Path.Combine(workingDir, "trunk"));
+                    bool hasMain = Directory.Exists(Path.Combine(workingDir, "main"));
+
+                    if (hasMain && !hasTrunk)
+                    {
+                        settings.TrunkPath = "main";
+                        settings.WcAnchorLocalPath = "main";
+                    }
+                    else if (hasTrunk)
+                    {
+                        settings.WcAnchorLocalPath = Def(settings.TrunkPath, "trunk");
+                    }
+                    else
+                    {
+                        settings.WcAnchorLocalPath = string.Empty;
+                    }
+                }
+
+                SVNLogBridge.LogLine("<color=green>[Paths]</color> Auto-detected: Repo root='" +
+                    settings.RepoRootUrl + "', WC anchor='" + settings.WcAnchorLocalPath + "', Trunk='" +
+                    settings.TrunkPath + "', Branches='" + settings.BranchesPath + "', Tags='" +
+                    settings.TagsPath + "'");
+
                 return true;
-
-            DirectoryInfo parent = Directory.GetParent(common);
-            if (parent == null)
-                break;
-            common = parent.FullName;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                SVNLogBridge.LogLine("<color=#FFAA00>[Paths]</color> Auto-detect failed: " + ex.Message);
+                return false;
+            }
         }
 
-        return false;
-    }
-
-    private static string MakeRelativePath(string fromDir, string toDir)
-    {
-        string[] fromParts = NormalizeDirectoryFullPath(fromDir)
-            .Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
-
-        string[] toParts = NormalizeDirectoryFullPath(toDir)
-            .Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
-
-        int common = 0;
-        while (common < fromParts.Length &&
-               common < toParts.Length &&
-               string.Equals(fromParts[common], toParts[common], StringComparison.OrdinalIgnoreCase))
+        private async Task<string> ResolveOperationDirLockedAsync(string workingDir, CancellationToken token)
         {
-            common++;
+            token.ThrowIfCancellationRequested();
+
+            string rootFull = FullDirectoryPath(workingDir);
+            SvnWcInfo rootInfo = await TryReadWcInfoAsync(rootFull, token).ConfigureAwait(false);
+
+            bool changed = false;
+
+            if (rootInfo != null)
+                changed |= UpdateRepoRootFrom(rootInfo);
+
+            // 1. Saved/manual anchor wins only when it is still usable.
+            //    A local "trunk" folder switched to branches/Asuka is usable.
+            //    This also works when WorkingDir itself is not a WC but
+            //    contains a separate trunk/branch checkout.
+            string saved = NormalizeSavedAnchor(rootFull, WcAnchorLocalPath);
+            if (!string.IsNullOrEmpty(saved))
+            {
+                string savedDir = CombineUnderWorkingDir(rootFull, saved);
+                if (savedDir != null && Directory.Exists(savedDir))
+                {
+                    SvnWcInfo savedInfo = await TryReadWcInfoAsync(savedDir, token).ConfigureAwait(false);
+
+                    if (IsUsableOperationRoot(savedInfo, rootInfo))
+                    {
+                        changed |= UpdateRepoRootFrom(savedInfo);
+
+                        if (!string.Equals(WcAnchorLocalPath, saved, StringComparison.Ordinal))
+                        {
+                            WcAnchorLocalPath = saved;
+                            changed = true;
+                        }
+
+                        if (changed)
+                            TrySaveForIfCurrent(workingDir);
+
+                        return savedDir.Replace('\\', '/');
+                    }
+                }
+                // Empty/stale/container anchor: fall through and auto-repair.
+            }
+
+            // 2. WorkingDir itself is the branch/trunk/tag root.
+            if (rootInfo != null && IsUsableOperationRoot(rootInfo, rootInfo))
+            {
+                if (!string.IsNullOrEmpty(WcAnchorLocalPath))
+                {
+                    WcAnchorLocalPath = string.Empty;
+                    changed = true;
+                }
+
+                if (changed)
+                    TrySaveForIfCurrent(workingDir);
+
+                return rootFull.Replace('\\', '/');
+            }
+
+            // 3. Container checkout (^/, ^/branches, layout root, ...),
+            //    or a plain folder containing a separate checkout:
+            //    detect the local operation folder and save it as anchor.
+            List<AutoAnchorCandidate> candidates = await FindAutoAnchorCandidatesAsync(rootFull, rootInfo, token)
+                    .ConfigureAwait(false);
+
+            if (candidates.Count == 0)
+            {
+                if (rootInfo == null)
+                {
+                    throw new SvnPathException("WorkingDir is not an SVN working copy and contains " +
+                        "no versioned local trunk/branch folder: " + workingDir);
+                }
+
+                throw new SvnPathException("Auto-anchor could not find a versioned local trunk/branch " +
+                    "folder under '" + workingDir + "'. WorkingDir is a container " +
+                    "checkout ('" + (rootInfo.RelativeUrl ?? "^/") + "'). " +
+                    "Update/check out the trunk or branch folder, or set WC anchor " + "manually as an override.");
+            }
+
+            AutoAnchorCandidate chosen = null;
+            if (candidates[0].Priority == 0)
+            {
+                // Local trunk folder is the operation folder in this workflow,
+                // even when it is currently switched to a branch.
+                chosen = candidates[0];
+            }
+            else if (candidates.Count == 1)
+            {
+                chosen = candidates[0];
+            }
+            else
+            {
+                string list = string.Join(", ", candidates.Select(c => "'" + c.Anchor + "'").ToArray());
+                throw new SvnPathException("Auto-anchor is ambiguous under '" + workingDir + "': " +
+                    "no local trunk folder, but multiple branch/tag folders " +
+                    "exist (" + list + "). Switch once from the intended folder " +
+                    "or set WC anchor manually as an override; after that it is " + "remembered automatically.");
+            }
+
+            changed |= UpdateRepoRootFrom(chosen.Info);
+
+            bool anchorChanged = !string.Equals(WcAnchorLocalPath ?? string.Empty, chosen.Anchor,
+                StringComparison.Ordinal);
+
+            if (anchorChanged)
+            {
+                WcAnchorLocalPath = chosen.Anchor;
+                changed = true;
+            }
+
+            if (changed && TrySaveForIfCurrent(workingDir) && anchorChanged)
+            {
+                SVNLogBridge.LogLine("<color=green>[Paths]</color> WC anchor auto-set: '" +
+                    chosen.Anchor + "' (" + chosen.Dir.Replace('\\', '/') + ")");
+            }
+
+            return chosen.Dir.Replace('\\', '/');
         }
 
-        var parts = new List<string>();
-        for (int i = common; i < fromParts.Length; i++)
-            parts.Add("..");
-        for (int i = common; i < toParts.Length; i++)
-            parts.Add(toParts[i]);
+        private bool UpdateRepoRootFrom(SvnWcInfo info)
+        {
+            if (!AutoDetectRepoRoot || info == null || string.IsNullOrWhiteSpace(info.RepoRoot))
+            {
+                return false;
+            }
 
-        return string.Join("/", parts);
+            string repoRoot = info.RepoRoot.Trim().TrimEnd('/');
+
+            if (string.Equals(RepoRootUrl ?? string.Empty, repoRoot, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            RepoRootUrl = repoRoot;
+            return true;
+        }
+
+        private async Task<List<AutoAnchorCandidate>> FindAutoAnchorCandidatesAsync(string rootFull,
+            SvnWcInfo rootInfo, CancellationToken token)
+        {
+            var result = new List<AutoAnchorCandidate>();
+            var seen = new HashSet<string>(PathComparer);
+
+            // Local trunk folder first. With a layout root, try both
+            // "<layout>/<trunk>" and "<trunk>"; svn info decides.
+            foreach (string anchor in LocalLayoutPaths(Def(TrunkPath, "trunk")))
+            {
+                await TryAddAutoAnchorCandidateAsync(result, seen, rootFull, anchor, 0, rootInfo, token)
+                    .ConfigureAwait(false);
+            }
+
+            if (result.Count > 0)
+                return result;
+
+            foreach (string parent in LocalLayoutPaths(Def(BranchesPath, "branches")))
+            {
+                await AddChildCandidatesAsync(result, seen, rootFull, parent, 1, rootInfo, token)
+                    .ConfigureAwait(false);
+            }
+
+            if (result.Count > 0)
+                return result;
+
+            foreach (string parent in LocalLayoutPaths(Def(TagsPath, "tags")))
+            {
+                await AddChildCandidatesAsync(result, seen, rootFull, parent, 2, rootInfo, token)
+                    .ConfigureAwait(false);
+            }
+
+            return result;
+        }
+
+        private IEnumerable<string> LocalLayoutPaths(string leaf)
+        {
+            leaf = (leaf ?? string.Empty).Trim().Replace('\\', '/').Trim('/');
+            if (leaf.Length == 0)
+                yield break;
+
+            string layout = LayoutRootNorm;
+            if (layout.Length > 0)
+                yield return layout + "/" + leaf;
+
+            yield return leaf;
+        }
+
+        private async Task AddChildCandidatesAsync(List<AutoAnchorCandidate> result, HashSet<string> seen,
+            string rootFull, string parentAnchor, int priority, SvnWcInfo rootInfo, CancellationToken token)
+        {
+            string parentDir = CombineUnderWorkingDir(rootFull, parentAnchor);
+            if (parentDir == null || !Directory.Exists(parentDir))
+                return;
+
+            string[] children;
+            try
+            {
+                children = Directory.GetDirectories(parentDir);
+            }
+            catch
+            {
+                return;
+            }
+
+            Array.Sort(children, StringComparer.OrdinalIgnoreCase);
+
+            foreach (string child in children)
+            {
+                string name = Path.GetFileName(child.TrimEnd('\\', '/'));
+                if (string.IsNullOrWhiteSpace(name) ||
+                    string.Equals(name, ".svn", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                await TryAddAutoAnchorCandidateAsync(result, seen, rootFull, parentAnchor + "/" + name,
+                    priority, rootInfo, token).ConfigureAwait(false);
+            }
+        }
+
+        private async Task TryAddAutoAnchorCandidateAsync(List<AutoAnchorCandidate> result, HashSet<string> seen,
+            string rootFull, string anchor, int priority, SvnWcInfo rootInfo, CancellationToken token)
+        {
+            if (string.IsNullOrWhiteSpace(anchor) || !seen.Add(anchor))
+                return;
+
+            string dir = CombineUnderWorkingDir(rootFull, anchor);
+            if (dir == null || !Directory.Exists(dir))
+                return;
+
+            SvnWcInfo info = await TryReadWcInfoAsync(dir, token).ConfigureAwait(false);
+
+            if (!IsUsableOperationRoot(info, rootInfo))
+                return;
+
+            result.Add(new AutoAnchorCandidate
+            {
+                Anchor = anchor,
+                Dir = dir,
+                Priority = priority,
+                Info = info
+            });
+        }
+
+        private bool IsUsableOperationRoot(SvnWcInfo info, SvnWcInfo rootInfo)
+        {
+            if (info == null)
+                return false;
+
+            string repoPath = info.RepoPath;
+
+            if (repoPath.Length == 0)
+                return false;
+
+            if (string.Equals(repoPath, LayoutRootNorm, StringComparison.Ordinal) ||
+                string.Equals(repoPath, BranchesRepoPath, StringComparison.Ordinal) ||
+                string.Equals(repoPath, TagsRepoPath, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            // Ancestor of trunk/branches/tags is a container, not a root.
+            if (IsRepoPathAncestor(repoPath, TrunkRepoPath) || IsRepoPathAncestor(repoPath, BranchesRepoPath) ||
+                IsRepoPathAncestor(repoPath, TagsRepoPath))
+            {
+                return false;
+            }
+
+            // A subfolder of trunk is not an operation root. Nested
+            // branch/tag roots remain allowed because their depth is
+            // layout-dependent.
+            if (IsRepoPathAncestor(TrunkRepoPath, repoPath))
+                return false;
+
+            string lastSegment = repoPath.Substring(repoPath.LastIndexOf('/') + 1);
+
+            string branchesLeaf = Def(BranchesPath, "branches").Split('/').Last();
+            string tagsLeaf = Def(TagsPath, "tags").Split('/').Last();
+
+            if (string.Equals(lastSegment, branchesLeaf, StringComparison.Ordinal) || string.Equals(
+                    lastSegment, tagsLeaf, StringComparison.Ordinal))
+            {
+                // e.g. ^/Project/branches with an unset layout root.
+                if (!string.Equals(repoPath, TrunkRepoPath, StringComparison.Ordinal))
+                    return false;
+            }
+
+            if (rootInfo != null)
+            {
+                if (!string.IsNullOrWhiteSpace(rootInfo.RepoRoot) && !string.IsNullOrWhiteSpace(info.RepoRoot) &&
+                    !UrlsEqual(rootInfo.RepoRoot, info.RepoRoot))
+                {
+                    return false;
+                }
+
+                if (!string.IsNullOrWhiteSpace(rootInfo.Uuid) && !string.IsNullOrWhiteSpace(info.Uuid) &&
+                    !string.Equals(rootInfo.Uuid, info.Uuid, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool UrlsEqual(string a, string b)
+        {
+            string left = (a ?? string.Empty).Trim().TrimEnd('/');
+            string right = (b ?? string.Empty).Trim().TrimEnd('/');
+
+            if (Uri.TryCreate(left, UriKind.Absolute, out Uri leftUri) &&
+                Uri.TryCreate(right, UriKind.Absolute, out Uri rightUri))
+            {
+                return string.Equals(leftUri.Scheme, rightUri.Scheme, StringComparison.OrdinalIgnoreCase) &&
+                       string.Equals(leftUri.Host, rightUri.Host, StringComparison.OrdinalIgnoreCase) &&
+                       leftUri.Port == rightUri.Port && string.Equals(leftUri.AbsolutePath.TrimEnd('/'),
+                           rightUri.AbsolutePath.TrimEnd('/'), StringComparison.Ordinal);
+            }
+
+            return string.Equals(left, right, StringComparison.Ordinal);
+        }
+
+        private static bool IsRepoPathAncestor(string ancestor, string path)
+        {
+            return !string.IsNullOrEmpty(ancestor) && !string.IsNullOrEmpty(path) &&
+                   path.StartsWith(ancestor + "/", StringComparison.Ordinal);
+        }
+
+        private static async Task<SvnWcInfo> TryReadWcInfoAsync(string dir, CancellationToken token)
+        {
+            try
+            {
+                return await SvnWcInfo.ReadAsync(dir, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string NormalizeSavedAnchor(string rootFull, string raw)
+        {
+            string anchor = NormalizeAnchorValue(raw);
+
+            if (anchor.Length == 0 || anchor == ".")
+                return string.Empty;
+
+            // Tolerate an absolute path saved by older UI versions.
+            if (Path.IsPathRooted(anchor))
+            {
+                return RelativeAnchorPath(rootFull, FullDirectoryPath(anchor));
+            }
+
+            if (anchor.Split('/').Any(s => s == ".." || s == "."))
+                return null;
+
+            return anchor;
+        }
+
+        private static string CombineUnderWorkingDir(string rootFull, string anchor)
+        {
+            if (string.IsNullOrWhiteSpace(anchor))
+                return rootFull;
+
+            if (Path.IsPathRooted(anchor) || anchor.Split('/').Any(s => s == ".." || s == "."))
+            {
+                return null;
+            }
+
+            char sep = Path.DirectorySeparatorChar;
+            string full = FullDirectoryPath(Path.Combine(rootFull, anchor.Replace('/', sep)));
+
+            return RelativeAnchorPath(rootFull, full) == null ? null : full;
+        }
+
+        private static string RelativeAnchorPath(string rootFull, string opFull)
+        {
+            string root = FullDirectoryPath(rootFull);
+            string op = FullDirectoryPath(opFull);
+
+            if (root.Length == 0 || op.Length == 0)
+                return null;
+
+            if (string.Equals(root, op, PathComparison))
+                return string.Empty;
+
+            string prefix = root.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                ? root
+                : root + Path.DirectorySeparatorChar;
+
+            if (!op.StartsWith(prefix, PathComparison))
+                return null;
+
+            return op.Substring(prefix.Length).Replace('\\', '/');
+        }
+
+        private static string FullDirectoryPath(string path)
+        {
+            string trimmed = (path ?? string.Empty).Trim();
+            if (trimmed.Length == 0)
+                return string.Empty;
+
+            string full = Path.GetFullPath(trimmed);
+            string root = Path.GetPathRoot(full) ?? string.Empty;
+
+            if (full.Length > root.Length)
+                full = full.TrimEnd('\\', '/');
+
+            return full;
+        }
+
+        private static string Norm(string path)
+        {
+            string trimmed = (path ?? string.Empty).Trim();
+            if (trimmed.Length == 0)
+                return string.Empty;
+
+            try
+            {
+                if (Path.IsPathRooted(trimmed))
+                {
+                    string rooted = FullDirectoryPath(trimmed).Replace('\\', '/');
+
+                    return rooted.Length > 1 && !rooted.EndsWith(":/", StringComparison.Ordinal)
+                        ? rooted.TrimEnd('/')
+                        : rooted;
+                }
+            }
+            catch
+            {
+                // Fall through to lexical normalization.
+            }
+
+            string normalized = trimmed.Replace('\\', '/');
+
+            while (normalized.Contains("//"))
+                normalized = normalized.Replace("//", "/");
+
+            return normalized.TrimEnd('/');
+        }
+
+        private static string NormalizeLayoutPath(string value, string fallback)
+        {
+            string raw = (value ?? string.Empty).Trim().Replace('\\', '/');
+
+            if (raw.Length == 0)
+                return fallback;
+
+            if (raw.Any(c => c == '"' || c == '\'' || c == '@' || c == ':' || char.IsControl(c)))
+            {
+                return fallback;
+            }
+
+            string[] segments = raw.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+
+            if (segments.Length == 0 || segments.Any(s => s == "." || s == ".." || s != s.Trim()))
+            {
+                return fallback;
+            }
+
+            return string.Join("/", segments);
+        }
+
+        private static string Def(string value, string fallback)
+        {
+            return NormalizeLayoutPath(value, fallback);
+        }
+
+        private static string Join(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a))
+                return b ?? string.Empty;
+
+            if (string.IsNullOrEmpty(b))
+                return a;
+
+            return $"{a}/{b}";
+        }
     }
-
-    private static string NormalizeUrlForCompare(string url)
-    {
-        string value = (url ?? "").Trim().TrimEnd('/');
-        int schemeEnd = value.IndexOf("://", StringComparison.Ordinal);
-        if (schemeEnd < 0)
-            return value;
-
-        int pathStart = value.IndexOf('/', schemeEnd + 3);
-        if (pathStart < 0)
-            return value.ToLowerInvariant();
-
-        return value.Substring(0, pathStart).ToLowerInvariant() +
-               value.Substring(pathStart);
-    }
-
-    static string Norm(string path) =>
-        string.IsNullOrEmpty(path) ? "" : path.Replace("\\", "/").TrimEnd('/');
-
-    static string Def(string v, string fallback) =>
-        string.IsNullOrWhiteSpace(v) ? fallback : v.Trim().Trim('/');
-
-    static string Join(string a, string b) => string.IsNullOrEmpty(a) ? b : $"{a}/{b}";
 }

@@ -1,11 +1,67 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace SVN.Core
 {
+    /// <summary>
+    /// Branch/tag discovery with a shared static cache.
+    ///
+    /// Safety rules:
+    /// - a shared scan never runs on one caller's CancellationToken,
+    ///   so cancelling one caller cannot poison the others;
+    /// - InvalidateCache bumps a generation: scans started before the
+    ///   invalidation neither join new callers nor refill the cache;
+    /// - a scan that finishes after a project change does not write
+    ///   the old project's list into the instance cache;
+    /// - cached arrays are cloned at every boundary, UI code cannot
+    ///   mutate the cache by mutating a returned array.
+    /// </summary>
     public static class SvnMergeDiscovery
     {
+        private const double NormalCacheSeconds = 60;
+        private const double ForceCoalesceSeconds = 5;
+        private const double StaticCacheMaxAgeMinutes = 10;
+        private const int MaxStaticCacheEntries = 32;
+
+        private sealed class DiscoveryCacheEntry
+        {
+            public string[] List;
+            public DateTime Utc;
+        }
+
+        private sealed class InFlightEntry
+        {
+            public Task<string[]> Task;
+            public int Generation;
+        }
+
+        private static readonly object StaticDiscoveryLock = new object();
+
+        private static readonly Dictionary<string, DiscoveryCacheEntry> StaticCache =
+            new Dictionary<string, DiscoveryCacheEntry>(StringComparer.Ordinal);
+
+        private static readonly Dictionary<string, InFlightEntry> StaticInFlight =
+            new Dictionary<string, InFlightEntry>(StringComparer.Ordinal);
+
+        private static int _cacheGeneration;
+
+        private static string _statsRepoRoot;
+        private static string _statsBranchListUrl;
+        private static string _statsTagListUrl;
+        private static int? _statsBranchCount;
+        private static int? _statsTagCount;
+        private static string _lastStatsLogKey;
+        private static DateTime _lastStatsLogUtc = DateTime.MinValue;
+
+        private static readonly StringComparison PathComparison =
+            Path.DirectorySeparatorChar == '\\'
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
         public static async Task<string[]> FetchAvailableBranchesAsync(
             SVNMerge merge,
             bool force = false,
@@ -26,175 +82,640 @@ namespace SVN.Core
             SVNMerge merge,
             CancellationToken token = default)
         {
+            if (merge == null || !merge.IsReady())
+                return;
+
+            token.ThrowIfCancellationRequested();
+
+            var tasks = new List<Task<string[]>>();
+
+            // Only fetch what is actually missing/empty. Previously this
+            // always fetched both kinds and relied on the 60 s cache.
+            string[] branches = GetCachedValid(merge, true);
+            if (branches == null || branches.Length == 0)
+                tasks.Add(FetchAvailableBranchesAsync(merge, false, token));
+
+            string[] tags = GetCachedValid(merge, false);
+            if (tags == null || tags.Length == 0)
+                tasks.Add(FetchAvailableTagsAsync(merge, false, token));
+
+            if (tasks.Count > 0)
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+
+        public static void InvalidateCache(SVNMerge merge)
+        {
+            lock (StaticDiscoveryLock)
+            {
+                // Scans started before this point belong to the old
+                // generation: new callers do not join them and they do
+                // not refill the cache when they finish. Without this,
+                // "create branch -> invalidate -> refresh" could join a
+                // pre-creation scan and cache the stale list as fresh.
+                _cacheGeneration++;
+                StaticCache.Clear();
+                PruneCompletedInFlightLocked();
+                ResetStatsLocked();
+            }
+
             if (merge == null)
                 return;
 
-            if (!merge.IsReady())
+            lock (merge._discoveryLock)
             {
-                merge.LogInfo("[RefreshIfEmpty] Not ready, skipped.");
-                return;
-            }
+                merge._branchesCacheValid = false;
+                merge._cachedBranches = null;
+                merge._branchesCacheUrl = null;
+                merge._branchesCacheUtc = DateTime.MinValue;
+                merge._branchesFetchTask = null;
 
-            await Task.WhenAll(
-                FetchAvailableBranchesAsync(merge, false, token),
-                FetchAvailableTagsAsync(merge, false, token)).ConfigureAwait(false);
+                merge._tagsCacheValid = false;
+                merge._cachedTags = null;
+                merge._tagsCacheUrl = null;
+                merge._tagsCacheUtc = DateTime.MinValue;
+                merge._tagsFetchTask = null;
+            }
+        }
+
+        public static void ResetStatsLog()
+        {
+            lock (StaticDiscoveryLock)
+            {
+                // Full reset, not only the log key: counts from the
+                // previous project/layout must not mix with new ones.
+                ResetStatsLocked();
+            }
+        }
+
+        private static void ResetStatsLocked()
+        {
+            _statsRepoRoot = null;
+            _statsBranchListUrl = null;
+            _statsTagListUrl = null;
+            _statsBranchCount = null;
+            _statsTagCount = null;
+            _lastStatsLogKey = null;
+            _lastStatsLogUtc = DateTime.MinValue;
         }
 
         private static async Task<string[]> FetchAvailableAsync(
-    SVNMerge merge,
-    bool isBranch,
-    bool force,
-    CancellationToken token)
+            SVNMerge merge,
+            bool isBranch,
+            bool force,
+            CancellationToken token)
         {
             if (merge == null)
                 return Array.Empty<string>();
 
+            token.ThrowIfCancellationRequested();
+
             string kind = isBranch ? "Branches" : "Tags";
-            string folder = isBranch ? "branches" : "tags";
-            string[] cached = GetCached(merge, isBranch);
+            string workingDir = merge.SVNManager?.WorkingDir;
 
-            if (!merge.IsReady())
-            {
-                merge.LogInfo($"[{kind}] Project not ready yet, returning cached or empty.");
-                return cached ?? Array.Empty<string>();
-            }
+            if (!merge.IsReady() || merge.SVNManager == null)
+                return GetCachedValid(merge, isBranch) ?? Array.Empty<string>();
 
-            if (IsFetching(merge, isBranch))
-            {
-                merge.LogInfo($"[{kind}] Fetch already in progress, returning cache.");
-                return cached ?? Array.Empty<string>();
-            }
-
-            if (!force && IsCacheValid(merge, isBranch) && cached != null)
-            {
-                merge.LogInfo("[Cache] Using cached " + folder + ".");
-                return cached;
-            }
-
-            bool ownsOperation = false;
+            string repoRoot;
 
             try
             {
-                if (isBranch)
-                {
-                    if (Interlocked.CompareExchange(ref merge._isFetchingBranchesFlag, 1, 0) != 0)
-                        return GetCached(merge, isBranch) ?? Array.Empty<string>();
-                }
-                else
-                {
-                    if (Interlocked.CompareExchange(ref merge._isFetchingTagsFlag, 1, 0) != 0)
-                        return GetCached(merge, isBranch) ?? Array.Empty<string>();
-                }
-
-                ownsOperation = true;
-
-                cached = GetCached(merge, isBranch);
-                if (!force && IsCacheValid(merge, isBranch) && cached != null)
-                    return cached;
-
-                if (merge.SVNManager == null)
-                {
-                    merge.LogErrorLocal($"[{kind}] SVN Manager is not initialized.");
-                    return cached ?? Array.Empty<string>();
-                }
-
-                token.ThrowIfCancellationRequested();
-
-                string repoRoot = await merge.GetRepoRootSafeAsync(token).ConfigureAwait(false);
-
-                if (string.IsNullOrWhiteSpace(repoRoot) || IsSvnErrorOutput(repoRoot))
-                {
-                    merge.LogErrorLocal($"[{kind}] Repo root not found.");
-                    return cached ?? Array.Empty<string>();
-                }
-
-                string listUrl = $"{repoRoot.TrimEnd('/')}/{folder}";
-
-                merge.LogInfo($"[{kind}] Scanning at: {listUrl}");
-
-                string[] list = await merge.GetRepoListAsync(listUrl, token).ConfigureAwait(false);
-
-                if (list == null)
-                {
-                    merge.LogErrorLocal($"[{kind}] List failed, keeping cached value.");
-                    return cached ?? Array.Empty<string>();
-                }
-
-                SetCache(merge, isBranch, list);
-
-                if (list.Length == 0)
-                {
-                    merge.LogInfo($"[{kind}] No {folder} found, folder may be empty or not exist yet.");
-                    return list;
-                }
-
-                merge.LogSuccess($"Found {list.Length} {folder}.");
-                return list;
+                repoRoot = await merge.GetRepoRootSafeAsync(token)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                merge.LogWarning($"[{kind}] Fetch cancelled.");
-                return GetCached(merge, isBranch) ?? Array.Empty<string>();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                merge.LogErrorLocal($"[{kind}] Repo root lookup failed: {ex.Message}");
+                return GetCachedValid(merge, isBranch) ?? Array.Empty<string>();
+            }
+
+            if (!IsCurrentWorkingDir(merge, workingDir))
+            {
+                // Project changed while resolving the repo root. The
+                // result belongs to the old project; do not hand its
+                // branches to the new project's UI.
+                return Array.Empty<string>();
+            }
+
+            repoRoot = NormalizeRepoRoot(repoRoot);
+
+            if (repoRoot == null)
+            {
+                merge.LogErrorLocal($"[{kind}] Repo root not found.");
+                return GetCachedValid(merge, isBranch) ?? Array.Empty<string>();
+            }
+
+            string listUrl;
+
+            try
+            {
+                // Layout from Path Settings, not hardcoded branches/tags.
+                SvnPathSettings paths = SvnPathSettings.LoadFor(workingDir);
+
+                if (paths == null)
+                    throw new SvnPathException("Path settings are unavailable.");
+
+                string repoPath = isBranch
+                    ? paths.BranchesRepoPath
+                    : paths.TagsRepoPath;
+
+                if (string.IsNullOrWhiteSpace(repoPath))
+                {
+                    throw new SvnPathException(
+                        $"{kind} repo path is empty in Path Settings.");
+                }
+
+                listUrl = SvnLayoutResolver.BuildUrl(repoRoot, repoPath);
+
+                if (string.Equals(
+                        SVNMerge.Normalize(listUrl),
+                        SVNMerge.Normalize(repoRoot),
+                        StringComparison.Ordinal))
+                {
+                    // Listing the repo root would present trunk/branches/
+                    // tags themselves as branch names.
+                    throw new SvnPathException(
+                        $"{kind} repo path resolves to the repository root.");
+                }
+            }
+            catch (Exception ex)
+            {
+                merge.LogErrorLocal($"[{kind}] {ex.Message}");
+                return GetCachedValid(merge, isBranch) ?? Array.Empty<string>();
+            }
+
+            Task<string[]> task = null;
+            TaskCompletionSource<string[]> startScan = null;
+            string[] cacheHit = null;
+            DateTime cacheHitUtc = DateTime.MinValue;
+            int generation;
+
+            lock (StaticDiscoveryLock)
+            {
+                PruneStaticCacheLocked();
+                PruneCompletedInFlightLocked();
+                generation = _cacheGeneration;
+
+                if (StaticCache.TryGetValue(listUrl, out DiscoveryCacheEntry entry) &&
+                    entry.List != null)
+                {
+                    double ageSeconds =
+                        (DateTime.UtcNow - entry.Utc).TotalSeconds;
+
+                    // Normal fetch: 60 s cache.
+                    // Force: coalesce double refresh within 5 s.
+                    // Explicit InvalidateCache clears this, so Refresh
+                    // after creating a branch still scans immediately.
+                    if ((!force && ageSeconds < NormalCacheSeconds) ||
+                        (force && ageSeconds < ForceCoalesceSeconds))
+                    {
+                        cacheHit = Clone(entry.List);
+                        cacheHitUtc = entry.Utc;
+                    }
+                }
+
+                if (cacheHit == null)
+                {
+                    if (StaticInFlight.TryGetValue(listUrl, out InFlightEntry inFlight) &&
+                        inFlight.Generation == generation &&
+                        inFlight.Task != null &&
+                        !inFlight.Task.IsCompleted)
+                    {
+                        task = inFlight.Task;
+                    }
+                    else
+                    {
+                        // Register the task under the lock, start the scan
+                        // after releasing it: the scan's synchronous part
+                        // must not run while holding the static lock.
+                        startScan = new TaskCompletionSource<string[]>(
+                            TaskCreationOptions.RunContinuationsAsynchronously);
+                        task = startScan.Task;
+
+                        StaticInFlight[listUrl] = new InFlightEntry
+                        {
+                            Task = task,
+                            Generation = generation
+                        };
+                    }
+                }
+            }
+
+            if (cacheHit != null)
+            {
+                if (IsCurrentGeneration(generation) &&
+                    IsCurrentWorkingDir(merge, workingDir))
+                {
+                    // Preserve the original timestamp: a cache hit must
+                    // not make the instance cache look freshly scanned.
+                    SetCache(merge, isBranch, cacheHit, listUrl, cacheHitUtc);
+                    RecordStats(
+                        merge, isBranch, repoRoot, listUrl,
+                        cacheHit.Length, force, generation);
+                }
+
+                return Clone(cacheHit);
+            }
+
+            if (startScan != null)
+            {
+                _ = RunScanAndCompleteAsync(
+                    startScan, merge, isBranch, kind,
+                    workingDir, repoRoot, listUrl, force, generation);
+            }
+
+            try
+            {
+                string[] list = await AwaitWithCancellationAsync(task, token)
+                    .ConfigureAwait(false);
+
+                if (list == null)
+                {
+                    return GetCachedValid(merge, isBranch, listUrl) ??
+                           Array.Empty<string>();
+                }
+
+                if (IsCurrentGeneration(generation) &&
+                    IsCurrentWorkingDir(merge, workingDir))
+                {
+                    SetCache(merge, isBranch, list, listUrl, DateTime.UtcNow);
+                }
+
+                return Clone(list);
+            }
+            catch (OperationCanceledException)
+            {
+                // Only this caller cancelled. The shared scan keeps
+                // running and still fills the cache for everyone else.
+                throw;
             }
             catch (Exception ex)
             {
                 merge.LogErrorLocal($"[{kind}] Scan failed: {ex.Message}");
-                return GetCached(merge, isBranch) ?? Array.Empty<string>();
+                return GetCachedValid(merge, isBranch, listUrl) ??
+                       Array.Empty<string>();
             }
             finally
             {
-                if (ownsOperation)
+                lock (StaticDiscoveryLock)
                 {
-                    if (isBranch)
-                        Interlocked.Exchange(ref merge._isFetchingBranchesFlag, 0);
-                    else
-                        Interlocked.Exchange(ref merge._isFetchingTagsFlag, 0);
+                    // Remove only a completed scan. A cancelled caller
+                    // must not unregister a scan others still await.
+                    if (task.IsCompleted &&
+                        StaticInFlight.TryGetValue(listUrl, out InFlightEntry current) &&
+                        ReferenceEquals(current.Task, task))
+                    {
+                        StaticInFlight.Remove(listUrl);
+                    }
                 }
             }
         }
 
-        private static string[] GetCached(SVNMerge merge, bool isBranch)
+        private static async Task RunScanAndCompleteAsync(
+            TaskCompletionSource<string[]> completion,
+            SVNMerge merge,
+            bool isBranch,
+            string kind,
+            string workingDir,
+            string repoRoot,
+            string listUrl,
+            bool force,
+            int generation)
         {
-            return isBranch ? merge._cachedBranches : merge._cachedTags;
-        }
-
-        private static bool IsCacheValid(SVNMerge merge, bool isBranch)
-        {
-            return isBranch
-                ? Volatile.Read(ref merge._branchesCacheValid)
-                : Volatile.Read(ref merge._tagsCacheValid);
-        }
-
-        private static bool IsFetching(SVNMerge merge, bool isBranch)
-        {
-            return isBranch
-                ? Interlocked.CompareExchange(ref merge._isFetchingBranchesFlag, 0, 0) == 1
-                : Interlocked.CompareExchange(ref merge._isFetchingTagsFlag, 0, 0) == 1;
-        }
-
-        private static void SetCache(SVNMerge merge, bool isBranch, string[] list)
-        {
-            if (isBranch)
+            try
             {
-                merge._cachedBranches = list;
-                Volatile.Write(ref merge._branchesCacheValid, true);
+                string[] list = await FetchAvailableCoreAsync(
+                        merge, isBranch, kind, workingDir,
+                        repoRoot, listUrl, force, generation)
+                    .ConfigureAwait(false);
+
+                completion.TrySetResult(list);
             }
-            else
+            catch (Exception ex)
             {
-                merge._cachedTags = list;
-                Volatile.Write(ref merge._tagsCacheValid, true);
+                try
+                {
+                    merge.LogErrorLocal($"[{kind}] Scan failed: {ex.Message}");
+                }
+                catch
+                {
+                }
+
+                completion.TrySetResult(null);
             }
         }
 
-        private static bool IsSvnErrorOutput(string output)
+        private static async Task<string[]> FetchAvailableCoreAsync(
+            SVNMerge merge,
+            bool isBranch,
+            string kind,
+            string workingDir,
+            string repoRoot,
+            string listUrl,
+            bool force,
+            int generation)
         {
-            if (string.IsNullOrWhiteSpace(output))
-                return false;
+            try
+            {
+                // Shared scan: never tied to one caller's token. The
+                // first caller cancelling used to fail the scan for
+                // every joiner and return their stale cache instead.
+                string[] rawList = await merge
+                    .GetRepoListAsync(listUrl, CancellationToken.None)
+                    .ConfigureAwait(false);
 
-            string trimmed = output.TrimStart();
+                if (rawList == null)
+                {
+                    merge.LogErrorLocal($"[{kind}] List failed, keeping cached value.");
+                    return null;
+                }
 
-            return trimmed.StartsWith("svn: E", StringComparison.OrdinalIgnoreCase) ||
-                   trimmed.StartsWith("svn: W", StringComparison.OrdinalIgnoreCase);
+                string[] list = NormalizeList(rawList);
+
+                lock (StaticDiscoveryLock)
+                {
+                    if (generation == _cacheGeneration)
+                    {
+                        StaticCache[listUrl] = new DiscoveryCacheEntry
+                        {
+                            List = Clone(list),
+                            Utc = DateTime.UtcNow
+                        };
+
+                        PruneStaticCacheLocked();
+                    }
+                }
+
+                if (IsCurrentGeneration(generation) &&
+                    IsCurrentWorkingDir(merge, workingDir))
+                {
+                    SetCache(merge, isBranch, list, listUrl, DateTime.UtcNow);
+                    RecordStats(
+                        merge, isBranch, repoRoot, listUrl,
+                        list.Length, force, generation);
+                }
+
+                return list;
+            }
+            catch (Exception ex)
+            {
+                merge.LogErrorLocal($"[{kind}] Scan failed: {ex.Message}");
+                return null;
+            }
+        }
+
+        private static async Task<string[]> AwaitWithCancellationAsync(
+            Task<string[]> task,
+            CancellationToken token)
+        {
+            if (!token.CanBeCanceled)
+                return await task.ConfigureAwait(false);
+
+            token.ThrowIfCancellationRequested();
+
+            var cancelled = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using (token.Register(() => cancelled.TrySetResult(true)))
+            {
+                Task completed = await Task.WhenAny(task, cancelled.Task)
+                    .ConfigureAwait(false);
+
+                if (!ReferenceEquals(completed, task))
+                    throw new OperationCanceledException(token);
+
+                return await task.ConfigureAwait(false);
+            }
+        }
+
+        private static void RecordStats(
+            SVNMerge merge,
+            bool isBranch,
+            string repoRoot,
+            string listUrl,
+            int count,
+            bool forceLog,
+            int generation)
+        {
+            if (merge == null)
+                return;
+
+            string normalizedRepoRoot =
+                (repoRoot ?? string.Empty).Trim().TrimEnd('/');
+            string message = null;
+
+            lock (StaticDiscoveryLock)
+            {
+                if (generation != _cacheGeneration)
+                    return;
+
+                if (!string.Equals(
+                        _statsRepoRoot,
+                        normalizedRepoRoot,
+                        StringComparison.Ordinal))
+                {
+                    ResetStatsLocked();
+                    _statsRepoRoot = normalizedRepoRoot;
+                }
+
+                if (isBranch)
+                {
+                    _statsBranchCount = count;
+                    _statsBranchListUrl = listUrl;
+                }
+                else
+                {
+                    _statsTagCount = count;
+                    _statsTagListUrl = listUrl;
+                }
+
+                if (_statsBranchCount.HasValue && _statsTagCount.HasValue &&
+                    _statsBranchListUrl != null && _statsTagListUrl != null)
+                {
+                    string key =
+                        $"{_statsRepoRoot}|{_statsBranchListUrl}|{_statsTagListUrl}|" +
+                        $"{_statsBranchCount.Value}|{_statsTagCount.Value}";
+
+                    bool changed = !string.Equals(
+                        _lastStatsLogKey, key, StringComparison.Ordinal);
+                    bool forceAgain = forceLog &&
+                        (DateTime.UtcNow - _lastStatsLogUtc).TotalSeconds >= 2;
+
+                    if (changed || forceAgain)
+                    {
+                        _lastStatsLogKey = key;
+                        _lastStatsLogUtc = DateTime.UtcNow;
+                        message =
+                            $"[Discovery] Branches found: {_statsBranchCount.Value} | " +
+                            $"Tags found: {_statsTagCount.Value}";
+                    }
+                }
+            }
+
+            if (message != null)
+                merge.LogInfo(message);
+        }
+
+        private static string[] GetCachedValid(
+            SVNMerge merge,
+            bool isBranch,
+            string listUrl = null)
+        {
+            if (merge == null)
+                return null;
+
+            lock (merge._discoveryLock)
+            {
+                bool valid = isBranch
+                    ? merge._branchesCacheValid
+                    : merge._tagsCacheValid;
+
+                string[] list = isBranch
+                    ? merge._cachedBranches
+                    : merge._cachedTags;
+
+                string cacheUrl = isBranch
+                    ? merge._branchesCacheUrl
+                    : merge._tagsCacheUrl;
+
+                if (!valid || list == null)
+                    return null;
+
+                // A cached list for another branches/tags path must not
+                // be presented as the current path's result.
+                if (listUrl != null &&
+                    !string.Equals(cacheUrl, listUrl, StringComparison.Ordinal))
+                {
+                    return null;
+                }
+
+                return Clone(list);
+            }
+        }
+
+        private static void SetCache(
+            SVNMerge merge,
+            bool isBranch,
+            string[] list,
+            string listUrl,
+            DateTime cacheUtc)
+        {
+            lock (merge._discoveryLock)
+            {
+                if (isBranch)
+                {
+                    merge._cachedBranches = Clone(list);
+                    merge._branchesCacheUrl = listUrl;
+                    merge._branchesCacheUtc = cacheUtc;
+                    Volatile.Write(ref merge._branchesCacheValid, list != null);
+                }
+                else
+                {
+                    merge._cachedTags = Clone(list);
+                    merge._tagsCacheUrl = listUrl;
+                    merge._tagsCacheUtc = cacheUtc;
+                    Volatile.Write(ref merge._tagsCacheValid, list != null);
+                }
+            }
+        }
+
+        private static bool IsCurrentGeneration(int generation)
+        {
+            lock (StaticDiscoveryLock)
+            {
+                return generation == _cacheGeneration;
+            }
+        }
+
+        private static bool IsCurrentWorkingDir(SVNMerge merge, string workingDir)
+        {
+            string current = merge?.SVNManager?.WorkingDir;
+
+            return string.Equals(
+                (current ?? string.Empty).Trim(),
+                (workingDir ?? string.Empty).Trim(),
+                PathComparison);
+        }
+
+        private static void PruneStaticCacheLocked()
+        {
+            DateTime now = DateTime.UtcNow;
+
+            var expired = StaticCache
+                .Where(pair =>
+                    pair.Value == null ||
+                    pair.Value.List == null ||
+                    (now - pair.Value.Utc).TotalMinutes > StaticCacheMaxAgeMinutes)
+                .Select(pair => pair.Key)
+                .ToList();
+
+            foreach (string key in expired)
+                StaticCache.Remove(key);
+
+            while (StaticCache.Count > MaxStaticCacheEntries)
+            {
+                string oldestKey = StaticCache
+                    .OrderBy(pair => pair.Value.Utc)
+                    .First().Key;
+
+                StaticCache.Remove(oldestKey);
+            }
+        }
+
+        private static void PruneCompletedInFlightLocked()
+        {
+            var completed = StaticInFlight
+                .Where(pair => pair.Value?.Task == null || pair.Value.Task.IsCompleted)
+                .Select(pair => pair.Key)
+                .ToList();
+
+            foreach (string key in completed)
+                StaticInFlight.Remove(key);
+        }
+
+        private static string NormalizeRepoRoot(string repoRoot)
+        {
+            if (string.IsNullOrWhiteSpace(repoRoot))
+                return null;
+
+            string trimmed = repoRoot.Trim().TrimEnd('/');
+
+            if (trimmed.Any(char.IsControl) ||
+                trimmed.Any(char.IsWhiteSpace) ||
+                !trimmed.Contains("://") ||
+                !string.IsNullOrEmpty(
+                    SvnMergeCommandRunner.ExtractSvnError(trimmed)))
+            {
+                return null;
+            }
+
+            return trimmed;
+        }
+
+        private static string[] NormalizeList(IEnumerable<string> rawList)
+        {
+            if (rawList == null)
+                return Array.Empty<string>();
+
+            return rawList
+                .Select(name => (name ?? string.Empty).Trim().TrimEnd('/'))
+                .Where(name => name.Length > 0)
+                .Where(name => !name.Any(char.IsControl))
+                .Where(name => !name.StartsWith("*", StringComparison.Ordinal))
+                .Where(name => !name.StartsWith("WARNING", StringComparison.OrdinalIgnoreCase))
+                .Where(name => !name.StartsWith("svn:", StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(name => name, StringComparer.Ordinal)
+                .ToArray();
+        }
+
+        private static string[] Clone(string[] list)
+        {
+            return list == null ? null : (string[])list.Clone();
         }
     }
 }
