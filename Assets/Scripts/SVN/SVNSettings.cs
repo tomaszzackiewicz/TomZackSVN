@@ -532,7 +532,7 @@ namespace SVN.Core
                     }
                     else
                     {
-                        LogToBothPanels("<color=#FF5555>[Validate] FAILED:</color> Ancestry check failed.");
+                        LogToBothPanels("<color=#991B1B>[Validate] FAILED:</color> Ancestry check failed.");
                         LogToBothPanels("<color=#FFAA00>[Validate] FIX:</color> Run 'Detect from WC', then 'Save paths', then retry.");
                     }
                     return true;
@@ -545,106 +545,113 @@ namespace SVN.Core
             }
         }
 
-        private async Task SaveWorkingDirAsync()
-        {
-            if (!TryEnterProcessing()) return;
+		private async Task SaveWorkingDirAsync()
+		{
+			if (!TryEnterProcessing()) return;
 
-            CancellationToken token = AttachOperationCts();
+			CancellationToken token = AttachOperationCts();
 
-            try
-            {
-                string newPath = (await ReadInputOnMainThreadAsync(ui => ui.SettingsWorkingDirInput?.text, token).ConfigureAwait(false)).Trim().Replace("\\", "/");
-                if (string.IsNullOrWhiteSpace(newPath))
-                {
-                    LogBridgeLine("<color=#FFAA00>Error:</color> Path is empty.");
-                    return;
-                }
+			try
+			{
+				string newPath = (await ReadInputOnMainThreadAsync(ui => ui.SettingsWorkingDirInput?.text, token).ConfigureAwait(false)).Trim().Replace("\\", "/");
+				if (string.IsNullOrWhiteSpace(newPath))
+				{
+					LogBridgeLine("<color=#FFAA00>Error:</color> Path is empty.");
+					return;
+				}
 
-                try { newPath = Path.GetFullPath(newPath).Replace("\\", "/"); }
-                catch (Exception ex)
-                {
-                    LogBridgeLine($"<color=#FFAA00>Error:</color> Invalid path: {EscapeForTMP(ex.Message)}");
-                    return;
-                }
+				try { newPath = Path.GetFullPath(newPath).Replace("\\", "/"); }
+				catch (Exception ex)
+				{
+					LogBridgeLine($"<color=#FFAA00>Error:</color> Invalid path: {EscapeForTMP(ex.Message)}");
+					return;
+				}
 
-                if (!Directory.Exists(newPath))
-                {
-                    LogBridgeLine($"<color=#FFAA00>Error:</color> Directory does not exist: {EscapeForTMP(newPath)}");
-                    return;
-                }
+				if (!Directory.Exists(newPath))
+				{
+					LogBridgeLine($"<color=#FFAA00>Error:</color> Directory does not exist: {EscapeForTMP(newPath)}");
+					return;
+				}
 
-                if (!Directory.Exists(Path.Combine(newPath, ".svn")))
-                {
-                    LogBridgeLine("<color=#FFAA00>Error:</color> Not a valid SVN working copy.");
-                    return;
-                }
+				if (!Directory.Exists(Path.Combine(newPath, ".svn")))
+				{
+					LogBridgeLine("<color=#FFAA00>Error:</color> Not a valid SVN working copy.");
+					return;
+				}
 
-                string normalizedPath = newPath.TrimEnd('/');
+				string normalizedPath = newPath.TrimEnd('/');
 
-                SVNProject project = ProjectSettings.AddOrUpdateProject(normalizedPath, (p, created) =>
-                {
-                    if (created && string.IsNullOrWhiteSpace(p.projectName))
-                        p.projectName = Path.GetFileName(newPath);
-                    p.lastOpened = DateTime.UtcNow;
-                });
+				SVNProject project = ProjectSettings.AddOrUpdateProject(normalizedPath, (p, created) =>
+				{
+					if (created && string.IsNullOrWhiteSpace(p.projectName))
+						p.projectName = Path.GetFileName(newPath);
+					p.lastOpened = DateTime.UtcNow;
+				});
 
-                var manager = svnManager;
-                if (manager == null) return;
+				var manager = svnManager;
+				if (manager == null) return;
 
-                token.ThrowIfCancellationRequested();
-                await manager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+				token.ThrowIfCancellationRequested();
+				await manager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
-                token.ThrowIfCancellationRequested();
-                bool loaded = await manager.LoadProject(project).ConfigureAwait(false);
-                if (!loaded)
-                {
-                    LogBridgeLine("<color=#FFAA00>Error:</color> Project could not be loaded (working copy invalid).");
-                    return;
-                }
+				token.ThrowIfCancellationRequested();
+				bool loaded = await manager.LoadProject(project).ConfigureAwait(false);
+				if (!loaded)
+				{
+					LogBridgeLine("<color=#FFAA00>Error:</color> Project could not be loaded (working copy invalid).");
+					return;
+				}
 
-                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+				if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
 
-                try
-                {
-                    string finalUrl = manager.RepositoryUrl ?? "";
-                    string folderFallback = Path.GetFileName(newPath);
+				try
+				{
+					string finalUrl = manager.RepositoryUrl ?? "";
+					string folderFallback = Path.GetFileName(newPath);
 
-                    ProjectSettings.UpdateProject(normalizedPath, p =>
-                    {
-                        bool untouchedByUser =
-                            string.Equals(p.projectName, folderFallback, StringComparison.Ordinal) ||
-                            string.IsNullOrWhiteSpace(p.projectName);
+					ProjectSettings.UpdateProject(normalizedPath, p =>
+					{
+						bool untouchedByUser =
+							string.Equals(p.projectName, folderFallback, StringComparison.Ordinal) ||
+							string.IsNullOrWhiteSpace(p.projectName);
 
-                        if (untouchedByUser)
-                        {
-                            string auto = SVNProjectNaming.BuildDisplayName(finalUrl, normalizedPath);
-                            if (!string.IsNullOrWhiteSpace(auto))
-                                p.projectName = auto;
-                        }
-                    });
-                }
-                catch (Exception ex)
-                {
-                    LogBridgeLine($"<color=yellow>[Settings]</color> Auto-name update skipped: {EscapeForTMP(ex.Message)}");
-                }
+						if (untouchedByUser)
+						{
+							string auto = SVNProjectNaming.BuildDisplayName(finalUrl, normalizedPath);
+							if (!string.IsNullOrWhiteSpace(auto))
+								p.projectName = auto;
+						}
+					});
+				}
+				catch (Exception ex)
+				{
+					LogBridgeLine($"<color=yellow>[Settings]</color> Auto-name update skipped: {EscapeForTMP(ex.Message)}");
+				}
 
-                SvnPathSettings.InvalidateCache();
-                UnityMainThreadDispatcher.Enqueue(UpdateUIFromManager);
+				SvnPathSettings.InvalidateCache();
+				UnityMainThreadDispatcher.Enqueue(UpdateUIFromManager);
 
-                LogBridgeLine($"<color=green>Success:</color> Switched to project at {EscapeForTMP(normalizedPath)}");
-            }
-            catch (Exception ex)
-            {
-                LogBridgeLine($"<color=#FFAA00>Error:</color> {EscapeForTMP(ex.Message)}");
-            }
-            finally
-            {
-                DetachOperationCts();
-                ExitProcessing();
-            }
-        }
+				// === AUTO-DETECT Path Settings po zmianie Working Dir ===
+				try
+				{
+					AutoDetectPathsAfterProjectLoad();
+				}
+				catch { }
 
-        private async Task LoadSettingsAsync()
+				LogBridgeLine($"<color=green>Success:</color> Switched to project at {EscapeForTMP(normalizedPath)}");
+			}
+			catch (Exception ex)
+			{
+				LogBridgeLine($"<color=#FFAA00>Error:</color> {EscapeForTMP(ex.Message)}");
+			}
+			finally
+			{
+				DetachOperationCts();
+				ExitProcessing();
+			}
+		}
+
+		private async Task LoadSettingsAsync()
         {
             if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
 
@@ -737,5 +744,89 @@ namespace SVN.Core
             if (UnityMainThreadDispatcher.IsMainThread) Write();
             else UnityMainThreadDispatcher.Enqueue(Write);
         }
-    }
+
+		/// <summary>
+		/// Automatyczna detekcja ścieżek po załadowaniu / zmianie projektu.
+		/// Nie wymaga, żeby pola UI były już poprawnie wypełnione.
+		/// </summary>
+		public void AutoDetectPathsAfterProjectLoad() => SafeFireAndForget(AutoDetectPathsAfterProjectLoadAsync);
+
+		private async Task AutoDetectPathsAfterProjectLoadAsync()
+		{
+			if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+
+			if (!TryEnterProcessing())
+			{
+				// Inna operacja już trwa – nie blokujemy, po prostu pomijamy auto-detect
+				return;
+			}
+
+			CancellationToken token = AttachOperationCts();
+
+			try
+			{
+				string workingDir = svnManager?.WorkingDir;
+				if (string.IsNullOrWhiteSpace(workingDir) || !Directory.Exists(workingDir))
+					return;
+
+				SvnPathSettings paths = SvnPathSettings.LoadFor(workingDir);
+
+				// Próbujemy zaciągnąć z UI (jeśli pola są wypełnione) – ale nie przerywamy, gdy się nie uda
+				string pullError = null;
+				await RunOnMainThreadAsync(ui =>
+				{
+					SvnPathSettingsOperations.TryPullFromUi(ui, paths, out pullError);
+					return true;
+				}, token).ConfigureAwait(false);
+
+				token.ThrowIfCancellationRequested();
+				LogToBothPanels("<color=blue>[Auto-Detect]</color> Scanning working copy after project load...");
+
+				SvnPathDetectResult result = await SvnPathSettingsOperations
+					.DetectAsync(svnManager, paths, token)
+					.ConfigureAwait(false);
+
+				if (!result.Ok)
+				{
+					LogToBothPanels($"<color=#FFAA00>[Auto-Detect]</color> {EscapeForTMP(result.Message)}");
+					return;
+				}
+
+				paths.RepoRootUrl = result.RepoRoot;
+
+				token.ThrowIfCancellationRequested();
+				await Task.Run(() => paths.SaveFor(workingDir), token).ConfigureAwait(false);
+				SvnPathSettings.InvalidateCache();
+
+				await RunOnMainThreadAsync(ui =>
+				{
+					SvnPathSettingsOperations.PushToUi(ui, paths);
+
+					LogToBothPanels("<color=green>[Auto-Detect]</color> Path settings updated automatically.");
+					LogToBothPanels($"<color=green>[Auto-Detect]</color> Repo root: {EscapeForTMP(result.RepoRoot)}");
+					LogToBothPanels($"<color=green>[Auto-Detect]</color> WC: {EscapeForTMP(result.RelativeUrl)} @ r{result.Revision}");
+
+					if (result.IsContainerCheckout)
+					{
+						LogToBothPanels($"<color=#FFAA00>[Auto-Detect] WARNING:</color> Working copy is at container level ('{EscapeForTMP(result.RelativeUrl)}').");
+						LogToBothPanels($"<color=#FFAA00>[Auto-Detect] FIX:</color> Set WC anchor to '{EscapeForTMP(paths.TrunkPath)}' and Save paths.");
+					}
+					return true;
+				}, token).ConfigureAwait(false);
+			}
+			catch (OperationCanceledException)
+			{
+				// cicho
+			}
+			catch (Exception ex)
+			{
+				LogToBothPanels($"<color=#FFAA00>[Auto-Detect]</color> Failed: {EscapeForTMP(ex.Message)}");
+			}
+			finally
+			{
+				DetachOperationCts();
+				ExitProcessing();
+			}
+		}
+	}
 }

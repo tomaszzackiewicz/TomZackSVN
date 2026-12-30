@@ -1,9 +1,7 @@
-using NUnit.Framework.Internal;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -64,14 +62,6 @@ namespace SVN.Core
         private volatile bool _disposed;
 
         public BarState CurrentState => _state;
-
-        private const string BarColorNormal = "#4ca74c";
-        private const string BarColorRefreshing = "#4FC3F7";
-        private const string BarColorUpdating = "#FFD700";
-        private const string BarColorInterrupted = "#FF8C00";
-        private const string BarColorOutdated = "#FF5555";
-        private const string BarColorBroken = "#000000";
-        private const string BarColorProject = "#FFA500";
 
         public SVNBar(SVNUI ui, SVNManager manager) : base(ui, manager)
         {
@@ -238,9 +228,9 @@ namespace SVN.Core
         {
             string name = string.IsNullOrWhiteSpace(projectName) ? "Project" : projectName;
             string content =
-                $"<size=150%><color={BarColorUpdating}>●</color></size> " +
-                $"<color={BarColorProject}><b>{name}</b></color> | " +
-                $"<color={BarColorUpdating}>Loading project...</color>";
+                $"<size=150%><color={SVNColors.BarUpdating}>●</color></size> " +
+                $"<color={SVNColors.BarProject}><b>{name}</b></color> | " +
+                $"<color={SVNColors.BarUpdating}>Loading project...</color>";
 
             SetContent(content, "SetLoadingContent");
         }
@@ -252,8 +242,8 @@ namespace SVN.Core
                 : projectName;
 
             string content =
-                $"<size=150%><color={BarColorBroken}>●</color></size> " +
-                $"<color={BarColorProject}><b>{name}</b></color> | " +
+                $"<size=150%><color={SVNColors.BarBroken}>●</color></size> " +
+                $"<color={SVNColors.BarProject}><b>{name}</b></color> | " +
                 $"<color={SVNColors.Dim}>No working copy / repo unavailable</color>";
 
             SetContent(content, "ShowNoWorkingCopy");
@@ -363,6 +353,9 @@ namespace SVN.Core
             {
                 return;
             }
+
+            Debug.Log($"[SVNBar] RenderSnapshot: incoming branch='{snapshot.Branch}', " +
+                      $"current branch='{GetCurrentSnapshotSafe()?.Branch}'");
 
             var current = GetCurrentSnapshotSafe();
 
@@ -800,13 +793,13 @@ namespace SVN.Core
                 : projectName;
 
             return
-                $"<size=150%><color={BarColorUpdating}>●</color></size> " +
-                $"<color={BarColorProject}><b>{projectName}</b> ({FormatSizeDisplay(workingSize, totalSize)})</color> | " +
-                $"<color={SVNColors.Header}>User:</color> <color={SVNColors.Info}>{user}</color> | " +
-                $"<color={SVNColors.Header}>Branch:</color> <color={SVNColors.Info}>{branch}</color> | " +
-                $"<color={SVNColors.Header}>Rev:</color> <color={SVNColors.Info}>{rev}</color> | " +
+                $"<size=150%><color={SVNColors.BarUpdating}>●</color></size> " +
+                $"<color={SVNColors.BarProject}><b>{projectName}</b> ({FormatSizeDisplay(workingSize, totalSize)})</color> | " +
+                $"<color={SVNColors.BarHeader}>User:</color> <color={SVNColors.Info}>{user}</color> | " +
+                $"<color={SVNColors.BarHeader}>Branch:</color> <color={SVNColors.Info}>{branch}</color> | " +
+                $"<color={SVNColors.BarHeader}>Rev:</color> <color={SVNColors.Info}>{rev}</color> | " +
                 $"<color={SVNColors.Info}>SVN: {svnVer}</color>" +
-                $" | <color={BarColorUpdating}>Updating...</color>";
+                $" | <color={SVNColors.BarUpdating}>Updating...</color>";
         }
 
         private string BuildNormalContent(
@@ -816,8 +809,8 @@ namespace SVN.Core
             if (snapshot == null)
             {
                 return
-                    $"<size=150%><color={BarColorBroken}>●</color></size> " +
-                    $"<color={BarColorProject}><b>Project</b></color> | " +
+                    $"<size=150%><color={SVNColors.BarBroken}>●</color></size> " +
+                    $"<color={SVNColors.BarProject}><b>Project</b></color> | " +
                     $"<color={SVNColors.Dim}>No working copy / repo unavailable</color>";
             }
 
@@ -846,8 +839,8 @@ namespace SVN.Core
             if (repoBroken)
             {
                 return
-                    $"<size=150%><color={BarColorBroken}>●</color></size> " +
-                    $"<color={BarColorProject}><b>{projectName}</b></color> | " +
+                    $"<size=150%><color={SVNColors.BarBroken}>●</color></size> " +
+                    $"<color={SVNColors.BarProject}><b>{projectName}</b></color> | " +
                     $"<color={SVNColors.Dim}>No working copy / repo unavailable</color>";
             }
 
@@ -882,13 +875,13 @@ namespace SVN.Core
             string statusColor;
 
             if (isRefreshing)
-                statusColor = BarColorRefreshing;
+                statusColor = SVNColors.BarRefreshing;
             else if (interrupted || checkoutIncomplete)
-                statusColor = BarColorInterrupted;
+                statusColor = SVNColors.BarInterrupted;
             else if (actuallyOutdated)
-                statusColor = BarColorOutdated;
+                statusColor = SVNColors.BarOutdated;
             else
-                statusColor = BarColorNormal;
+                statusColor = SVNColors.BarNormal;
 
             string dateValue = snapshot.Date ?? "";
 
@@ -922,19 +915,19 @@ namespace SVN.Core
                         : "";
 
                 revDisplay =
-                    $"<color={BarColorInterrupted}><b>{displayRevision}</b>{headPart}</color>";
+                    $"<color={SVNColors.BarInterrupted}><b>{displayRevision}</b>{headPart}</color>";
             }
             else if (checkoutIncomplete)
             {
                 string localPart = $"<b>{revision}</b> (incomplete)";
                 string headPart = headValue != null ? $" / {headValue}" : string.Empty;
                 revDisplay =
-                    $"<color={BarColorInterrupted}>{localPart}{headPart}</color>";
+                    $"<color={SVNColors.BarInterrupted}>{localPart}{headPart}</color>";
             }
             else if (actuallyOutdated)
             {
                 revDisplay =
-                    $"<color={BarColorOutdated}><b>{revision}</b> (HEAD: {headValue ?? "unknown"})</color>";
+                    $"<color={SVNColors.BarOutdated}><b>{revision}</b> (HEAD: {headValue ?? "unknown"})</color>";
             }
             else
             {
@@ -951,11 +944,11 @@ namespace SVN.Core
 
             return
                 $"<size=150%><color={statusColor}>●</color></size> " +
-                $"<color={BarColorProject}><b>{projectName}</b> ({sizePart})</color> | " +
-                $"<color={SVNColors.Header}>User:</color> <color={SVNColors.Info}>{currentUser}</color> | " +
-                $"<color={SVNColors.Header}>Branch:</color> <color={SVNColors.Info}>{branch}</color> | " +
-                $"<color={SVNColors.Header}>Rev:</color> <color={SVNColors.Info}>{revDisplay}</color> | " +
-                $"<color={SVNColors.Header}>By:</color> <color={SVNColors.Info}>{author}</color> | " +
+                $"<color={SVNColors.BarProject}><b>{projectName}</b> ({sizePart})</color> | " +
+                $"<color={SVNColors.BarHeader}>User:</color> <color={SVNColors.Info}>{currentUser}</color> | " +
+                $"<color={SVNColors.BarHeader}>Branch:</color> <color={SVNColors.Info}>{branch}</color> | " +
+                $"<color={SVNColors.BarHeader}>Rev:</color> <color={SVNColors.Info}>{revDisplay}</color> | " +
+                $"<color={SVNColors.BarHeader}>By:</color> <color={SVNColors.Info}>{author}</color> | " +
                 $"<color={SVNColors.Info}>{shortDate}</color> | " +
                 $"<color={SVNColors.Info}>Srv: {server}</color> | " +
                 $"<color={SVNColors.Info}>App: {appVersion}</color> | " +
@@ -1669,17 +1662,20 @@ namespace SVN.Core
         private string ExtractBranchName(string source)
         {
             if (string.IsNullOrWhiteSpace(source) || source == "unknown")
-                return "trunk";
+                return "unknown";
 
             string normalized = source.Replace("^/", "").Trim('/');
             if (string.IsNullOrEmpty(normalized))
-                return "trunk";
+                return "(repo root)";
 
             if (normalized.StartsWith("branches/", StringComparison.OrdinalIgnoreCase) ||
                 normalized.StartsWith("tags/", StringComparison.OrdinalIgnoreCase))
             {
                 return normalized;
             }
+
+            if (normalized.Equals("trunk", StringComparison.OrdinalIgnoreCase))
+                return "trunk";
 
             int lastSlash = normalized.LastIndexOf('/');
             return lastSlash >= 0 ? normalized.Substring(lastSlash + 1) : normalized;
@@ -1756,6 +1752,33 @@ namespace SVN.Core
             }
         }
 
+        /// <summary>
+        /// Zwraca katalog operacyjny (workingDir + WC anchor), z ktorego maja byc
+        /// robione zapytania svn info / status -u. Tylko anchor jest przelaczany
+        /// przez svn switch, wiec tylko on odzwierciedla aktualny branch.
+        /// Dla korzenia WC svn info zwraca '^/' (repo root), co nie reprezentuje
+        /// brancha i powodowalo "wisanie" bara na trunk.
+        /// </summary>
+        private string ResolveInfoPath(string workingDir)
+        {
+            if (string.IsNullOrWhiteSpace(workingDir)) return workingDir;
+
+            try
+            {
+                var paths = SvnPathSettings.LoadFor(workingDir);
+                if (paths == null || string.IsNullOrWhiteSpace(paths.WcAnchorLocalPath))
+                    return workingDir;
+
+                string opDir = paths.GetOperationDir(workingDir);
+                if (!string.IsNullOrWhiteSpace(opDir) && Directory.Exists(opDir))
+                    return opDir;
+            }
+            catch (SvnPathException) { }
+            catch { }
+
+            return workingDir;
+        }
+
         public async Task<SVNProjectInfoSnapshot> BuildSnapshotAsync(
             SVNProject svnProject,
             string path,
@@ -1774,6 +1797,11 @@ namespace SVN.Core
 
                 if (!SvnPathUtils.IsInsideWorkingCopy(path))
                     return snapshot;
+
+                // Anchor przelaczany przez svn switch — tylko jego svn info
+                // reprezentuje aktualny branch. Rozmiary i klucze cache zostaja
+                // na oryginalnym path (tozsamosc projektu).
+                string infoPath = ResolveInfoPath(path);
 
                 string projectName =
                     svnProject != null &&
@@ -1878,7 +1906,7 @@ namespace SVN.Core
 
                 token.ThrowIfCancellationRequested();
 
-                string rawInfo = await SvnRunner.GetInfoAsync(path, token).ConfigureAwait(false);
+                string rawInfo = await SvnRunner.GetInfoAsync(infoPath, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
 
                 await EnsureVersionCached(path, token).ConfigureAwait(false);
@@ -1901,6 +1929,9 @@ namespace SVN.Core
                 string source = snapshot.RelativeUrl != "unknown" ? snapshot.RelativeUrl : snapshot.Url;
                 snapshot.Branch = ExtractBranchName(source);
                 snapshot.Server = ExtractServerHost(snapshot.Url);
+
+                Debug.Log($"[SVNBar] BuildSnapshot: path='{infoPath}' " +
+                          $"relUrl='{snapshot.RelativeUrl}' branch='{snapshot.Branch}'");
 
                 snapshot.AppVersion = Application.version;
                 snapshot.SvnVersion = _svnVersionCached;
@@ -1950,7 +1981,8 @@ namespace SVN.Core
                             path,
                             cacheKey,
                             activeCts.Token,
-                            activeCts);
+                            activeCts,
+                            infoPath);
                     }
                 }
 
@@ -1972,12 +2004,15 @@ namespace SVN.Core
     string path,
     string cacheKey,
     CancellationToken token,
-    CancellationTokenSource requestCts)
+    CancellationTokenSource requestCts,
+    string infoPath = null)
         {
             try
             {
                 if (snapshot == null || string.IsNullOrWhiteSpace(path) || IsInactive())
                     return;
+
+                infoPath ??= ResolveInfoPath(path);
 
                 while (SvnRunner.ActiveOperationsCount > 0)
                 {
@@ -1994,16 +2029,18 @@ namespace SVN.Core
                 if (IsInactive() || _state == BarState.Updating)
                     return;
 
+                // Zapytania zdalne i statusowe ida na anchor (infoPath) —
+                // HEAD repo roota zafalszowalby wykrywanie "outdated".
                 var remoteTask = SvnRunner.RunAsync(
                     "info -r HEAD --show-item revision",
-                    path,
+                    infoPath,
                     token: token);
 
                 string wcRoot = await GetWorkingCopyRootAsync(path, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
 
                 var sizeTask = GetSizesForNestedAsync(path, wcRoot, token);
-                var incompleteTask = CheckCheckoutIncompleteAsync(path, token);
+                var incompleteTask = CheckCheckoutIncompleteAsync(infoPath, token);
 
                 string remoteRevRaw = null;
                 try { remoteRevRaw = await remoteTask.ConfigureAwait(false); }
@@ -2026,7 +2063,7 @@ namespace SVN.Core
                 bool? hasRemoteUpdates = null;
                 if (!parsedLocal || !parsedRemote || remoteRev <= localRev)
                 {
-                    hasRemoteUpdates = await CheckHasRemoteUpdatesAsync(path, token).ConfigureAwait(false);
+                    hasRemoteUpdates = await CheckHasRemoteUpdatesAsync(infoPath, token).ConfigureAwait(false);
                 }
 
                 (string WorkingSize, string TotalSize) sizes = ("Size unknown", "Size unknown");
@@ -2312,6 +2349,59 @@ namespace SVN.Core
                 if (entered)
                     _refreshGate.Release();
             }
+        }
+
+        /// <summary>
+        /// Wywolywac bezposrednio po udanym svn switch (branch lub tag), po tym jak
+        /// switcher zaktualizuje swoj stan. Czysci wszystkie cache i wymusza
+        /// natychmiastowe przeladowanie bara ze swiezego svn info na anchorze.
+        /// </summary>
+        public async Task NotifyWorkingCopySwitchedAsync(string newWorkingDir = null)
+        {
+            if (IsInactive())
+                return;
+
+            // Jesli bar utknal w stanie przejsciowym, odblokuj go.
+            if (_state != BarState.Idle)
+                _state = BarState.Idle;
+
+            StopSizeMonitor();
+            CancelSnapshotWork();
+
+            ClearSizeCache();
+            _checkoutIncomplete = false;
+
+            // Anchor mogl sie zmienic — resetuj cache korzenia WC.
+            lock (_wcRootCacheLock)
+            {
+                _wcRootCache = default;
+            }
+
+            // Wyczysc dane zdalne ze starego brancha (RemoteRevision/IsOutdated
+            // dotyczyly poprzedniej galezi).
+            var current = GetCurrentSnapshotSafe();
+            if (current != null)
+            {
+                lock (_snapshotLock)
+                {
+                    current.RemoteRevision = null;
+                    current.IsOutdated = false;
+                    current.CheckoutIncomplete = false;
+                }
+            }
+
+            // Wyczysc cache svn info w SvnRunner — inaczej pierwszy refresh
+            // po switchu moze zwrocic stan sprzed przeleczenia.
+            SvnRunner.InvalidateInfoCache(newWorkingDir);
+
+            // Wymus pelny rerender (Tick porownuje po _lastRenderedContent).
+            lock (_renderLock)
+            {
+                _lastRenderedContent = string.Empty;
+            }
+
+            await RefreshNowAsync(forceRemoteCheck: true, isRefreshing: false)
+                .ConfigureAwait(false);
         }
 
         public async Task NotifySingleFileUpdatedAsync(string filePath = null, bool forceRemoteCheck = true)

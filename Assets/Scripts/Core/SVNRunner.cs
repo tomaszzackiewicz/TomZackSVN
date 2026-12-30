@@ -391,6 +391,15 @@ namespace SVN.Core
 
                     if (exitCode == 0)
                     {
+                        string switchCmd = argList.FirstOrDefault(a => !string.IsNullOrWhiteSpace(a) && !a.StartsWith("-"));
+                        if (switchCmd != null &&
+                            (switchCmd.Equals("switch", StringComparison.OrdinalIgnoreCase) ||
+                             switchCmd.Equals("sw", StringComparison.OrdinalIgnoreCase) ||
+                             switchCmd.Equals("relocate", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            InvalidateInfoCache(hasExplicitWorkingDir ? resolvedWorkingDir : null);
+                        }
+
                         if (!SVNLogBridge.IsShuttingDown)
                             SVNLogBridge.LogToOutput($"[SvnRunner]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} Completed (exit code {exitCode}).");
                         return (output, error, exitCode);
@@ -1685,6 +1694,35 @@ namespace SVN.Core
                     gate.Release();
                 }
             };
+        }
+
+        public static void InvalidateInfoCache(string workingDir = null)
+        {
+            lock (_infoCacheLock)
+            {
+                if (string.IsNullOrWhiteSpace(workingDir))
+                {
+                    _infoCache.Clear();
+                    return;
+                }
+
+                string cleanWd;
+                try { cleanWd = Path.GetFullPath(workingDir.Trim()); }
+                catch { cleanWd = workingDir.Trim(); }
+
+                var keysToRemove = new List<string>();
+                foreach (var key in _infoCache.Keys)
+                {
+                    if (string.Equals(key, cleanWd, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(key.TrimEnd('\\', '/'), cleanWd.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+                    {
+                        keysToRemove.Add(key);
+                    }
+                }
+
+                for (int i = 0; i < keysToRemove.Count; i++)
+                    _infoCache.Remove(keysToRemove[i]);
+            }
         }
 
         #endregion

@@ -179,7 +179,7 @@ namespace SVN.Core
             }
             else if (!string.IsNullOrWhiteSpace(report.Error))
             {
-                sb.AppendLine($"<color=#FF5555>Error:</color> {EscapeForTMP(report.Error)}");
+                sb.AppendLine($"<color=#991B1B>Error:</color> {EscapeForTMP(report.Error)}");
             }
             else
             {

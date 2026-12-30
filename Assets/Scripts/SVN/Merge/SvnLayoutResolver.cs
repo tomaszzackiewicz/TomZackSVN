@@ -61,11 +61,19 @@ namespace SVN.Core
         public static string BuildUrl(string repoRoot, string repoPath)
         {
             if (string.IsNullOrWhiteSpace(repoRoot))
-                throw new SvnPathException("RepoRootUrl is not set (use Detect in Path Settings).");
+                throw new SvnPathException("RepoRootUrl is not set.");
 
             string root = repoRoot.Trim().TrimEnd('/');
             string path = (repoPath ?? "").Trim().Trim('/');
-            return path.Length == 0 ? root : $"{root}/{path}";
+
+            if (path.Length == 0)
+                return root;
+
+            return root + "/" + string.Join(
+                "/",
+                path.Split('/')
+                    .Where(s => s.Length > 0)
+                    .Select(Uri.EscapeDataString));
         }
 
         public static string ResolveSourceRepoPath(string input, SvnPathSettings s)

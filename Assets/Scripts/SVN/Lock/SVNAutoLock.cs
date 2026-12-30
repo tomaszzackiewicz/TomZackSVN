@@ -23,6 +23,11 @@ namespace SVN.Core
         private CancellationTokenSource _loopCts;
         private readonly object _loopGate = new object();
         private int _disposed;
+        private const int ProtectedCacheTtlMs = 45000;
+        private readonly object _protectedCacheGate = new object();
+        private HashSet<string> _cachedProtectedPaths;
+        private string _cachedProtectedRoot;
+        private DateTime _protectedCacheUtc = DateTime.MinValue;
 
         private DateTime _lastPollUtc = DateTime.MinValue;
         private DateTime _lastOtherLockLogUtc = DateTime.MinValue;
@@ -38,6 +43,8 @@ namespace SVN.Core
         {
             if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             if (project == null || string.IsNullOrEmpty(project.workingDir)) return;
+
+            InvalidateProtectedCache();
 
             string dir = project.workingDir;
             EnqueueOnMainThread(() =>
@@ -236,6 +243,7 @@ namespace SVN.Core
 
         // ================== POLL ==================
 
+        // Block 8: SVNAutoLock.cs -> PollOnceAsync
         private async Task PollOnceAsync(SVNManager manager, CancellationToken token)
         {
             string expectedRoot = SvnRunner.ForceCleanPath(manager.WorkingDir);
@@ -255,9 +263,23 @@ namespace SVN.Core
                 token).ConfigureAwait(false);
 
             if (string.IsNullOrEmpty(statusOutput)) return;
+            if (!IsSameProjectRoot(manager, expectedRoot)) return;
 
             var modified = ParseModifiedFiles(statusOutput);
             if (modified.Count == 0) return;
+
+            HashSet<string> protectedSet = null;
+            try
+            {
+                protectedSet = await GetProtectedPathsCachedAsync(expectedRoot, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch
+            {
+                // Jeśli nie uda się pobrać listy needs-lock, nie blokujemy polling-u.
+            }
+
+            if (!IsSameProjectRoot(manager, expectedRoot)) return;
 
             var lockModule = manager.GetModule<SVNLock>();
             var lockCache = manager.LockCache;
@@ -282,6 +304,8 @@ namespace SVN.Core
                 }
             }
 
+            if (!IsSameProjectRoot(manager, expectedRoot)) return;
+
             string me = (manager.CurrentUserName ?? "").Trim();
             var toLock = new List<string>();
             int foreign = 0;
@@ -290,7 +314,11 @@ namespace SVN.Core
 
             foreach (var p in modified)
             {
-                if (locksDict != null && locksDict.TryGetValue(NormalizePath(p, expectedRoot), out var info))
+                string normPath = NormalizePath(p, expectedRoot);
+                if (protectedSet != null && protectedSet.Count > 0 && !protectedSet.Contains(normPath))
+                    continue;
+
+                if (locksDict != null && locksDict.TryGetValue(normPath, out var info))
                 {
                     string owner = (info?.Owner ?? "").Trim();
                     if (!string.IsNullOrEmpty(owner) && owner.Equals(me, StringComparison.OrdinalIgnoreCase))
@@ -313,18 +341,11 @@ namespace SVN.Core
                 return;
             }
 
-            string currentRoot = SvnRunner.ForceCleanPath(manager.WorkingDir);
-            if (!string.Equals(expectedRoot, currentRoot, StringComparison.OrdinalIgnoreCase))
-            {
-                LogThrottled(ref _lastErrorLogUtc,
-                    "<color=#8B0000>>[AutoLock] Project changed mid-poll — aborting this iteration.</color>");
-                return;
-            }
-
             string targetsFile = Path.Combine(Path.GetTempPath(), $"svn_lock_{Guid.NewGuid():N}.txt");
             try
             {
                 await File.WriteAllLinesAsync(targetsFile, toLock, new UTF8Encoding(false), token).ConfigureAwait(false);
+                if (!IsSameProjectRoot(manager, expectedRoot)) return;
 
                 await RunWithTimeoutAsync(
                     ct => SvnRunner.RunAsync($"lock --targets \"{targetsFile}\"", expectedRoot, token: ct),
@@ -454,17 +475,82 @@ namespace SVN.Core
 
         // ================== DISPOSE ==================
 
+        // Block 11: SVNAutoLock.cs -> Dispose
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
 
             Interlocked.Exchange(ref _enabledFlag, 0);
             StopLoop();
+            InvalidateProtectedCache();
 
             if (svnManager != null)
                 svnManager.OnProjectChanged -= OnProjectChangedHandler;
 
             GC.SuppressFinalize(this);
+        }
+
+        private void InvalidateProtectedCache()
+        {
+            lock (_protectedCacheGate)
+            {
+                _cachedProtectedPaths = null;
+                _cachedProtectedRoot = null;
+                _protectedCacheUtc = DateTime.MinValue;
+            }
+        }
+
+        private bool IsSameProjectRoot(SVNManager manager, string expectedRoot)
+        {
+            string currentRoot = SvnRunner.ForceCleanPath(manager?.WorkingDir);
+            if (!string.Equals(expectedRoot, currentRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                LogThrottled(ref _lastErrorLogUtc,
+                    "<color=#8B0000>>[AutoLock] Project changed mid-poll — aborting this iteration.</color>");
+                return false;
+            }
+            return true;
+        }
+
+        // Block 10: SVNAutoLock.cs -> GetProtectedPathsCachedAsync
+        private async Task<HashSet<string>> GetProtectedPathsCachedAsync(string root, CancellationToken token)
+        {
+            string normRoot = NormalizeRoot(root);
+            if (string.IsNullOrEmpty(normRoot))
+                return null;
+
+            DateTime now = DateTime.UtcNow;
+            lock (_protectedCacheGate)
+            {
+                if (_cachedProtectedPaths != null &&
+                    string.Equals(_cachedProtectedRoot, normRoot, StringComparison.OrdinalIgnoreCase) &&
+                    (now - _protectedCacheUtc).TotalMilliseconds < ProtectedCacheTtlMs)
+                {
+                    return new HashSet<string>(_cachedProtectedPaths, StringComparer.OrdinalIgnoreCase);
+                }
+            }
+
+            var protectedRaw = await RunWithTimeoutAsync(
+                ct => SvnRunner.GetProtectedPathsAsync(root, ct),
+                token).ConfigureAwait(false);
+
+            if (protectedRaw == null)
+                return null;
+
+            var set = new HashSet<string>(
+                protectedRaw
+                    .Where(p => !string.IsNullOrWhiteSpace(p))
+                    .Select(p => NormalizePath(p, root)),
+                StringComparer.OrdinalIgnoreCase);
+
+            lock (_protectedCacheGate)
+            {
+                _cachedProtectedPaths = set;
+                _cachedProtectedRoot = normRoot;
+                _protectedCacheUtc = DateTime.UtcNow;
+            }
+
+            return new HashSet<string>(set, StringComparer.OrdinalIgnoreCase);
         }
     }
 }

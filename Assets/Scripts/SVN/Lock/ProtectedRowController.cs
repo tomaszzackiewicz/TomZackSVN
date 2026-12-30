@@ -170,7 +170,7 @@ public class ProtectedRowController : MonoBehaviour
             if (protectedFile && _info.LockIsMine)
                 stateLabel.text = "<color=#66FF66><b>[EDITABLE]</b></color>";
             else if (protectedFile && hasLock)
-                stateLabel.text = "<color=#FF5555><b>[FOREIGN]</b></color>";
+                stateLabel.text = "<color=#991B1B><b>[FOREIGN]</b></color>";
             else if (protectedFile)
                 stateLabel.text = "<color=#FFA500><b>[READ-ONLY]</b></color>";
             else if (pendingAdd)

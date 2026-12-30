@@ -2856,7 +2856,7 @@ namespace SVN.Core
                     trimmed.StartsWith("C ", StringComparison.Ordinal) ||
                     trimmed.IndexOf("Summary of conflicts:", StringComparison.OrdinalIgnoreCase) >= 0;
 
-                string color = hasConflict ? "#FF5555" : "#4ADE80";
+                string color = hasConflict ? "#991B1B" : "#4ADE80";
                 string timing = $" ({sw.Elapsed.TotalSeconds:F2}s{revInfo})";
                 string report =
                     $"<color=#00D0FF><b>SVN UPDATE FILE:</b></color> {EscapeForTMP(safePath)}{timing}\n" +

@@ -437,8 +437,12 @@ namespace SVN.Core
             ClearLog();
             LogClean("<b>Removing unversioned files...</b>");
 
+            int beforeCount = await CountUnversionedAsync(path, t).ConfigureAwait(false);
             int remaining = await RunCleanupRemoveUnversionedUntilDoneAsync(path, t).ConfigureAwait(false);
             t.ThrowIfCancellationRequested();
+
+            if (remaining < beforeCount && svnManager != null)
+                svnManager.DiskChangesDetected = true;
 
             if (remaining == 0)
                 LogClean("<color=green>All unversioned files removed.</color>");
@@ -594,6 +598,9 @@ namespace SVN.Core
                 }
             }, t).ConfigureAwait(false);
 
+            if (deleted > 0 && svnManager != null)
+                svnManager.DiskChangesDetected = true;
+
             if (failed == 0 && skipped == 0)
                 LogClean($"<color=green>Deleted {deleted} item(s).</color>");
             else if (failed == 0)
@@ -651,6 +658,11 @@ namespace SVN.Core
             int count = 0;
             foreach (string raw in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
+                if (raw.StartsWith("Performing status on external item", StringComparison.Ordinal) ||
+                    raw.StartsWith("Status against revision", StringComparison.Ordinal) ||
+                    raw.StartsWith("svn:", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
                 if (raw.Length >= 1 && raw[0] == '?') count++;
             }
             return count;
@@ -673,7 +685,7 @@ namespace SVN.Core
 
             await SvnRunner.RunAsync("update --force --accept theirs-full", path, true, t).ConfigureAwait(false);
 
-            LogClean("<color=#8B0000>>Hard Reset Complete.</color>");
+            LogClean("<color=#8B0000>Hard Reset Complete.</color>");
         }
 
         public async Task RepairStructureAsync(CancellationToken t)
@@ -747,6 +759,7 @@ namespace SVN.Core
         private async Task RefreshStatusSafeAsync()
         {
             if (IsInactive() || svnManager == null) return;
+            if (svnManager.IsProcessing || svnManager.IsUpdateRunning) return;
 
             try
             {

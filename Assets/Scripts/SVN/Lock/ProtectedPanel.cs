@@ -503,15 +503,17 @@ public class ProtectedPanel : MonoBehaviour
     private bool TryEnterRowAction() => Interlocked.CompareExchange(ref _rowActionInFlight, 1, 0) == 0;
     private void ExitRowAction() => Interlocked.Exchange(ref _rowActionInFlight, 0);
 
+    // Block 1: ProtectedPanel.cs -> OnRowLock
     private async Task OnRowLock(string path, string lockOwner)
     {
         if (!TryEnterRowAction()) return;
         var lockModule = svnManager?.GetModule<SVNLock>();
         if (lockModule == null) { ExitRowAction(); return; }
 
+        bool ok = false;
         try
         {
-            bool ok = await lockModule
+            ok = await lockModule
                 .LockSingleFileAsync(MakeRowPathAbsolute(path))
                 .ConfigureAwait(true);
 
@@ -525,20 +527,22 @@ public class ProtectedPanel : MonoBehaviour
         finally
         {
             ExitRowAction();
-            if (IsAlive() && isActiveAndEnabled)
-                await RefreshProtectedAsync().ConfigureAwait(true);
+            if (ok && IsAlive() && isActiveAndEnabled)
+                await RefreshProtectedAsync(ensureFreshLockCache: false).ConfigureAwait(true);
         }
     }
 
+    // Block 2: ProtectedPanel.cs -> OnRowUnlock
     private async Task OnRowUnlock(string path, string lockOwner)
     {
         if (!TryEnterRowAction()) return;
         var lockModule = svnManager?.GetModule<SVNLock>();
         if (lockModule == null) { ExitRowAction(); return; }
 
+        bool ok = false;
         try
         {
-            bool ok = await lockModule
+            ok = await lockModule
                 .UnlockSingleFileAsync(MakeRowPathAbsolute(path))
                 .ConfigureAwait(true);
 
@@ -552,11 +556,12 @@ public class ProtectedPanel : MonoBehaviour
         finally
         {
             ExitRowAction();
-            if (IsAlive() && isActiveAndEnabled)
-                await RefreshProtectedAsync().ConfigureAwait(true);
+            if (ok && IsAlive() && isActiveAndEnabled)
+                await RefreshProtectedAsync(ensureFreshLockCache: false).ConfigureAwait(true);
         }
     }
 
+    // Block 3: ProtectedPanel.cs -> OnRowUnprotect
     private async Task OnRowUnprotect(string path, string lockOwner)
     {
         if (!TryEnterRowAction()) return;
@@ -565,6 +570,7 @@ public class ProtectedPanel : MonoBehaviour
 
         string abs = MakeRowPathAbsolute(path);
         var info = FindInfoByPath(path);
+        bool completed = false;
 
         try
         {
@@ -577,6 +583,7 @@ public class ProtectedPanel : MonoBehaviour
             {
                 await protection.UnprotectFiles(new List<string> { abs }).ConfigureAwait(true);
             }
+            completed = true;
         }
         catch (Exception ex)
         {
@@ -585,20 +592,23 @@ public class ProtectedPanel : MonoBehaviour
         finally
         {
             ExitRowAction();
-            if (IsAlive() && isActiveAndEnabled)
-                await RefreshProtectedAsync().ConfigureAwait(true);
+            if (completed && IsAlive() && isActiveAndEnabled)
+                await RefreshProtectedAsync(ensureFreshLockCache: false).ConfigureAwait(true);
         }
     }
 
+    // Block 4: ProtectedPanel.cs -> OnRowRevert
     private async Task OnRowRevert(string path, string lockOwner)
     {
         if (!TryEnterRowAction()) return;
         var protection = svnManager?.GetModule<SVNFileProtection>();
         if (protection == null) { ExitRowAction(); return; }
 
+        bool completed = false;
         try
         {
             await protection.RevertProtectionChangeAsync(MakeRowPathAbsolute(path)).ConfigureAwait(true);
+            completed = true;
         }
         catch (Exception ex)
         {
@@ -607,8 +617,8 @@ public class ProtectedPanel : MonoBehaviour
         finally
         {
             ExitRowAction();
-            if (IsAlive() && isActiveAndEnabled)
-                await RefreshProtectedAsync().ConfigureAwait(true);
+            if (completed && IsAlive() && isActiveAndEnabled)
+                await RefreshProtectedAsync(ensureFreshLockCache: false).ConfigureAwait(true);
         }
     }
 

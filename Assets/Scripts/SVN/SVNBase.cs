@@ -224,23 +224,23 @@ namespace SVN.Core
 
         public void LogSuccess(string msg)
         {
-            Append(msg, "#01ff09");
+            Append(msg, SVNColors.LogSuccess);
             if (!SVNLogBridge.IsShuttingDown)
                 SVNLogBridge.LogToFile(msg, "MODULE");
         }
 
         public void LogWarning(string msg)
         {
-            Append(msg, "#FFEB3B");
+            Append(msg, SVNColors.LogWarning);
             if (!SVNLogBridge.IsShuttingDown)
                 SVNLogBridge.LogToFile(msg, "MODULE");
         }
 
-        public void LogInfo(string msg) => Append(msg, "#4FC3F7");
+        public void LogInfo(string msg) => Append(msg, SVNColors.LogInfo);
 
         public void LogErrorLocal(string msg)
         {
-            Append(msg, "#FF5555");
+            Append(msg, SVNColors.LogError);
             if (!SVNLogBridge.IsShuttingDown)
                 SVNLogBridge.LogError(msg);
         }

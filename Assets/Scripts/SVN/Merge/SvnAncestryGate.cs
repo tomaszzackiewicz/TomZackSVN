@@ -23,10 +23,10 @@ namespace SVN.Core
         const int MaxHops = 12;
 
         public static async Task<SvnAncestryReport> ValidateAsync(
-            string operationDir,
-            SvnPathSettings s,
-            string sourceRepoPath,
-            CancellationToken ct)
+    string operationDir,
+    SvnPathSettings s,
+    string sourceRepoPath,
+    CancellationToken ct)
         {
             var r = new SvnAncestryReport();
             ct.ThrowIfCancellationRequested();
@@ -49,9 +49,12 @@ namespace SVN.Core
             if (wc.IsContainerCheckout(s))
             {
                 r.Errors.Add(
-                    $"Working copy is anchored at '{wc.RelativeUrl}' (root/container), not at a branch root.\n" +
-                    $"Set 'WC anchor' to subdirectory '{s.TrunkPath}' or checkout ^/{s.TrunkRepoPath}.\n" +
-                    "This is the cause of E195012 — switching from a trunk's parent directory does not share history with the branch.");
+                    $"Operation directory is still anchored at '{wc.RelativeUrl}' (root/container), not at a branch root.\n" +
+                    $"Auto-anchor did not resolve a branch root. Check layout paths: trunk='{s.TrunkPath}', branches='{s.BranchesPath}', tags='{s.TagsPath}', " +
+                    $"and that the local '{s.TrunkPath}' directory exists and is versioned.\n" +
+                    "Switching or merging the container directory would cause E195012.");
+                r.Ok = false;
+                return r;
             }
 
             ct.ThrowIfCancellationRequested();
@@ -70,7 +73,7 @@ namespace SVN.Core
                 r.Errors.Add(
                     "No common history line (this is NOT a directory hierarchy problem).\n" +
                     $"Set source to one of: {hint}.\n" +
-                    "If the branch was created via 'svn add' instead of 'svn copy' — recreate it via svn copy.");
+                    "If the branch was created via 'svn add' instead of 'svn copy', recreate it via svn copy.");
             }
             else
             {

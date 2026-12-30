@@ -225,7 +225,7 @@ namespace SVN.Core
             if (report.Errors != null)
             {
                 foreach (string e in report.Errors)
-                    logger($"<color=#FF5555>[Ancestry]</color> {EscapeForTMP(e)}");
+                    logger($"<color=#991B1B>[Ancestry]</color> {EscapeForTMP(e)}");
             }
         }
 
@@ -249,7 +249,7 @@ namespace SVN.Core
         public static string GetCompactStatus(SvnPathSettings s)
         {
             if (s == null || string.IsNullOrWhiteSpace(s.RepoRootUrl))
-                return "<color=#FF5555>Not configured</color>";
+                return "<color=#991B1B>Not configured</color>";
 
             string root = s.RepoRootUrl.Length > 40
                 ? "..." + s.RepoRootUrl.Substring(s.RepoRootUrl.Length - 37)

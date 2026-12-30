@@ -801,6 +801,8 @@ namespace SVN.Core
         {
             if (!TryEnterProcessing()) return;
 
+            bool shouldRefreshAfterExit = false;
+
             try
             {
                 string rawMessage = svnUI?.CommitMessageInput?.text;
@@ -838,6 +840,7 @@ namespace SVN.Core
                 try
                 {
                     await WriteTextTempFileAsync(msgFile, message, token).ConfigureAwait(false);
+                    shouldRefreshAfterExit = true;
 
                     LogToConsole("<b>Initiating Commit All...</b>");
 
@@ -889,6 +892,7 @@ namespace SVN.Core
                             LogToConsole($"<color={SVNColors.Dim}>Skipped {skipped} ignored unversioned item(s).</color>");
                     }
 
+                    bool addedNewFiles = false;
                     if (unversionedPaths.Count > 0)
                     {
                         LogToConsole($"Found {unversionedPaths.Count} new file(s). Adding to SVN...");
@@ -902,6 +906,7 @@ namespace SVN.Core
                                 root,
                                 token,
                                 "[3/4] Adding to SVN").ConfigureAwait(false);
+                            addedNewFiles = true;
                             LogToConsole($"<color={SVNColors.Success}>Indexing complete.</color>");
                             SetCommitCurrentFileText($"<color={SVNColors.Success}>Indexing complete.</color>");
                         }
@@ -914,6 +919,22 @@ namespace SVN.Core
                     {
                         LogToConsole($"<color={SVNColors.Success}>No new files to add.</color>");
                     }
+
+                    var statusForGuard = addedNewFiles
+                        ? await SvnRunner.GetFullStatusDictionaryAsync(root).ConfigureAwait(false)
+                        : currentStatus;
+
+                    var candidateTargets = statusForGuard
+                        .Where(x => DisplayStatuses.Contains(x.Value.status ?? string.Empty))
+                        .Select(x => MakeRelative(root, x.Key) ?? x.Key)
+                        .Where(p => !string.IsNullOrWhiteSpace(p))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+
+                    var guardReport = await EvaluatePreCommitGuardsAsync(root, candidateTargets, token).ConfigureAwait(false);
+                    LogGuardReport("Commit All", guardReport);
+                    if (guardReport.HasHardBlockers)
+                        return;
 
                     LogToConsole("<b>[4/4]</b> Sending to server...");
                     SetCommitCurrentFileText($"<color={SVNColors.Header}><b>[4/4]</b> Sending to server...</color>");
@@ -929,16 +950,6 @@ namespace SVN.Core
                         await RunCommitProcessAsync(command, root, token).ConfigureAwait(false);
                         UpdateProgress(1.0f);
                         FinalizeSuccessfulCommit();
-
-                        SVNStatus.ClearLockCache();
-                        if (svnManager != null)
-                            svnManager.DiskChangesDetected = true;
-
-                        PostToMainThreadSafe(() =>
-                        {
-                            if (svnUI?.CommitMessageInput != null)
-                                svnUI.CommitMessageInput.text = string.Empty;
-                        });
                     }
                     catch (OperationCanceledException)
                     {
@@ -969,8 +980,11 @@ namespace SVN.Core
                     ClearCommitCts(localCts);
                     HideProgressBar();
                     TryDeleteFile(msgFile);
-                    await SafeRefreshStatusAsync().ConfigureAwait(false);
-                    await RefreshStatusBarAsync().ConfigureAwait(false);
+                    if (shouldRefreshAfterExit)
+                    {
+                        await SafeRefreshStatusAsync().ConfigureAwait(false);
+                        await RefreshStatusBarAsync().ConfigureAwait(false);
+                    }
                 }
             }
             finally
@@ -1070,6 +1084,8 @@ namespace SVN.Core
 
             if (!TryEnterProcessing()) return;
 
+            bool shouldRefreshAfterExit = false;
+
             try
             {
                 string root = NormalizeRoot(svnManager?.WorkingDir);
@@ -1144,6 +1160,7 @@ namespace SVN.Core
                 try
                 {
                     await WriteTextTempFileAsync(msgFile, message, token).ConfigureAwait(false);
+                    shouldRefreshAfterExit = true;
 
                     LogToConsole("<b>Initiating Commit Selected...</b>");
 
@@ -1324,6 +1341,11 @@ namespace SVN.Core
                         return;
                     }
 
+                    var guardReport = await EvaluatePreCommitGuardsAsync(root, actualTargets, token).ConfigureAwait(false);
+                    LogGuardReport("Commit Selected", guardReport);
+                    if (guardReport.HasHardBlockers)
+                        return;
+
                     var fileTargets = new List<string>(actualTargets.Count);
                     var dirTargets = new List<string>(actualTargets.Count);
                     foreach (var t in actualTargets)
@@ -1382,16 +1404,6 @@ namespace SVN.Core
                         await CommitTargetsLiveAsync(root, actualTargets, msgFile, token, actualTargets.Count).ConfigureAwait(false);
                         UpdateProgress(1.0f);
                         FinalizeSuccessfulCommit();
-
-                        SVNStatus.ClearLockCache();
-                        if (svnManager != null)
-                            svnManager.DiskChangesDetected = true;
-
-                        PostToMainThreadSafe(() =>
-                        {
-                            if (svnUI?.CommitMessageInput != null)
-                                svnUI.CommitMessageInput.text = string.Empty;
-                        });
                     }
                     catch (OperationCanceledException)
                     {
@@ -1422,8 +1434,11 @@ namespace SVN.Core
                     ClearCommitCts(localCts);
                     HideProgressBar();
                     TryDeleteFile(msgFile);
-                    await SafeRefreshStatusAsync().ConfigureAwait(false);
-                    await RefreshStatusBarAsync().ConfigureAwait(false);
+                    if (shouldRefreshAfterExit)
+                    {
+                        await SafeRefreshStatusAsync().ConfigureAwait(false);
+                        await RefreshStatusBarAsync().ConfigureAwait(false);
+                    }
                 }
             }
             finally
@@ -2362,5 +2377,161 @@ namespace SVN.Core
         }
 
         #endregion
+
+        private void LogGuardReport(string operationName, PreCommitGuardReport report)
+        {
+            if (report == null) return;
+
+            if (report.HasHardBlockers)
+            {
+                var sb = new StringBuilder(report.HardBlockers.Count * 64 + 256);
+                sb.AppendLine($"<color={SVNColors.Error}><b>=========================================</b></color>");
+                sb.AppendLine($"<color={SVNColors.Error}><b>  {operationName.ToUpperInvariant()} BLOCKED ({report.HardBlockers.Count} BLOCKER(S))</b></color>");
+                sb.AppendLine($"<color={SVNColors.Error}><b>=========================================</b></color>");
+                foreach (var b in report.HardBlockers.Take(25))
+                    sb.AppendLine($"  <color={SVNColors.Error}>- {b}</color>");
+                if (report.HardBlockers.Count > 25)
+                    sb.AppendLine($"  <color={SVNColors.Dim}>... and {report.HardBlockers.Count - 25} more</color>");
+                sb.AppendLine($"<color={SVNColors.Error}><b>=========================================</b></color>");
+                LogToConsole(sb.ToString());
+            }
+
+            if (report.Warnings.Count > 0)
+            {
+                var sb = new StringBuilder(report.Warnings.Count * 64 + 128);
+                sb.AppendLine($"<color={SVNColors.Warning}><b>[Pre-Commit Guard] {report.Warnings.Count} warning(s):</b></color>");
+                foreach (var w in report.Warnings.Take(20))
+                    sb.AppendLine($"  <color={SVNColors.Warning}>- {w}</color>");
+                if (report.Warnings.Count > 20)
+                    sb.AppendLine($"  <color={SVNColors.Dim}>... and {report.Warnings.Count - 20} more</color>");
+                LogToConsole(sb.ToString());
+            }
+        }
+
+        private async Task<PreCommitGuardReport> EvaluatePreCommitGuardsAsync(
+    string root,
+    IEnumerable<string> targetRelPaths,
+    CancellationToken token)
+        {
+            var report = new PreCommitGuardReport();
+            var targets = (targetRelPaths ?? Array.Empty<string>())
+                .Select(p => NormalizeRelativeTarget(Path.IsPathRooted(p) ? MakeRelative(root, p) : p))
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (targets.Count == 0)
+                return report;
+
+            var statusDict = svnManager?.CurrentStatusDict;
+            var normalizedStatus = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (statusDict != null)
+            {
+                foreach (var kv in statusDict)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (string.IsNullOrWhiteSpace(kv.Key)) continue;
+                    string relKey = NormalizeRelativeTarget(Path.IsPathRooted(kv.Key) ? MakeRelative(root, kv.Key) : kv.Key);
+                    if (string.IsNullOrWhiteSpace(relKey)) continue;
+
+                    string existing = normalizedStatus.TryGetValue(relKey, out var prev) ? prev : string.Empty;
+                    string current = kv.Value.status ?? string.Empty;
+                    normalizedStatus[relKey] = existing + current;
+                }
+
+                foreach (var t in targets)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!normalizedStatus.TryGetValue(t, out var st)) continue;
+                    if (st.IndexOf('C') >= 0)
+                        report.HardBlockers.Add($"[C] Conflict: {t}");
+                    else if (st.IndexOf('~') >= 0)
+                        report.HardBlockers.Add($"[~] Obstructed: {t}");
+                }
+            }
+
+            string me = (svnManager?.CurrentUserName ?? string.Empty).Trim();
+            var lockCache = svnManager?.LockCache;
+            var locks = lockCache?.Locks;
+            var lockModule = svnManager?.GetModule<SVNLock>();
+
+            if ((locks == null || lockCache?.IsValid() != true) && lockModule != null)
+            {
+                try
+                {
+                    using var guardCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    guardCts.CancelAfter(TimeSpan.FromSeconds(10));
+                    var res = await lockModule.RefreshLockCacheAsync(force: false, token: guardCts.Token).ConfigureAwait(false);
+                    if (res.Succeeded)
+                        locks = svnManager?.LockCache?.Locks;
+                    else
+                        report.Warnings.Add("Could not verify server locks (cache stale/offline).");
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    report.Warnings.Add("Lock check timed out — proceeding with caution.");
+                }
+            }
+
+            var normalizedLocks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (locks != null)
+            {
+                foreach (var kv in locks)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Key)) continue;
+                    string relKey = NormalizeRelativeTarget(Path.IsPathRooted(kv.Key) ? MakeRelative(root, kv.Key) : kv.Key);
+                    if (string.IsNullOrWhiteSpace(relKey)) continue;
+                    string owner = (kv.Value?.Owner ?? string.Empty).Trim();
+                    if (!string.IsNullOrEmpty(owner))
+                        normalizedLocks[relKey] = owner;
+                }
+            }
+
+            HashSet<string> protectedSet = null;
+            if (svnManager?.GetModule<SVNFileProtection>() != null)
+            {
+                try
+                {
+                    var rawProt = await SvnRunner.GetProtectedPathsAsync(root, token).ConfigureAwait(false);
+                    if (rawProt != null)
+                    {
+                        protectedSet = new HashSet<string>(
+                            rawProt
+                                .Select(p => NormalizeRelativeTarget(Path.IsPathRooted(p) ? MakeRelative(root, p) : p))
+                                .Where(p => !string.IsNullOrWhiteSpace(p)),
+                            StringComparer.OrdinalIgnoreCase);
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { }
+            }
+
+            foreach (var t in targets)
+            {
+                token.ThrowIfCancellationRequested();
+
+                normalizedLocks.TryGetValue(t, out var owner);
+                owner = (owner ?? string.Empty).Trim();
+
+                bool hasOwner = !string.IsNullOrEmpty(owner);
+                bool isMine = hasOwner && !string.IsNullOrEmpty(me) &&
+                              owner.Equals(me, StringComparison.OrdinalIgnoreCase);
+
+                if (hasOwner && !isMine)
+                    report.HardBlockers.Add($"[LOCKED BY {owner}] {t}");
+                else if (protectedSet != null && protectedSet.Contains(t) && !isMine)
+                    report.Warnings.Add($"[needs-lock without your lock] {t}");
+            }
+
+            return report;
+        }
+
+        private sealed class PreCommitGuardReport
+        {
+            public readonly List<string> HardBlockers = new();
+            public readonly List<string> Warnings = new();
+            public bool HasHardBlockers => HardBlockers.Count > 0;
+        }
+
     }
 }

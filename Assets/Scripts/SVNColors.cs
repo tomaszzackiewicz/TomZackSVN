@@ -1,82 +1,172 @@
+
 using System;
 using UnityEngine;
 
 namespace SVN.Core
 {
     /// <summary>
-    /// JEDYNE źródło prawdy dla kolorów statusów SVN w całym projekcie.
-    ///
-    /// Dim (#4A5A6E) — ciemny slate blue: wyraźny niebieski odcień, czytelny
-    /// na neutralnym szarym tle, spójny z paletą (DirHex też jest granatowy).
+    /// Single source of truth for all SVN project colors.
     /// </summary>
     public static class SVNColors
     {
         // =====================================================================
-        //  STATUSY SVN — hex stringi (do rich text w TMP)
+        // SVN STATUS COLORS — HEX
         // =====================================================================
-        public const string StatusModified = "#FFD700";      // M  — złoty
-        public const string StatusAdded = "#5CE65C";         // A  — jasny zieleń
-        public const string StatusDeleted = "#FF4444";       // D  — czerwony
-        public const string StatusMissing = "#FF4444";       // !  — czerwony (spójnie z D)
-        public const string StatusConflict = "#FF1493";      // C  — DeepPink
-        public const string StatusUnversioned = "#1E90FF";   // ?  — Dodger Blue
-        public const string StatusIgnored = "#808080";       // I  — szary
-        public const string StatusReplaced = "#FFA500";      // R  — pomarańczowy
-        public const string StatusObstructed = "#FF8800";    // ~  — ciemny pomarańcz
-        public const string StatusLockedByMe = "#00FF00";    // K
-        public const string StatusLockedByOther = "#FF4444"; // O
+
+        public const string StatusModified = "#FFD700";
+        public const string StatusAdded = "#5CE65C";
+        public const string StatusDeleted = "#FF4444";
+        public const string StatusMissing = "#FF4444";
+        public const string StatusConflict = "#FF1493";
+        public const string StatusUnversioned = "#1E90FF";
+        public const string StatusIgnored = "#808080";
+        public const string StatusReplaced = "#FFA500";
+        public const string StatusObstructed = "#FF8800";
+        public const string StatusLockedByMe = "#00FF00";
+        public const string StatusLockedByOther = "#FF4444";
         public const string StatusDefault = "#FFFFFF";
 
         // =====================================================================
-        //  KOLORY UI
+        // GENERAL UI COLORS
         // =====================================================================
-        public const string Header = "#4FC3F7";          // etykiety "User:", "Branch:"
+
+        public const string Header = "#000080";
         public const string Success = "#66FF66";
         public const string Warning = "#FFAA00";
-        public const string Error = "#FF5555";
+        public const string Error = "#991B1B";
         public const string Info = "#E6E6E6";
-        public const string Dim = "#4A5A6E";             // ciemny slate blue
+        public const string Dim = "#4A5A6E";
         public const string Accent = "#FFD700";
-        public const string Metadata = "#A8C8E8";
+        public const string Metadata = "#1F3B5B";
 
         // =====================================================================
-        //  STATUSY — Unity Color
+        // LOG COLORS — CONSOLE
         // =====================================================================
-        public static readonly Color StatusModifiedColor = new Color(1f, 0.843f, 0f, 1f);
-        public static readonly Color StatusAddedColor = new Color(0.361f, 0.902f, 0.361f, 1f);
-        public static readonly Color StatusDeletedColor = new Color(1f, 0.267f, 0.267f, 1f);
-        public static readonly Color StatusMissingColor = StatusDeletedColor;
-        public static readonly Color StatusConflictColor = new Color(1f, 0.0784f, 0.5765f, 1f);   // #FF1493
-        public static readonly Color StatusUnversionedColor = new Color(0.118f, 0.565f, 1f, 1f);
-        public static readonly Color StatusIgnoredColor = new Color(0.502f, 0.502f, 0.502f, 1f);     // #808080
-        public static readonly Color StatusReplacedColor = new Color(1f, 0.65f, 0f, 1f);
-        public static readonly Color StatusObstructedColor = new Color(1f, 0.533f, 0f, 1f);        // #FF8800
-        public static readonly Color StatusLockedByMeColor = Color.green;
-        public static readonly Color StatusLockedByOtherColor = StatusDeletedColor;
-        public static readonly Color StatusDefaultColor = Color.white;
+
+        public const string LogInfo = "#1F3B5B";
+        public const string LogSuccess = "#01FF09";
+        public const string LogWarning = "#FFEB3B";
+        public const string LogError = "#991B1B";
+        public const string LogAlert = "#FF5555";
 
         // =====================================================================
-        //  TŁO WIERSZY
+        // SVN STATUS BAR COLORS
         // =====================================================================
-        public static readonly Color RowBgModified = new Color(1f, 0.85f, 0f, 0.08f);
-        public static readonly Color RowBgAdded = new Color(0.361f, 0.902f, 0.361f, 0.08f);
-        public static readonly Color RowBgUnversioned = new Color(0.118f, 0.565f, 1f, 0.08f);
-        public static readonly Color RowBgDeleted = new Color(1f, 0.2f, 0.2f, 0.08f);
-        public static readonly Color RowBgConflict = new Color(1f, 0.0784f, 0.5765f, 0.10f);
-        public static readonly Color RowBgIgnored = new Color(0.3f, 0.3f, 0.3f, 0.05f);
-        public static readonly Color RowBgDefault = new Color(0f, 0f, 0f, 0f);
+
+        public const string BarNormal = "#4CA74C";
+        public const string BarRefreshing = "#4FC3F7";
+        public const string BarUpdating = "#FFD700";
+        public const string BarInterrupted = "#FF8C00";
+        public const string BarOutdated = "#FF5555";
+        public const string BarBroken = "#000000";
+        public const string BarProject = "#FFA500";
+        public const string BarHeader = "#4FC3F7";
 
         // =====================================================================
-        //  NAZWY PLIKÓW / FOLDERÓW
+        // DIFF COLORS
         // =====================================================================
-        public static readonly Color DirNameColor = new Color(0f, 0f, 0.502f, 1f); // #000080
-        public static readonly Color FileNameColor = new Color(0f, 0f, 1f, 1f);    // #0000FF
+
+        public const string DiffAdded = "#55FF55";
+        public const string DiffModified = "#FFFF55";
+        public const string DiffDeleted = "#FF9900";
+
+        // =====================================================================
+        // STATUS COLORS — UNITY COLOR
+        // Generated directly from HEX definitions.
+        // =====================================================================
+
+        public static readonly Color StatusModifiedColor =
+            ParseColor(StatusModified, Color.white);
+
+        public static readonly Color StatusAddedColor =
+            ParseColor(StatusAdded, Color.white);
+
+        public static readonly Color StatusDeletedColor =
+            ParseColor(StatusDeleted, Color.white);
+
+        public static readonly Color StatusMissingColor =
+            StatusDeletedColor;
+
+        public static readonly Color StatusConflictColor =
+            ParseColor(StatusConflict, Color.white);
+
+        public static readonly Color StatusUnversionedColor =
+            ParseColor(StatusUnversioned, Color.white);
+
+        public static readonly Color StatusIgnoredColor =
+            ParseColor(StatusIgnored, Color.white);
+
+        public static readonly Color StatusReplacedColor =
+            ParseColor(StatusReplaced, Color.white);
+
+        public static readonly Color StatusObstructedColor =
+            ParseColor(StatusObstructed, Color.white);
+
+        public static readonly Color StatusLockedByMeColor =
+            ParseColor(StatusLockedByMe, Color.white);
+
+        public static readonly Color StatusLockedByOtherColor =
+            StatusDeletedColor;
+
+        public static readonly Color StatusDefaultColor =
+            ParseColor(StatusDefault, Color.white);
+
+        // =====================================================================
+        // ROW BACKGROUND COLORS
+        // =====================================================================
+
+        public static readonly Color RowBgModified =
+            new Color(1f, 0.85f, 0f, 0.08f);
+
+        public static readonly Color RowBgAdded =
+            new Color(0.361f, 0.902f, 0.361f, 0.08f);
+
+        public static readonly Color RowBgUnversioned =
+            new Color(0.118f, 0.565f, 1f, 0.08f);
+
+        public static readonly Color RowBgDeleted =
+            new Color(1f, 0.2f, 0.2f, 0.08f);
+
+        public static readonly Color RowBgConflict =
+            new Color(1f, 0.0784f, 0.5765f, 0.10f);
+
+        public static readonly Color RowBgIgnored =
+            new Color(0.3f, 0.3f, 0.3f, 0.05f);
+
+        public static readonly Color RowBgDefault =
+            new Color(0f, 0f, 0f, 0f);
+
+        // =====================================================================
+        // FILE AND DIRECTORY COLORS
+        // =====================================================================
+
         public const string DirHex = "#000080";
         public const string FileHex = "#0000FF";
 
+        public static readonly Color DirNameColor =
+            ParseColor(DirHex, Color.white);
+
+        public static readonly Color FileNameColor =
+            ParseColor(FileHex, Color.white);
+
         // =====================================================================
-        //  HELPERY
+        // HELPERS
         // =====================================================================
+
+        private static Color ParseColor(string hex, Color fallback)
+        {
+            if (string.IsNullOrWhiteSpace(hex))
+                return fallback;
+
+            string normalized = hex.Trim();
+
+            if (!normalized.StartsWith("#", StringComparison.Ordinal))
+                normalized = "#" + normalized;
+
+            return ColorUtility.TryParseHtmlString(normalized, out Color color)
+                ? color
+                : fallback;
+        }
 
         public static string GetStatusHex(string status)
         {
@@ -123,11 +213,16 @@ namespace SVN.Core
                 case "M": return RowBgModified;
                 case "A": return RowBgAdded;
                 case "?": return RowBgUnversioned;
+
                 case "D":
-                case "!": return RowBgDeleted;
+                case "!":
+                    return RowBgDeleted;
+
                 case "C": return RowBgConflict;
                 case "I": return RowBgIgnored;
-                default: return RowBgDefault;
+
+                default:
+                    return RowBgDefault;
             }
         }
 
@@ -135,16 +230,41 @@ namespace SVN.Core
         {
             switch (NormalizeCode(status))
             {
-                case "M": return $"<color={StatusModified}><b>[M]</b></color>";
-                case "A": return $"<color={StatusAdded}><b>[A]</b></color>";
-                case "I": return $"<color={StatusIgnored}>[I]</color>";
-                case "?": return $"<color={StatusUnversioned}><b>[?]</b></color>";
-                case "C": return $"<color={StatusConflict}><b>[C]</b></color>";
-                case "!": return $"<color={StatusMissing}><b>[!]</b></color>";
-                case "D": return $"<color={StatusDeleted}><b>[D]</b></color>";
-                case "R": return $"<color={StatusReplaced}><b>[R]</b></color>";
-                case "~": return $"<color={StatusObstructed}><b>[~]</b></color>";
-                default: return $"<color={Dim}>[ ]</color>";
+                case "M":
+                    return $"<color={StatusModified}><b>[M]</b></color>";
+
+                case "A":
+                    return $"<color={StatusAdded}><b>[A]</b></color>";
+
+                case "I":
+                    return $"<color={StatusIgnored}>[I]</color>";
+
+                case "?":
+                    return $"<color={StatusUnversioned}><b>[?]</b></color>";
+
+                case "C":
+                    return $"<color={StatusConflict}><b>[C]</b></color>";
+
+                case "!":
+                    return $"<color={StatusMissing}><b>[!]</b></color>";
+
+                case "D":
+                    return $"<color={StatusDeleted}><b>[D]</b></color>";
+
+                case "R":
+                    return $"<color={StatusReplaced}><b>[R]</b></color>";
+
+                case "~":
+                    return $"<color={StatusObstructed}><b>[~]</b></color>";
+
+                case "K":
+                    return $"<color={StatusLockedByMe}><b>[K]</b></color>";
+
+                case "O":
+                    return $"<color={StatusLockedByOther}><b>[O]</b></color>";
+
+                default:
+                    return $"<color={Dim}>[ ]</color>";
             }
         }
 
@@ -154,10 +274,18 @@ namespace SVN.Core
                 return StatusDefault;
 
             string trimmed = action.Trim();
-            if (trimmed.Equals("Sending", StringComparison.OrdinalIgnoreCase)) return StatusModified;
-            if (trimmed.Equals("Adding", StringComparison.OrdinalIgnoreCase)) return StatusAdded;
-            if (trimmed.Equals("Deleting", StringComparison.OrdinalIgnoreCase)) return StatusDeleted;
-            if (trimmed.Equals("Replacing", StringComparison.OrdinalIgnoreCase)) return StatusReplaced;
+
+            if (trimmed.Equals("Sending", StringComparison.OrdinalIgnoreCase))
+                return StatusModified;
+
+            if (trimmed.Equals("Adding", StringComparison.OrdinalIgnoreCase))
+                return StatusAdded;
+
+            if (trimmed.Equals("Deleting", StringComparison.OrdinalIgnoreCase))
+                return StatusDeleted;
+
+            if (trimmed.Equals("Replacing", StringComparison.OrdinalIgnoreCase))
+                return StatusReplaced;
 
             return GetStatusHex(trimmed);
         }
@@ -173,10 +301,12 @@ namespace SVN.Core
         public static bool TryParseHexColor(string hex, out Color color)
         {
             color = StatusDefaultColor;
+
             if (string.IsNullOrWhiteSpace(hex))
                 return false;
 
             string normalized = hex.Trim();
+
             if (!normalized.StartsWith("#", StringComparison.Ordinal))
                 normalized = "#" + normalized;
 

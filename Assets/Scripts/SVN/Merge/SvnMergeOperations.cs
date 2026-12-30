@@ -44,12 +44,36 @@ namespace SVN.Core
             }
         }
 
+        private static async Task<string> ResolveOpDirAsync(SVNMerge merge, CancellationToken token)
+        {
+            if (merge?.SVNManager == null)
+                return null;
+
+            try
+            {
+                return await SvnPathSettings.Load()
+                    .ResolveOperationDirAsync(merge.SVNManager.WorkingDir, token)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                merge.LogWarning($"[Paths] Anchor auto-repair failed ({ex.Message}); falling back to WorkingDir.");
+                return ResolveOpDir(merge);
+            }
+        }
+
         private static async Task<MergeContext> ResolveContextAsync(
-            SVNMerge merge,
-            CancellationToken token)
+    SVNMerge merge,
+    CancellationToken token)
         {
             SvnPathSettings paths = SvnPathSettings.Load();
-            string opDir = paths.GetOperationDir(merge.SVNManager.WorkingDir);
+            string workingDir = merge.SVNManager.WorkingDir;
+
+            string opDir = await ResolveOpDirAsync(merge, token).ConfigureAwait(false);
 
             SvnWcInfo wc;
 
@@ -64,14 +88,13 @@ namespace SVN.Core
             catch (Exception ex)
             {
                 throw new SvnPathException(
-                    $"Failed to read 'svn info' in '{opDir}': {ex.Message}\n" +
-                    "Check Settings > Path Settings > WC anchor.");
+                    $"Failed to read 'svn info' in '{opDir}': {ex.Message}");
             }
 
-            string repoRoot =
-                !paths.AutoDetectRepoRoot && !string.IsNullOrWhiteSpace(paths.RepoRootUrl)
-                    ? paths.RepoRootUrl.Trim().TrimEnd('/')
-                    : (wc.RepoRoot ?? string.Empty).Trim().TrimEnd('/');
+            // Working copy is the source of truth for repository root.
+            string repoRoot = !string.IsNullOrWhiteSpace(wc.RepoRoot)
+                ? wc.RepoRoot.Trim().TrimEnd('/')
+                : (paths.RepoRootUrl ?? string.Empty).Trim().TrimEnd('/');
 
             if (string.IsNullOrWhiteSpace(repoRoot))
             {
@@ -80,10 +103,10 @@ namespace SVN.Core
             }
 
             if (string.IsNullOrWhiteSpace(repoRoot))
-                throw new SvnPathException("Repository root is unknown. Set it in Settings > Path Settings (or click Detect).");
+                throw new SvnPathException("Repository root is unknown.");
 
             if (string.IsNullOrWhiteSpace(wc.Url))
-                throw new SvnPathException("Failed to determine working copy URL (does the anchor point outside the WC?).");
+                throw new SvnPathException("Failed to determine working copy URL.");
 
             paths.RepoRootUrl = repoRoot;
 

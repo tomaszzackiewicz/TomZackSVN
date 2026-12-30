@@ -309,7 +309,7 @@ namespace SVN.Core
                 var allLocks = await GetDetailedLocks(root, token).ConfigureAwait(false);
                 if (allLocks == null)
                 {
-                    LogToLockPanel("<color=#FF5555>[Unlock] svn status -u failed — cannot identify your locks. Aborted.</color>");
+                    LogToLockPanel("<color=#991B1B>[Unlock] svn status -u failed — cannot identify your locks. Aborted.</color>");
                     return;
                 }
 
@@ -381,7 +381,7 @@ namespace SVN.Core
                             }
                             catch (Exception ex)
                             {
-                                LogToLockPanel($"<color=#FF5555>[Unlock]</color> {SanitizeForLog(Path.GetFileName(path))} — {SanitizeForLog(ex.Message)}");
+                                LogToLockPanel($"<color=#991B1B>[Unlock]</color> {SanitizeForLog(Path.GetFileName(path))} — {SanitizeForLog(ex.Message)}");
                                 failedCount++;
                             }
                         }
@@ -395,7 +395,7 @@ namespace SVN.Core
                 LogToLockPanel(
                     $"<color=green>Released {successCount} lock(s).</color>" +
                     (foreignCount > 0 ? $" <color=#8B0000>({foreignCount} taken by others, skipped)</color>" : "") +
-                    (failedCount > 0 ? $" <color=#FF5555>({failedCount} failed)</color>" : ""));
+                    (failedCount > 0 ? $" <color=#991B1B>({failedCount} failed)</color>" : ""));
 
                 if (svnManager != null)
                 {
@@ -456,7 +456,7 @@ namespace SVN.Core
             var locks = await GetDetailedLocks(root, token).ConfigureAwait(false);
             if (locks == null)
             {
-                LogToLockPanel("<color=#FF5555>[Locks] svn status -u failed — cannot fetch server locks.</color>");
+                LogToLockPanel("<color=#991B1B>[Locks] svn status -u failed — cannot fetch server locks.</color>");
                 return;
             }
 
@@ -759,10 +759,6 @@ namespace SVN.Core
             }
         }
 
-        // =====================================================================
-        // REFRESH LOCK CACHE
-        // =====================================================================
-
         public async Task<LockRefreshResult> RefreshLockCacheAsync(
             bool force = false,
             CancellationToken token = default,
@@ -776,7 +772,7 @@ namespace SVN.Core
 
             if (preloadedLocks != null)
             {
-                return await Task.Run(() => ApplyPreloadedLocks(preloadedLocks)).ConfigureAwait(false);
+                return await Task.Run(() => ApplyPreloadedLocks(preloadedLocks), token).ConfigureAwait(false);
             }
 
             Task<LockRefreshResult> workTask;
@@ -792,7 +788,7 @@ namespace SVN.Core
                 }
                 else
                 {
-                    workTask = Task.Run(() => DoRefreshAsync());
+                    workTask = Task.Run(() => DoRefreshAsync(token), token);
                     _activeRefreshTask = workTask;
                 }
             }
@@ -820,12 +816,13 @@ namespace SVN.Core
             return LockRefreshResult.Ok(newLocks.Count);
         }
 
-        private async Task<LockRefreshResult> DoRefreshAsync()
+        // Block 6: SVNLock.cs -> DoRefreshAsync
+        private async Task<LockRefreshResult> DoRefreshAsync(CancellationToken token)
         {
-            var token = CancellationToken.None;
-
             try
             {
+                token.ThrowIfCancellationRequested();
+
                 string root = SvnRunner.ForceCleanPath(svnManager?.WorkingDir);
                 if (string.IsNullOrWhiteSpace(root))
                     return LockRefreshResult.Fail("no working directory");
@@ -951,7 +948,7 @@ namespace SVN.Core
             string scopeRel = NormalizeScopeFolder(scopeFolder, root, out string scopeError);
             if (scopeError != null)
             {
-                LogToLockPanel($"<color=#FF5555>[Lock] {SanitizeForLog(scopeError)}</color>");
+                LogToLockPanel($"<color=#991B1B>[Lock] {SanitizeForLog(scopeError)}</color>");
                 return;
             }
 
@@ -1002,13 +999,13 @@ namespace SVN.Core
                 }
                 catch (TimeoutException)
                 {
-                    LogToLockPanel("<color=#FF5555>[Lock] Protection snapshot timed out after 30s.</color>");
+                    LogToLockPanel("<color=#991B1B>[Lock] Protection snapshot timed out after 30s.</color>");
                     return;
                 }
 
                 if (snapshot == null)
                 {
-                    LogToLockPanel("<color=#FF5555>[Lock] Protection snapshot is NULL.</color>");
+                    LogToLockPanel("<color=#991B1B>[Lock] Protection snapshot is NULL.</color>");
                     return;
                 }
 
@@ -1119,7 +1116,7 @@ namespace SVN.Core
                             }
                             catch (OperationCanceledException)
                             {
-                                LogToLockPanel($"<color=#FF5555>[Lock] TIMEOUT:</color> {SanitizeForLog(Path.GetFileName(file))}");
+                                LogToLockPanel($"<color=#991B1B>[Lock] TIMEOUT:</color> {SanitizeForLog(Path.GetFileName(file))}");
                             }
                             catch (Exception ex)
                             {
@@ -1190,11 +1187,11 @@ namespace SVN.Core
             }
             catch (OperationCanceledException)
             {
-                LogToLockPanel("<color=#FF5555>[Lock] Operation cancelled.</color>");
+                LogToLockPanel("<color=#991B1B>[Lock] Operation cancelled.</color>");
             }
             catch (Exception ex)
             {
-                LogToLockPanel($"<color=#FF5555>[Lock protected error]</color> {SanitizeForLog(ex.Message)}");
+                LogToLockPanel($"<color=#991B1B>[Lock protected error]</color> {SanitizeForLog(ex.Message)}");
             }
             finally
             {
@@ -1516,7 +1513,7 @@ namespace SVN.Core
                     {
                         SVNStatus.ClearLockCache();
                         LogToLockPanel(
-                            $"<color=#FF5555>[Steal] Unlock failed:</color> {SanitizeForLog(Path.GetFileName(absolutePath))} — {SanitizeForLog(ex.Message)}");
+                            $"<color=#991B1B>[Steal] Unlock failed:</color> {SanitizeForLog(Path.GetFileName(absolutePath))} — {SanitizeForLog(ex.Message)}");
                         return false;
                     }
                 }
@@ -1539,7 +1536,7 @@ namespace SVN.Core
                         PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
 
                         LogToLockPanel(
-                            $"<color=#FF5555>[Steal] UNLOCK succeeded but LOCK failed:</color> {SanitizeForLog(Path.GetFileName(absolutePath))} — {SanitizeForLog(ex.Message)}\n" +
+                            $"<color=#991B1B>[Steal] UNLOCK succeeded but LOCK failed:</color> {SanitizeForLog(Path.GetFileName(absolutePath))} — {SanitizeForLog(ex.Message)}\n" +
                             "<color=#FFAA00>File is now UNPROTECTED. Retry the steal, or lock manually.</color>");
                         return false;
                     }
@@ -1607,12 +1604,27 @@ namespace SVN.Core
         private static string ExtractLockOwnerFromError(string errorMsg)
         {
             if (string.IsNullOrEmpty(errorMsg)) return null;
-            int idx = errorMsg.IndexOf("locked by user '", StringComparison.OrdinalIgnoreCase);
-            if (idx < 0) return null;
-            int start = idx + "locked by user '".Length;
-            int end = errorMsg.IndexOf('\'', start);
-            if (end < 0) return null;
-            return errorMsg.Substring(start, end - start);
+
+            string[] markers =
+            {
+                "locked by user '",
+                "locked by '",
+                "zablokowany przez użytkownika '",
+                "zablokowany przez '"
+            };
+
+            foreach (string marker in markers)
+            {
+                int idx = errorMsg.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) continue;
+
+                int start = idx + marker.Length;
+                int end = errorMsg.IndexOf('\'', start);
+                if (end > start)
+                    return errorMsg.Substring(start, end - start).Trim();
+            }
+
+            return null;
         }
 
         // =====================================================================

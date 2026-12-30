@@ -485,15 +485,11 @@ namespace SVN.Core
             return c == ' ';
         }
 
-        // ===================================================================
-        //  PROTECT (wybrane pliki)
-        // ===================================================================
-
         public async Task ProtectFiles(List<string> paths, CancellationToken token = default)
         {
             if (paths == null || paths.Count == 0) { LogToLockPanel("<color=#FFA500>[Protect] No files selected.</color>"); return; }
             string root = svnManager?.WorkingDir;
-            if (string.IsNullOrWhiteSpace(root)) { LogToLockPanel("<color=#FF5555>[Protect] No working directory.</color>"); return; }
+            if (string.IsNullOrWhiteSpace(root)) { LogToLockPanel("<color=#991B1B>[Protect] No working directory.</color>"); return; }
             if (!TryEnterProcessing()) return;
 
             LogToLockPanel($"<b><color=#1E90FF>[Protect]</color></b> Processing {paths.Count} item(s)...", append: false);
@@ -524,7 +520,7 @@ namespace SVN.Core
                     if (!File.Exists(clean)) { LogToLockPanel($"<color=#FFA500>Skipped (not on disk): {EscapeForTMP(clean)}</color>"); failed++; continue; }
 
                     string rel = MakeRelativePath(root, clean);
-                    if (string.IsNullOrWhiteSpace(rel)) { LogToLockPanel($"<color=#FF5555>Skipped (outside WC): {EscapeForTMP(clean)}</color>"); failed++; continue; }
+                    if (string.IsNullOrWhiteSpace(rel)) { LogToLockPanel($"<color=#991B1B>Skipped (outside WC): {EscapeForTMP(clean)}</color>"); failed++; continue; }
 
                     bool wasAdded = false, ok = false, addSucceeded = false;
 
@@ -558,7 +554,7 @@ namespace SVN.Core
                                 {
                                     if (addSucceeded)
                                     { try { await SvnRunner.RunAsync($"revert {QuoteArg(clean)}", root).ConfigureAwait(false); } catch { } }
-                                    LogToLockPanel($"<color=#FF5555>Failed (could not add): {EscapeForTMP(clean)}</color>\n<color=#FFFFFF>SVN: {EscapeForTMP(msg2)}</color>");
+                                    LogToLockPanel($"<color=#991B1B>Failed (could not add): {EscapeForTMP(clean)}</color>\n<color=#FFFFFF>SVN: {EscapeForTMP(msg2)}</color>");
                                     failed++;
                                 }
                             }
@@ -566,7 +562,7 @@ namespace SVN.Core
                         else if (ClassifyPropError(msg, isPropdel: false) == PropFailKind.DirectoryNode)
                         { LogMismatch(clean, msg); mismatchCount++; }
                         else
-                        { LogToLockPanel($"<color=#FF5555>Failed: {EscapeForTMP(clean)}</color>\n<color=#FFFFFF>SVN: {EscapeForTMP(msg)}</color>"); failed++; }
+                        { LogToLockPanel($"<color=#991B1B>Failed: {EscapeForTMP(clean)}</color>\n<color=#FFFFFF>SVN: {EscapeForTMP(msg)}</color>"); failed++; }
                     }
 
                     if (ok)
@@ -582,11 +578,11 @@ namespace SVN.Core
 
                 if (protectedFiles.Count == 0)
                 {
-                    var s = new StringBuilder("<color=#FF5555>[Protect] Nothing protected.</color>");
-                    if (mismatchCount > 0) s.Append($"\n<color=#FF5555>{mismatchCount} out of sync.</color>");
-                    if (plumbingCount > 0) s.Append($"\n<color=#FF5555>{plumbingCount} wrong-path.</color>");
+                    var s = new StringBuilder("<color=#991B1B>[Protect] Nothing protected.</color>");
+                    if (mismatchCount > 0) s.Append($"\n<color=#991B1B>{mismatchCount} out of sync.</color>");
+                    if (plumbingCount > 0) s.Append($"\n<color=#991B1B>{plumbingCount} wrong-path.</color>");
                     if (skippedDirs > 0) s.Append($"\n<color=#FFA500>{skippedDirs} folders skipped.</color>");
-                    if (failed > 0) s.Append($"\n<color=#FF5555>{failed} failed.</color>");
+                    if (failed > 0) s.Append($"\n<color=#991B1B>{failed} failed.</color>");
                     LogToLockPanel(s.ToString());
                     return;
                 }
@@ -647,7 +643,7 @@ namespace SVN.Core
                     catch (Exception cex)
                     {
                         commitOk = false;
-                        LogToLockPanel($"<color=#FF5555>Commit FAILED: {EscapeForTMP(cex.Message)}</color>\n<color=#FFA500>→ PENDING ADD locally.</color>");
+                        LogToLockPanel($"<color=#991B1B>Commit FAILED: {EscapeForTMP(cex.Message)}</color>\n<color=#FFA500>→ PENDING ADD locally.</color>");
                     }
                 }
 
@@ -657,7 +653,8 @@ namespace SVN.Core
                 else summary.Append("<color=#FFA500>Nothing committed.</color>");
                 if (addedCount > 0) summary.Append($"\n<color=#FFFFFF>{addedCount} new files added.</color>");
                 if (contentModified.Count > 0) summary.Append($"\n<color=#FFA500>{contentModified.Count} saved locally (WIP).</color>");
-                if (skippedNoStatus.Count > 0) summary.Append($"\n<color=#FFA500>{skippedNoStatus.Count} status unavailable.</color>");
+                if (skippedNoStatus.Count > 0) summary.Append($"\n<color=#FFA500>{skippedNoStatus.Count} status unavailable (saved locally).</color>");
+                if (!lockCacheReliable) summary.Append("\n<color=#FFA500>Lock ownership unverified during protect.</color>");
                 if (foreignLocked.Count > 0)
                 {
                     summary.Append($"\n<color=#8B0000>{foreignLocked.Count} NOT committed (foreign lock):</color>");
@@ -675,13 +672,9 @@ namespace SVN.Core
                 }
             }
             catch (OperationCanceledException) { LogToLockPanel("<color=#FFA500>[Protect] Cancelled.</color>"); }
-            catch (Exception ex) { LogToLockPanel($"<color=#FF5555>Protect Error:</color> {EscapeForTMP(ex.Message)}"); }
+            catch (Exception ex) { LogToLockPanel($"<color=#991B1B>Protect Error:</color> {EscapeForTMP(ex.Message)}"); }
             finally { ExitProcessing(); }
         }
-
-        // ===================================================================
-        //  PROTECT IN PATH
-        // ===================================================================
 
         public async Task ProtectInPathAsync(string scopeFolder = null, CancellationToken token = default)
         {
@@ -720,7 +713,7 @@ namespace SVN.Core
                 if (!scan.Succeeded)
                 {
                     LogToLockPanel(
-                        "<color=#FF5555>[Protect] svn status FAILED — cannot determine versioning state.\n" +
+                        "<color=#991B1B>[Protect] svn status FAILED — cannot determine versioning state.\n" +
                         "→ Aborted to protect your working copy. Run 'svn cleanup' and retry.</color>");
                     return;
                 }
@@ -731,12 +724,13 @@ namespace SVN.Core
 
                 var toProtect = new List<string>();
                 var toAddAndProtect = new List<string>();
-                int skippedForeignCount = 0, skippedAlreadyCount = 0, skippedSkippedDir = 0;
+                int skippedForeignCount = 0, skippedAlreadyCount = 0, skippedSkippedDir = 0, skippedUnverifiedCount = 0;
 
                 if (File.Exists(scopeAbs))
                     ProcessFileInto(scopeAbs, root, alreadyProtectedNorm, scan, me, lockCacheReliable,
                         toProtect, toAddAndProtect,
-                        ref skippedForeignCount, ref skippedAlreadyCount, ref skippedSkippedDir);
+                        ref skippedForeignCount, ref skippedAlreadyCount, ref skippedSkippedDir,
+                        ref skippedUnverifiedCount);
                 else
                 {
                     foreach (var f in Directory.EnumerateFiles(scopeAbs, "*", SearchOption.AllDirectories))
@@ -745,7 +739,8 @@ namespace SVN.Core
                         if (f.Replace('\\', '/').Contains("/.svn/") || f.EndsWith(".meta")) continue;
                         ProcessFileInto(f, root, alreadyProtectedNorm, scan, me, lockCacheReliable,
                             toProtect, toAddAndProtect,
-                            ref skippedForeignCount, ref skippedAlreadyCount, ref skippedSkippedDir);
+                            ref skippedForeignCount, ref skippedAlreadyCount, ref skippedSkippedDir,
+                            ref skippedUnverifiedCount);
                     }
                 }
 
@@ -754,7 +749,10 @@ namespace SVN.Core
 
                 if (toProtect.Count == 0 && toAddAndProtect.Count == 0)
                 {
-                    LogToLockPanel($"<color=yellow>[Protect] No files to protect (already: {skippedAlreadyCount}, foreign: {skippedForeignCount}, skipped: {skippedSkippedDir}).</color>");
+                    LogToLockPanel(
+                        $"<color=yellow>[Protect] No files to protect (already: {skippedAlreadyCount}, " +
+                        $"foreign: {skippedForeignCount}, unverified: {skippedUnverifiedCount}, " +
+                        $"skipped: {skippedSkippedDir}).</color>");
                     return;
                 }
 
@@ -773,7 +771,7 @@ namespace SVN.Core
                         relByFile[f] = NormRel(MakeRelativePath(root, f));
                     }
                     catch (OperationCanceledException) { throw; }
-                    catch (Exception ex) { LogToLockPanel($"<color=#FF5555>Failed: {EscapeForTMP(Path.GetFileName(f))} — {EscapeForTMP(ex.Message)}</color>"); failed++; }
+                    catch (Exception ex) { LogToLockPanel($"<color=#991B1B>Failed: {EscapeForTMP(Path.GetFileName(f))} — {EscapeForTMP(ex.Message)}</color>"); failed++; }
                 }
 
                 foreach (var f in toAddAndProtect)
@@ -794,7 +792,7 @@ namespace SVN.Core
                     {
                         if (addSucceeded)
                         { try { await SvnRunner.RunAsync($"revert {QuoteArg(f)}", root).ConfigureAwait(false); } catch { } }
-                        LogToLockPanel($"<color=#FF5555>Failed (add): {EscapeForTMP(Path.GetFileName(f))} — {EscapeForTMP(ex.Message)}</color>");
+                        LogToLockPanel($"<color=#991B1B>Failed (add): {EscapeForTMP(Path.GetFileName(f))} — {EscapeForTMP(ex.Message)}</color>");
                         failed++;
                     }
                 }
@@ -819,7 +817,7 @@ namespace SVN.Core
                 {
                     try { await RunWithTargetsAsync("commit -m \"[SVN] protect in path\" --no-unlock", safeToCommit, root, token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { throw; }
-                    catch (Exception cex) { LogToLockPanel($"<color=#FF5555>Commit FAILED: {EscapeForTMP(cex.Message)}</color>"); }
+                    catch (Exception cex) { LogToLockPanel($"<color=#991B1B>Commit FAILED: {EscapeForTMP(cex.Message)}</color>"); }
                 }
 
                 var summary = new StringBuilder();
@@ -827,9 +825,10 @@ namespace SVN.Core
                 if (addedCount > 0) summary.Append($"\n<color=#00E5FF>{addedCount} new.</color>");
                 if (contentSkipped > 0) summary.Append($"\n<color=#FFA500>{contentSkipped} local only (WIP).</color>");
                 if (skippedAlreadyCount > 0) summary.Append($"\n<color=yellow>{skippedAlreadyCount} already.</color>");
-                if (skippedForeignCount > 0) summary.Append($"\n<color=#FF5555>{skippedForeignCount} foreign lock.</color>");
+                if (skippedForeignCount > 0) summary.Append($"\n<color=#991B1B>{skippedForeignCount} foreign lock.</color>");
+                if (skippedUnverifiedCount > 0) summary.Append($"\n<color=#FFA500>{skippedUnverifiedCount} lock check unavailable.</color>");
                 if (skippedSkippedDir > 0) summary.Append($"\n<color=#00E5FF>{skippedSkippedDir} under ignored/unversioned dir.</color>");
-                if (failed > 0) summary.Append($"\n<color=#FF5555>{failed} failed.</color>");
+                if (failed > 0) summary.Append($"\n<color=#991B1B>{failed} failed.</color>");
                 LogToLockPanel(summary.ToString());
 
                 if (svnManager != null)
@@ -842,15 +841,16 @@ namespace SVN.Core
                 }
             }
             catch (OperationCanceledException) { LogToLockPanel("<color=#FFA500>[Protect] Cancelled.</color>"); }
-            catch (Exception ex) { LogToLockPanel($"<color=#FF5555>Protect in path error:</color> {EscapeForTMP(ex.Message)}"); }
+            catch (Exception ex) { LogToLockPanel($"<color=#991B1B>Protect in path error:</color> {EscapeForTMP(ex.Message)}"); }
             finally { ExitProcessing(); }
         }
 
         private void ProcessFileInto(
-            string filePath, string root, HashSet<string> alreadyProtectedNorm,
-            StatusScanResult scan, string me, bool lockCacheReliable,
-            List<string> toProtect, List<string> toAddAndProtect,
-            ref int skippedForeign, ref int skippedAlready, ref int skippedSkippedDir)
+    string filePath, string root, HashSet<string> alreadyProtectedNorm,
+    StatusScanResult scan, string me, bool lockCacheReliable,
+    List<string> toProtect, List<string> toAddAndProtect,
+    ref int skippedForeign, ref int skippedAlready, ref int skippedSkippedDir,
+    ref int skippedUnverified)
         {
             try
             {
@@ -863,7 +863,7 @@ namespace SVN.Core
 
                 if (!lockCacheReliable)
                 {
-                    skippedForeign++;
+                    skippedUnverified++;
                     return;
                 }
 
@@ -892,7 +892,7 @@ namespace SVN.Core
         {
             if (paths == null || paths.Count == 0) { LogToLockPanel("<color=#FFA500>[Unprotect] No files.</color>"); return; }
             string root = svnManager?.WorkingDir;
-            if (string.IsNullOrWhiteSpace(root)) { LogToLockPanel("<color=#FF5555>[Unprotect] No working directory.</color>"); return; }
+            if (string.IsNullOrWhiteSpace(root)) { LogToLockPanel("<color=#991B1B>[Unprotect] No working directory.</color>"); return; }
             if (!TryEnterProcessing()) return;
 
             LogToLockPanel($"<b><color=#1E90FF>[Unprotect]</color></b> Processing {paths.Count} item(s)...", append: false);
@@ -922,7 +922,7 @@ namespace SVN.Core
                 if (!lockCacheReliable && !RequireLockToUnprotect)
                 {
                     LogToLockPanel(
-                        "<color=#FF5555>[Unprotect] ABORTED: cannot verify lock ownership " +
+                        "<color=#991B1B>[Unprotect] ABORTED: cannot verify lock ownership " +
                         "(server status failed). Nothing changed.</color>\n" +
                         "<color=#FFFFFF>Run 'Show Locks' or 'svn cleanup' to restore lock data, then retry.</color>");
                     return;
@@ -984,7 +984,7 @@ namespace SVN.Core
                             case PropFailKind.NotVersioned: notProtected++; break;
                             case PropFailKind.DirectoryNode: LogMismatch(clean, msg); mismatchCount++; break;
                             default:
-                                LogToLockPanel($"<color=#FF5555>Failed: {EscapeForTMP(clean)}</color>\n<color=#FFFFFF>SVN: {EscapeForTMP(msg)}</color>");
+                                LogToLockPanel($"<color=#991B1B>Failed: {EscapeForTMP(clean)}</color>\n<color=#FFFFFF>SVN: {EscapeForTMP(msg)}</color>");
                                 failed++; break;
                         }
                     }
@@ -1000,10 +1000,10 @@ namespace SVN.Core
                     if (foreignBlocked.Count > 0) s.Append($"\n<color=#8B0000>{foreignBlocked.Count} BLOCKED.</color>");
                     if (lockRequiredCount > 0) s.Append($"\n<color=#FFA500>{lockRequiredCount} lock required.</color>");
                     if (mismatchCount > 0) s.Append($"\n<color=#FFA500>{mismatchCount} out of sync.</color>");
-                    if (plumbingCount > 0) s.Append($"\n<color=#FF5555>{plumbingCount} wrong-path.</color>");
+                    if (plumbingCount > 0) s.Append($"\n<color=#991B1B>{plumbingCount} wrong-path.</color>");
                     if (notProtected > 0) s.Append($"\n<color=#FFA500>{notProtected} no protection.</color>");
                     if (skippedDirs > 0) s.Append($"\n<color=#FFA500>{skippedDirs} folders skipped.</color>");
-                    if (failed > 0) s.Append($"\n<color=#FF5555>{failed} failed.</color>");
+                    if (failed > 0) s.Append($"\n<color=#991B1B>{failed} failed.</color>");
                     LogToLockPanel(s.ToString());
                     return;
                 }
@@ -1039,7 +1039,7 @@ namespace SVN.Core
                 {
                     try { await RunWithTargetsAsync("commit -m \"[SVN] remove file protection\" --no-unlock", committable, root, token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { throw; }
-                    catch (Exception cex) { commitOk = false; LogToLockPanel($"<color=#FF5555>Commit FAILED: {EscapeForTMP(cex.Message)}</color>"); }
+                    catch (Exception cex) { commitOk = false; LogToLockPanel($"<color=#991B1B>Commit FAILED: {EscapeForTMP(cex.Message)}</color>"); }
                 }
 
                 var summary = new StringBuilder();
@@ -1064,7 +1064,7 @@ namespace SVN.Core
                 }
             }
             catch (OperationCanceledException) { LogToLockPanel("<color=#FFA500>[Unprotect] Cancelled.</color>"); }
-            catch (Exception ex) { LogToLockPanel($"<color=#FF5555>Unprotect Error:</color> {EscapeForTMP(ex.Message)}"); }
+            catch (Exception ex) { LogToLockPanel($"<color=#991B1B>Unprotect Error:</color> {EscapeForTMP(ex.Message)}"); }
             finally { ExitProcessing(); }
         }
 
@@ -1101,7 +1101,7 @@ namespace SVN.Core
                     foreach (var i in committed)
                     {
                         if (i.LockIsMine) sb.Append($"  <color=#66FF66>[EDITABLE]</color> {EscapeForTMP(i.Path)}\n");
-                        else if (i.LockOwner != null) sb.Append($"  <color=#FF5555>[READ-ONLY]</color> {EscapeForTMP(i.Path)} ← {EscapeForTMP(i.LockOwner)}\n");
+                        else if (i.LockOwner != null) sb.Append($"  <color=#991B1B>[READ-ONLY]</color> {EscapeForTMP(i.Path)} ← {EscapeForTMP(i.LockOwner)}\n");
                         else sb.Append($"  <color=#FFA500>[READ-ONLY]</color> {EscapeForTMP(i.Path)}\n");
                     }
                 }
@@ -1123,7 +1123,7 @@ namespace SVN.Core
                 LogToLockPanel(sb.ToString(), append: false);
             }
             catch (OperationCanceledException) { LogToLockPanel("<color=#FFA500>[Protected] Cancelled.</color>"); }
-            catch (Exception ex) { LogToLockPanel($"<color=#FF5555>Error:</color> {EscapeForTMP(ex.Message)}"); }
+            catch (Exception ex) { LogToLockPanel($"<color=#991B1B>Error:</color> {EscapeForTMP(ex.Message)}"); }
             finally { ExitProcessing(); }
         }
 
@@ -1162,7 +1162,7 @@ namespace SVN.Core
                 if (st.exitCode != 0)
                 {
                     LogToLockPanel(
-                        $"<color=#FF5555>Revert refused: svn status failed (exit {st.exitCode}).</color>\n" +
+                        $"<color=#991B1B>Revert refused: svn status failed (exit {st.exitCode}).</color>\n" +
                         "<color=#FFFFFF>Cannot verify content state safely. Run 'svn cleanup' and retry.</color>");
                     return;
                 }
@@ -1183,7 +1183,7 @@ namespace SVN.Core
                     contentCol == '!' || contentCol == '~' || contentCol == 'D')
                 {
                     LogToLockPanel(
-                        $"<color=#FF5555>Revert refused: {EscapeForTMP(Path.GetFileName(cleanPath))} has uncommitted CONTENT changes (status '{contentCol}').</color>\n" +
+                        $"<color=#991B1B>Revert refused: {EscapeForTMP(Path.GetFileName(cleanPath))} has uncommitted CONTENT changes (status '{contentCol}').</color>\n" +
                         "<color=#FFFFFF>Commit the content first, or use your SVN client to revert manually.</color>");
                     return;
                 }
@@ -1237,7 +1237,7 @@ namespace SVN.Core
                 }
                 else
                 {
-                    LogToLockPanel($"<color=#FF5555>Revert refused: unexpected status '{contentCol}'.</color>");
+                    LogToLockPanel($"<color=#991B1B>Revert refused: unexpected status '{contentCol}'.</color>");
                     return;
                 }
 
@@ -1252,7 +1252,7 @@ namespace SVN.Core
             catch (OperationCanceledException) { LogToLockPanel("<color=#FFA500>[Revert] Cancelled.</color>"); }
             catch (Exception ex)
             {
-                LogToLockPanel($"<color=#FF5555>Revert error:</color> {EscapeForTMP(Path.GetFileName(cleanPath))} — {EscapeForTMP(ex.Message)}");
+                LogToLockPanel($"<color=#991B1B>Revert error:</color> {EscapeForTMP(Path.GetFileName(cleanPath))} — {EscapeForTMP(ex.Message)}");
             }
             finally { ExitProcessing(); }
         }
@@ -1264,9 +1264,9 @@ namespace SVN.Core
         private void LogMismatch(string clean, string svnMsg)
         {
             LogToLockPanel(
-                $"<color=#FF5555>Mismatch (SVN reports directory): {EscapeForTMP(clean)}</color>\n" +
+                $"<color=#991B1B>Mismatch (SVN reports directory): {EscapeForTMP(clean)}</color>\n" +
                 $"<color=#FFFFFF>SVN: {EscapeForTMP(svnMsg)}</color>\n" +
-                "<color=#FF5555>→ Run Update / 'svn cleanup'.</color>");
+                "<color=#991B1B>→ Run Update / 'svn cleanup'.</color>");
         }
 
         private void LogPlumbingBug(string clean, string rel, string msg)
@@ -1274,7 +1274,7 @@ namespace SVN.Core
             var reported = ExtractQuotedPaths(msg);
             string reportedStr = reported.Count > 0 ? string.Join("  |  ", reported.Select(EscapeForTMP)) : "(no path in message)";
             LogToLockPanel(
-                $"<color=#FF5555>[PLUMBING] SVN addressed a DIFFERENT path!</color>\n" +
+                $"<color=#991B1B>[PLUMBING] SVN addressed a DIFFERENT path!</color>\n" +
                 $"   requested : {EscapeForTMP(clean)}\n" +
                 $"   SVN says  : {reportedStr}");
         }

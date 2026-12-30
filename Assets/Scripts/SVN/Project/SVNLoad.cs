@@ -183,6 +183,21 @@ namespace SVN.Core
 
                 SvnRunner.KeyPath = keySnapshot;
 
+                // === AUTO-DETECT Path Settings po załadowaniu projektu ===
+                try
+                {
+                    var settingsModule = svnManager?.GetModule<SVNSettings>();
+                    if (settingsModule != null)
+                    {
+                        LogLineSafe("<color=blue>[SVNLoad]</color> Auto-detecting path settings...");
+                        settingsModule.AutoDetectPathsAfterProjectLoad();
+                    }
+                }
+                catch (Exception autoEx)
+                {
+                    LogLineSafe($"<color=#FFAA00>[SVNLoad]</color> Auto-detect skipped: {autoEx.Message}");
+                }
+
                 EnqueueOnMainThread(() =>
                 {
                     if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
