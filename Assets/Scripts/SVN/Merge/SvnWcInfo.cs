@@ -98,51 +98,57 @@ namespace SVN.Core
             if (s == null)
                 return p.Replace('/', '_');
 
-            if (p == s.TrunkRepoPath)
-                return "trunk";
+            SvnLayoutResolver.RepoPathKind kind =
+                SvnLayoutResolver.ClassifyRepoPath(
+                    p, s, out string rootName, out string rootRepoPath);
 
-            if (p.StartsWith(
-                    s.BranchesRepoPath + "/",
-                    StringComparison.Ordinal))
+            switch (kind)
             {
-                return p.Substring(s.BranchesRepoPath.Length + 1);
-            }
+                case SvnLayoutResolver.RepoPathKind.Trunk:
+                    return "trunk";
 
-            if (p.StartsWith(
-                    s.TagsRepoPath + "/",
-                    StringComparison.Ordinal))
-            {
-                return "tag-" + p.Substring(s.TagsRepoPath.Length + 1);
-            }
+                case SvnLayoutResolver.RepoPathKind.Branch:
+                    return rootName;
 
-            return p.Replace('/', '_');
+                case SvnLayoutResolver.RepoPathKind.Tag:
+                    return "tag-" + rootName;
+
+                case SvnLayoutResolver.RepoPathKind.BranchSubfolder:
+                    // rootName works also outside branches/, e.g.
+                    // hotfixes/123/Assets -> "hotfixes/123 (subfolder)".
+                    return (rootName ?? rootRepoPath ?? p) +
+                           " (subfolder)";
+
+                case SvnLayoutResolver.RepoPathKind.TagSubfolder:
+                    return "tag-" +
+                           (rootName ?? rootRepoPath ?? p) +
+                           " (subfolder)";
+
+                case SvnLayoutResolver.RepoPathKind.Container:
+                    return p.Replace('/', '_') + " (container)";
+
+                default:
+                    return p.Replace('/', '_');
+            }
+        }
+
+        public bool IsOperationRoot(SvnPathSettings s)
+        {
+            return SvnLayoutResolver.IsOperationRoot(RepoPath, s);
         }
 
         public bool IsContainerCheckout(SvnPathSettings s)
         {
-            string p = RepoPath;
-
-            if (p.Length == 0)
+            if (RepoPath.Length == 0)
                 return true;
 
             if (s == null)
                 return false;
 
-            return p == s.LayoutRootNorm
-                || p == s.BranchesRepoPath
-                || p == s.TagsRepoPath
-                || IsAncestor(p, s.TrunkRepoPath)
-                || IsAncestor(p, s.BranchesRepoPath)
-                || IsAncestor(p, s.TagsRepoPath);
+            return SvnLayoutResolver.ClassifyRepoPath(
+                       RepoPath, s, out _) ==
+                   SvnLayoutResolver.RepoPathKind.Container;
         }
 
-        private static bool IsAncestor(string ancestor, string path)
-        {
-            return !string.IsNullOrEmpty(ancestor)
-                && !string.IsNullOrEmpty(path)
-                && path.StartsWith(
-                    ancestor + "/",
-                    StringComparison.Ordinal);
-        }
     }
 }

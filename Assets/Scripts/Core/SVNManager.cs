@@ -2080,6 +2080,36 @@ namespace SVN.Core
             return parent == "branches" || parent == "tags";
         }
 
+        // Anuluje pracę poprzedniego projektu przy przełączeniu.
+        // Nie blokuje, nie czeka na gate ani na operacje svn
+        // i nie rusza _lifetimeCts.
+        public void CancelProjectScopedWorkForSwitch()
+        {
+            if (Volatile.Read(ref _isDestroyed) == 1)
+                return;
+
+            // Podmiana atomowa: nowe operacje dostaną świeże CTS,
+            // a stare anulujemy w tle, bo Cancel() odpala
+            // callbacki synchronicznie na wywołującym wątku.
+            var oldRefresh = Interlocked.Exchange(ref _refreshStatusCts, null);
+            var oldSwitch = Interlocked.Exchange(ref _projectSwitchDebounceCts, null);
+            var oldWatcher = Interlocked.Exchange(ref _watcherRestartCts, null);
+            var oldSave = Interlocked.Exchange(ref _saveProjectDebounceCts, null);
+
+            try { GetModule<SVNStatus>()?.CancelCurrentRefresh(); } catch { }
+
+            Interlocked.Exchange(ref _diskChangesDetectedFlag, 0);
+            Interlocked.Exchange(ref _isUpdatingSize, 0);
+
+            _ = Task.Run(() =>
+            {
+                if (oldRefresh != null) ScheduleCancelAndDispose(oldRefresh);
+                if (oldSwitch != null) ScheduleCancelAndDispose(oldSwitch);
+                if (oldWatcher != null) ScheduleCancelAndDispose(oldWatcher);
+                if (oldSave != null) ScheduleCancelAndDispose(oldSave);
+            });
+        }
+
 #if UNITY_EDITOR
         [InitializeOnLoad]
         public static class SvnEditorLifecycle

@@ -208,38 +208,38 @@ namespace SVN.Core
                 return GetCachedValid(merge, isBranch) ?? Array.Empty<string>();
             }
 
+            // listUrl is now a cache key, not a single container URL:
+            // one scan expands every configured pattern for this kind.
             string listUrl;
+            SvnPathSettings paths;
+            List<string> patterns;
 
             try
             {
-                // Layout from Path Settings, not hardcoded branches/tags.
-                SvnPathSettings paths = SvnPathSettings.LoadFor(workingDir);
+                paths = SvnPathSettings.LoadFor(workingDir);
 
                 if (paths == null)
                     throw new SvnPathException("Path settings are unavailable.");
 
-                string repoPath = isBranch
-                    ? paths.BranchesRepoPath
-                    : paths.TagsRepoPath;
-
-                if (string.IsNullOrWhiteSpace(repoPath))
+                if (!SvnLayoutResolver.TryValidateLayoutPatterns(
+                        paths, out string patternError))
                 {
-                    throw new SvnPathException(
-                        $"{kind} repo path is empty in Path Settings.");
+                    throw new SvnPathException(patternError);
                 }
 
-                listUrl = SvnLayoutResolver.BuildUrl(repoRoot, repoPath);
+                patterns = isBranch
+                    ? SvnLayoutResolver.GetEffectiveBranchPatterns(paths)
+                    : SvnLayoutResolver.GetEffectiveTagPatterns(paths);
 
-                if (string.Equals(
-                        SVNMerge.Normalize(listUrl),
-                        SVNMerge.Normalize(repoRoot),
-                        StringComparison.Ordinal))
+                if (patterns.Count == 0)
                 {
-                    // Listing the repo root would present trunk/branches/
-                    // tags themselves as branch names.
                     throw new SvnPathException(
-                        $"{kind} repo path resolves to the repository root.");
+                        $"{kind} layout has no root patterns in Path Settings.");
                 }
+
+                listUrl = repoRoot + "|" +
+                          (isBranch ? "branch" : "tag") + "|" +
+                          SvnLayoutResolver.GetLayoutSignature(paths);
             }
             catch (Exception ex)
             {
@@ -324,7 +324,8 @@ namespace SVN.Core
             {
                 _ = RunScanAndCompleteAsync(
                     startScan, merge, isBranch, kind,
-                    workingDir, repoRoot, listUrl, force, generation);
+                    workingDir, repoRoot, listUrl, paths, patterns,
+                    force, generation);
             }
 
             try
@@ -382,6 +383,8 @@ namespace SVN.Core
             string workingDir,
             string repoRoot,
             string listUrl,
+            SvnPathSettings paths,
+            List<string> patterns,
             bool force,
             int generation)
         {
@@ -389,7 +392,8 @@ namespace SVN.Core
             {
                 string[] list = await FetchAvailableCoreAsync(
                         merge, isBranch, kind, workingDir,
-                        repoRoot, listUrl, force, generation)
+                        repoRoot, listUrl, paths, patterns,
+                        force, generation)
                     .ConfigureAwait(false);
 
                 completion.TrySetResult(list);
@@ -415,6 +419,8 @@ namespace SVN.Core
             string workingDir,
             string repoRoot,
             string listUrl,
+            SvnPathSettings paths,
+            List<string> patterns,
             bool force,
             int generation)
         {
@@ -423,17 +429,15 @@ namespace SVN.Core
                 // Shared scan: never tied to one caller's token. The
                 // first caller cancelling used to fail the scan for
                 // every joiner and return their stale cache instead.
-                string[] rawList = await merge
-                    .GetRepoListAsync(listUrl, CancellationToken.None)
+                string[] list = await ExpandPatternsAsync(
+                        merge, isBranch, paths, patterns, repoRoot)
                     .ConfigureAwait(false);
 
-                if (rawList == null)
+                if (list == null)
                 {
                     merge.LogErrorLocal($"[{kind}] List failed, keeping cached value.");
                     return null;
                 }
-
-                string[] list = NormalizeList(rawList);
 
                 lock (StaticDiscoveryLock)
                 {
@@ -465,6 +469,159 @@ namespace SVN.Core
                 merge.LogErrorLocal($"[{kind}] Scan failed: {ex.Message}");
                 return null;
             }
+        }
+
+        private static async Task<string[]> ExpandPatternsAsync(
+            SVNMerge merge,
+            bool isBranch,
+            SvnPathSettings paths,
+            List<string> patterns,
+            string repoRoot)
+        {
+            var displayNames = new HashSet<string>(StringComparer.Ordinal);
+            bool anyPatternListed = false;
+            bool defaultPatternFailed = false;
+
+            string defaultPattern = JoinRepoPath(
+                isBranch ? paths.BranchesRepoPath : paths.TagsRepoPath, "*");
+
+            foreach (string pattern in patterns)
+            {
+                List<string> candidates = await ExpandPatternAsync(
+                        merge, pattern, repoRoot)
+                    .ConfigureAwait(false);
+
+                if (candidates == null)
+                {
+                    // A missing additional container (e.g. hotfixes/)
+                    // must not kill discovery of the classic layout.
+                    // A missing default container is a real failure:
+                    // keep the previous cache instead of emptying UI.
+                    if (string.Equals(pattern, defaultPattern, StringComparison.Ordinal))
+                        defaultPatternFailed = true;
+
+                    continue;
+                }
+
+                anyPatternListed = true;
+
+                foreach (string candidate in candidates)
+                {
+                    SvnLayoutResolver.RepoPathKind candidateKind =
+                        SvnLayoutResolver.ClassifyRepoPath(
+                            candidate, paths, out string rootName);
+
+                    bool wanted = isBranch
+                        ? candidateKind == SvnLayoutResolver.RepoPathKind.Branch
+                        : candidateKind == SvnLayoutResolver.RepoPathKind.Tag;
+
+                    if (wanted && !string.IsNullOrEmpty(rootName))
+                        displayNames.Add(rootName);
+                }
+            }
+
+            if (defaultPatternFailed || !anyPatternListed)
+                return null;
+
+            return NormalizeDisplayList(displayNames);
+        }
+
+        // null = a container on the way could not be listed.
+        // Exact patterns return an empty list when the root is absent.
+        private static async Task<List<string>> ExpandPatternAsync(
+            SVNMerge merge,
+            string pattern,
+            string repoRoot)
+        {
+            string[] segments = pattern.Split('/');
+            var current = new List<string> { string.Empty };
+
+            foreach (string segment in segments)
+            {
+                var next = new HashSet<string>(StringComparer.Ordinal);
+
+                if (segment != "*")
+                {
+                    foreach (string prefix in current)
+                        next.Add(JoinRepoPath(prefix, segment));
+                }
+                else
+                {
+                    foreach (string prefix in current)
+                    {
+                        string url = SvnLayoutResolver.BuildUrl(repoRoot, prefix);
+
+                        string[] rawChildren = await merge
+                            .GetRepoListAsync(url, CancellationToken.None)
+                            .ConfigureAwait(false);
+
+                        if (rawChildren == null)
+                            return null;
+
+                        foreach (string child in NormalizeList(rawChildren))
+                            next.Add(JoinRepoPath(prefix, child));
+                    }
+                }
+
+                current = next.ToList();
+
+                if (current.Count > 5000)
+                    return null;
+            }
+
+            if (segments.Contains("*"))
+                return current;
+
+            // Exact root, e.g. experiments/New: verify it exists as a
+            // directory in its parent instead of listing it directly
+            // (listing a file would also succeed).
+            string parent = string.Join("/", segments.Take(segments.Length - 1));
+            string leaf = segments[segments.Length - 1];
+
+            string[] siblings = await merge
+                .GetRepoListAsync(
+                    SvnLayoutResolver.BuildUrl(repoRoot, parent),
+                    CancellationToken.None)
+                .ConfigureAwait(false);
+
+            if (siblings == null)
+                return new List<string>();
+
+            return NormalizeList(siblings).Contains(leaf)
+                ? current
+                : new List<string>();
+        }
+
+        private static string JoinRepoPath(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a))
+                return b ?? string.Empty;
+
+            if (string.IsNullOrEmpty(b))
+                return a;
+
+            return a + "/" + b;
+        }
+
+        private static string[] NormalizeDisplayList(IEnumerable<string> rawList)
+        {
+            if (rawList == null)
+                return Array.Empty<string>();
+
+            // Display names may contain '/': feature/New, hotfixes/123,
+            // shelves/team/New. Classic names stay bare: Asuka.
+            return rawList
+                .Select(name => (name ?? string.Empty).Trim().Trim('/'))
+                .Where(name => name.Length > 0)
+                .Where(name => name.IndexOf('\\') < 0)
+                .Where(name => !name.Any(char.IsControl))
+                .Where(name => !name.StartsWith("*", StringComparison.Ordinal))
+                .Where(name => !name.StartsWith("WARNING", StringComparison.OrdinalIgnoreCase))
+                .Where(name => !name.StartsWith("svn:", StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(name => name, StringComparer.Ordinal)
+                .ToArray();
         }
 
         private static async Task<string[]> AwaitWithCancellationAsync(
@@ -584,8 +741,8 @@ namespace SVN.Core
                 if (!valid || list == null)
                     return null;
 
-                // A cached list for another branches/tags path must not
-                // be presented as the current path's result.
+                // A cached list for another layout must not be
+                // presented as the current layout's result.
                 if (listUrl != null &&
                     !string.Equals(cacheUrl, listUrl, StringComparison.Ordinal))
                 {
@@ -703,6 +860,8 @@ namespace SVN.Core
             return rawList
                 .Select(name => (name ?? string.Empty).Trim().TrimEnd('/'))
                 .Where(name => name.Length > 0)
+                .Where(name => name.IndexOf('/') < 0 &&
+                               name.IndexOf('\\') < 0)
                 .Where(name => !name.Any(char.IsControl))
                 .Where(name => !name.StartsWith("*", StringComparison.Ordinal))
                 .Where(name => !name.StartsWith("WARNING", StringComparison.OrdinalIgnoreCase))

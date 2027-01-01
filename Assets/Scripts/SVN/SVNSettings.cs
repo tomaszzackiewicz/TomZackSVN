@@ -432,6 +432,19 @@ namespace SVN.Core
 
             try
             {
+                string workingDir = svnManager?.WorkingDir;
+                SvnPathSettings paths = SvnPathSettings.LoadFor(workingDir);
+
+                string pullError = null;
+                bool pulled = await RunOnMainThreadAsync(ui =>
+                    SvnPathSettingsOperations.TryPullFromUi(ui, paths, out pullError), token).ConfigureAwait(false);
+
+                if (!pulled)
+                {
+                    LogToBothPanels($"<color=#FFAA00>[Paths]</color> {EscapeForTMP(pullError)}");
+                    return;
+                }
+
                 bool dropdownEmpty = await RunOnMainThreadAsync(ui =>
                     ui.MergeBranchesDropdown != null && ui.MergeBranchesDropdown.options.Count == 0, token).ConfigureAwait(false);
 
@@ -463,10 +476,16 @@ namespace SVN.Core
 
                                     ui.MergeBranchesDropdown.ClearOptions();
                                     ui.MergeBranchesDropdown.AddOptions(options);
-                                    ui.MergeBranchesDropdown.value = 0;
 
-                                    if (ui.MergeSourceInput != null)
-                                        ui.MergeSourceInput.text = "trunk";
+                                    // Odtworz zapisany source, NIE wymuszaj trunk.
+                                    string saved = NormalizeSourceOption(paths.MergeSourcePath);
+                                    int idx = options.FindIndex(o =>
+                                        string.Equals(NormalizeSourceOption(o), saved, StringComparison.OrdinalIgnoreCase));
+
+                                    ui.MergeBranchesDropdown.value = idx >= 0 ? idx : 0;
+
+                                    if (idx >= 0 && ui.MergeSourceInput != null)
+                                        ui.MergeSourceInput.text = options[idx];
 
                                     LogToBothPanels($"<color=green>[Validate]</color> Loaded {options.Count} branches.");
                                 }
@@ -478,19 +497,6 @@ namespace SVN.Core
                             LogToBothPanels($"<color=#FFAA00>[Validate]</color> Failed to load branches: {EscapeForTMP(ex.Message)}");
                         }
                     }
-                }
-
-                string workingDir = svnManager?.WorkingDir;
-                SvnPathSettings paths = SvnPathSettings.LoadFor(workingDir);
-
-                string pullError = null;
-                bool pulled = await RunOnMainThreadAsync(ui =>
-                    SvnPathSettingsOperations.TryPullFromUi(ui, paths, out pullError), token).ConfigureAwait(false);
-
-                if (!pulled)
-                {
-                    LogToBothPanels($"<color=#FFAA00>[Paths]</color> {EscapeForTMP(pullError)}");
-                    return;
                 }
 
                 string source = await RunOnMainThreadAsync(ui =>
@@ -505,10 +511,17 @@ namespace SVN.Core
                             LogToBothPanels($"<color=blue>[Validate]</color> Source from dropdown: '{EscapeForTMP(src)}'");
                         }
                     }
-                    if (string.IsNullOrWhiteSpace(src))
-                        src = "trunk";
                     return src;
                 }, token).ConfigureAwait(false);
+
+                if (string.IsNullOrWhiteSpace(source))
+                    source = paths.MergeSourcePath?.Trim() ?? "";
+
+                if (string.IsNullOrWhiteSpace(source))
+                {
+                    LogToBothPanels("<color=#FFAA00>[Validate]</color> Select a merge source first (Merge > Source).");
+                    return;
+                }
 
                 LogToBothPanels($"<color=blue>[Validate]</color> Final source: '{EscapeForTMP(source)}'");
                 LogToBothPanels($"<color=blue>[Validate]</color> Checking ancestry between working copy and '{EscapeForTMP(source)}'...");
@@ -518,14 +531,25 @@ namespace SVN.Core
                     .ConfigureAwait(false);
 
                 token.ThrowIfCancellationRequested();
-                paths.MergeSourcePath = source ?? "";
-                await Task.Run(() => paths.SaveFor(workingDir), token).ConfigureAwait(false);
+
+                // Zapisuj source tylko po udanej walidacji innego patha niz WC,
+                // zeby trunk nie nadpisywal zapisanego brancha.
+                if (report.Ok && !report.SamePath)
+                {
+                    paths.MergeSourcePath = source;
+                    await Task.Run(() => paths.SaveFor(workingDir), token).ConfigureAwait(false);
+                }
 
                 await RunOnMainThreadAsync(ui =>
                 {
                     SvnPathSettingsOperations.LogReport(report, LogToBothPanels);
 
-                    if (report.Ok)
+                    if (report.SamePath)
+                    {
+                        LogToBothPanels("<color=#FFAA00>[Validate]</color> Source is the same path as the working copy. Nothing to merge or switch.");
+                        LogToBothPanels("<color=#FFAA00>[Validate]</color> Pick a branch, for example Asuka, to validate merge ancestry.");
+                    }
+                    else if (report.Ok)
                     {
                         LogToBothPanels("<color=green>[Validate] SUCCESS:</color> Ancestry check passed.");
                         LogToBothPanels("<color=green>[Validate]</color> You can safely perform Merge or Switch operations.");
@@ -545,7 +569,15 @@ namespace SVN.Core
             }
         }
 
-		private async Task SaveWorkingDirAsync()
+        private static string NormalizeSourceOption(string value)
+        {
+            string v = (value ?? string.Empty).Trim().Trim('/');
+            if (v.StartsWith("branches/", StringComparison.OrdinalIgnoreCase))
+                v = v.Substring("branches/".Length);
+            return v;
+        }
+
+        private async Task SaveWorkingDirAsync()
 		{
 			if (!TryEnterProcessing()) return;
 

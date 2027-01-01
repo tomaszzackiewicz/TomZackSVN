@@ -28,6 +28,8 @@ namespace SVN.Core
             ui.SettingsTrunkPathInput?.SetTextWithoutNotify(Def(s.TrunkPath, "trunk"));
             ui.SettingsBranchesPathInput?.SetTextWithoutNotify(Def(s.BranchesPath, "branches"));
             ui.SettingsTagsPathInput?.SetTextWithoutNotify(Def(s.TagsPath, "tags"));
+            ui.SettingsAdditionalBranchPatternsInput?.SetTextWithoutNotify(s.AdditionalBranchPatterns ?? string.Empty);
+            ui.SettingsAdditionalTagPatternsInput?.SetTextWithoutNotify(s.AdditionalTagPatterns ?? string.Empty);
         }
 
         public static bool TryPullFromUi(SVNUI ui, SvnPathSettings s, out string error)
@@ -46,6 +48,16 @@ namespace SVN.Core
             string trunk = Def(Read(ui.SettingsTrunkPathInput), "trunk");
             string branches = Def(Read(ui.SettingsBranchesPathInput), "branches");
             string tags = Def(Read(ui.SettingsTagsPathInput), "tags");
+
+            // Jesli pola patternow nie sa podpiete w Inspectorze, zachowaj
+            // wartosci z projects.json zamiast kasowac je pustym stringiem.
+            string additionalBranchPatterns = ui.SettingsAdditionalBranchPatternsInput != null
+                ? Read(ui.SettingsAdditionalBranchPatternsInput)
+                : (s.AdditionalBranchPatterns ?? string.Empty);
+
+            string additionalTagPatterns = ui.SettingsAdditionalTagPatternsInput != null
+                ? Read(ui.SettingsAdditionalTagPatternsInput)
+                : (s.AdditionalTagPatterns ?? string.Empty);
 
             if (repoRoot.Length > 0 && !IsSupportedRepoRoot(repoRoot))
             {
@@ -87,12 +99,36 @@ namespace SVN.Core
                 return false;
             }
 
+            string anchorNorm = anchor.Replace('\\', '/').Trim('/');
+
+            // Walidacja patternow na kopii kandydujacej, zeby przy bledzie
+            // nie nadpisac ustawien w s czesciowo nowymi wartosciami.
+            var candidate = new SvnPathSettings
+            {
+                RepoRootUrl = repoRoot,
+                LayoutRoot = layout,
+                WcAnchorLocalPath = anchorNorm,
+                TrunkPath = trunkNorm,
+                BranchesPath = branchesNorm,
+                TagsPath = tagsNorm,
+                AdditionalBranchPatterns = additionalBranchPatterns,
+                AdditionalTagPatterns = additionalTagPatterns
+            };
+
+            if (!SvnLayoutResolver.TryValidateLayoutPatterns(candidate, out string patternError))
+            {
+                error = $"Layout patterns: {patternError}";
+                return false;
+            }
+
             s.RepoRootUrl = repoRoot;
             s.LayoutRoot = layout;
-            s.WcAnchorLocalPath = anchor.Replace('\\', '/').Trim('/');
+            s.WcAnchorLocalPath = anchorNorm;
             s.TrunkPath = trunkNorm;
             s.BranchesPath = branchesNorm;
             s.TagsPath = tagsNorm;
+            s.AdditionalBranchPatterns = additionalBranchPatterns;
+            s.AdditionalTagPatterns = additionalTagPatterns;
 
             return true;
         }
@@ -192,11 +228,15 @@ namespace SVN.Core
             return new SvnPathSettings
             {
                 RepoRootUrl = !string.IsNullOrWhiteSpace(repoRoot) ? repoRoot : source.RepoRootUrl,
+                AutoDetectRepoRoot = source.AutoDetectRepoRoot,
                 LayoutRoot = source.LayoutRoot,
                 WcAnchorLocalPath = source.WcAnchorLocalPath,
                 TrunkPath = source.TrunkPath,
                 BranchesPath = source.BranchesPath,
-                TagsPath = source.TagsPath
+                TagsPath = source.TagsPath,
+                AdditionalBranchPatterns = source.AdditionalBranchPatterns,
+                AdditionalTagPatterns = source.AdditionalTagPatterns,
+                MergeSourcePath = source.MergeSourcePath
             };
         }
 
@@ -219,13 +259,13 @@ namespace SVN.Core
             if (report.Warnings != null)
             {
                 foreach (string w in report.Warnings)
-                    logger($"<color=#FFAA00>[Ancestry]</color> {EscapeForTMP(w)}");
+                    logger($"<color={SVNColors.Warning}>[Ancestry]</color> {EscapeForTMP(w)}");
             }
 
             if (report.Errors != null)
             {
                 foreach (string e in report.Errors)
-                    logger($"<color=#991B1B>[Ancestry]</color> {EscapeForTMP(e)}");
+                    logger($"<color={SVNColors.Error}>[Ancestry]</color> {EscapeForTMP(e)}");
             }
         }
 
@@ -249,18 +289,27 @@ namespace SVN.Core
         public static string GetCompactStatus(SvnPathSettings s)
         {
             if (s == null || string.IsNullOrWhiteSpace(s.RepoRootUrl))
-                return "<color=#991B1B>Not configured</color>";
+                return "<color=" + SVNColors.Error + ">Not configured</color>";
 
             string root = s.RepoRootUrl.Length > 40
                 ? "..." + s.RepoRootUrl.Substring(s.RepoRootUrl.Length - 37)
                 : s.RepoRootUrl;
 
             string anchor = string.IsNullOrWhiteSpace(s.WcAnchorLocalPath)
-                ? "<color=#FFAA00>none</color>"
+                ? "<color=" + SVNColors.Warning + ">none</color>"
                 : EscapeForTMP(s.WcAnchorLocalPath);
 
             string trunk = EscapeForTMP(Def(s.TrunkPath, "trunk"));
-            return $"Root: {EscapeForTMP(root)} | Anchor: {anchor} | Trunk: {trunk}";
+            string status = $"Root: {EscapeForTMP(root)} | Anchor: {anchor} | Trunk: {trunk}";
+
+            bool hasAdditionalPatterns =
+                !string.IsNullOrWhiteSpace(s.AdditionalBranchPatterns) ||
+                !string.IsNullOrWhiteSpace(s.AdditionalTagPatterns);
+
+            if (hasAdditionalPatterns)
+                status += $" | Layout: {EscapeForTMP(SvnLayoutResolver.DescribeLayout(s))}";
+
+            return status;
         }
 
         public static void RefreshPathStatus(SVNUI ui)

@@ -39,7 +39,7 @@ namespace SVN.Core
         }
 
         private static string NormRel(string s) =>
-            (s ?? "").Replace('\\', '/').TrimStart('/').TrimEnd('/');
+            (s ?? "").Replace((char)92, '/').TrimStart('/').TrimEnd('/');
 
         private static string QuoteArg(string value) =>
             $"\"{(value ?? "").Replace("\"", "\\\"")}\"";
@@ -86,12 +86,12 @@ namespace SVN.Core
             int i = 0;
             while (i < msg.Length)
             {
-                int s = msg.IndexOf('\'', i);
+                int s = msg.IndexOf((char)39, i);
                 if (s < 0) break;
-                int e = msg.IndexOf('\'', s + 1);
+                int e = msg.IndexOf((char)39, s + 1);
                 if (e < 0) break;
                 string token = msg.Substring(s + 1, e - s - 1);
-                if (token.IndexOf('/') >= 0 || token.IndexOf('\\') >= 0) result.Add(token);
+                if (token.IndexOf('/') >= 0 || token.IndexOf((char)92) >= 0) result.Add(token);
                 i = e + 1;
             }
             return result;
@@ -100,16 +100,16 @@ namespace SVN.Core
         private static bool PathsEqual(string a, string b)
         {
             if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
-            return string.Equals(a.Replace('\\', '/').Trim().TrimEnd('/'),
-                                 b.Replace('\\', '/').Trim().TrimEnd('/'),
+            return string.Equals(a.Replace((char)92, '/').Trim().TrimEnd('/'),
+                                 b.Replace((char)92, '/').Trim().TrimEnd('/'),
                                  StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsAncestorOrEqual(string maybeAncestor, string path)
         {
             if (string.IsNullOrWhiteSpace(maybeAncestor) || string.IsNullOrWhiteSpace(path)) return false;
-            string a = maybeAncestor.Replace('\\', '/').Trim().TrimEnd('/');
-            string p = path.Replace('\\', '/').Trim().TrimEnd('/');
+            string a = maybeAncestor.Replace((char)92, '/').Trim().TrimEnd('/');
+            string p = path.Replace((char)92, '/').Trim().TrimEnd('/');
             return string.Equals(a, p, StringComparison.OrdinalIgnoreCase) ||
                    p.StartsWith(a + "/", StringComparison.OrdinalIgnoreCase);
         }
@@ -273,9 +273,9 @@ namespace SVN.Core
                 if (st.exitCode != 0) return null;
 
                 var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var raw in (st.output ?? "").Split('\n'))
+                foreach (var raw in (st.output ?? "").Split((char)10))
                 {
-                    string line = raw.TrimEnd('\r');
+                    string line = raw.TrimEnd((char)13);
                     if (line.Length < 9) continue;
                     if (line[1] == 'M' || line[1] == 'C')
                     {
@@ -422,10 +422,10 @@ namespace SVN.Core
 
                 if (st.exitCode != 0) return result;
 
-                foreach (var raw in (st.output ?? "").Split('\n'))
+                foreach (var raw in (st.output ?? "").Split((char)10))
                 {
                     token.ThrowIfCancellationRequested();
-                    string line = raw.TrimEnd('\r');
+                    string line = raw.TrimEnd((char)13);
                     if (line.Length < 9) continue;
 
                     char col0 = line[0];
@@ -692,11 +692,11 @@ namespace SVN.Core
                 if (svnManager != null)
                     await svnManager.CancelBackgroundTasksAsync().ConfigureAwait(false);
 
-                string s = scopeFolder.Trim().Trim('"', '\'').Replace('\\', '/').Trim().TrimEnd('/');
+                string s = scopeFolder.Trim().Trim('"', (char)39).Replace((char)92, '/').Trim().TrimEnd('/');
                 if (s == ".") s = "";
                 if (!string.IsNullOrEmpty(s))
                 {
-                    string r = root.Replace('\\', '/').TrimEnd('/');
+                    string r = root.Replace((char)92, '/').TrimEnd('/');
                     if (s.StartsWith(r + "/", StringComparison.OrdinalIgnoreCase))
                         s = s.Substring(r.Length + 1);
                 }
@@ -736,7 +736,7 @@ namespace SVN.Core
                     foreach (var f in Directory.EnumerateFiles(scopeAbs, "*", SearchOption.AllDirectories))
                     {
                         token.ThrowIfCancellationRequested();
-                        if (f.Replace('\\', '/').Contains("/.svn/") || f.EndsWith(".meta")) continue;
+                        if (f.Replace((char)92, '/').Contains("/.svn/") || f.EndsWith(".meta")) continue;
                         ProcessFileInto(f, root, alreadyProtectedNorm, scan, me, lockCacheReliable,
                             toProtect, toAddAndProtect,
                             ref skippedForeignCount, ref skippedAlreadyCount, ref skippedSkippedDir,
@@ -1117,7 +1117,7 @@ namespace SVN.Core
                     {
                         sb.Append($"  [PENDING-] {EscapeForTMP(i.Path)}");
                         if (i.LockOwner != null && !i.LockIsMine) sb.Append($"  ← lock {EscapeForTMP(i.LockOwner)}");
-                        sb.Append("\n");
+                        sb.Append(((char)10).ToString());
                     }
                 }
                 LogToLockPanel(sb.ToString(), append: false);
@@ -1167,8 +1167,8 @@ namespace SVN.Core
                     return;
                 }
 
-                string raw = (st.output ?? "").Replace("\r", "");
-                int nl = raw.IndexOf('\n');
+                string raw = (st.output ?? "").Replace(((char)13).ToString(), "");
+                int nl = raw.IndexOf((char)10);
                 string line = nl >= 0 ? raw.Substring(0, nl) : raw;
 
                 if (line.Length == 0)
@@ -1203,8 +1203,8 @@ namespace SVN.Core
                     bool hasWorking = working.exitCode == 0;
                     bool hasBase = baseVal.exitCode == 0;
 
-                    string workingValue = (working.output ?? "").Replace("\r", "").TrimEnd('\n');
-                    string baseValue = (baseVal.output ?? "").Replace("\r", "").TrimEnd('\n');
+                    string workingValue = (working.output ?? "").Replace(((char)13).ToString(), "").TrimEnd((char)10);
+                    string baseValue = (baseVal.output ?? "").Replace(((char)13).ToString(), "").TrimEnd((char)10);
 
                     if (hasWorking && !hasBase)
                     {
@@ -1282,8 +1282,8 @@ namespace SVN.Core
         private static string MakeRelativePath(string root, string fullPath)
         {
             if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(fullPath)) return null;
-            string r = root.Replace('\\', '/').TrimEnd('/');
-            string f = fullPath.Replace('\\', '/').TrimEnd('/');
+            string r = root.Replace((char)92, '/').TrimEnd('/');
+            string f = fullPath.Replace((char)92, '/').TrimEnd('/');
             if (string.Equals(f, r, StringComparison.OrdinalIgnoreCase)) return ".";
             if (f.StartsWith(r + "/", StringComparison.OrdinalIgnoreCase)) return f.Substring(r.Length + 1);
             return null;

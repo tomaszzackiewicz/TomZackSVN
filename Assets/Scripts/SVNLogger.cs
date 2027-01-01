@@ -1,62 +1,72 @@
 using System;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace SVN.Core
 {
+    // Zapis do pliku wylacznie na watku tla.
+    //
+    // Poprzednia wersja: HandleUnityLog lecial na main threadzie
+    // (Application.logMessageReceived) i robil lock + File.AppendAllText
+    // synchronicznie dla KAZDEGO logu Unity. Do tego main thread czekal
+    // na FileLock, gdy watek tla zapisywal duza paczke z bridge'a.
+    // Klikniecie generujace kilka Debug.Logow = dyskowe IO na main
+    // threadzie = chwilowe zawieszenie aplikacji.
+    //
+    // Teraz main thread tylko wrzuca wpis do kolejki. Jeden writer
+    // w tle robi setup pliku, rotacje i zapis paczkami.
     public static class SVNLogger
     {
         private static string logFilePath;
         private static volatile bool initialized;
-        private static readonly object FileLock = new object();
+        private static volatile bool _stopping;
 
-        // Limit rozmiaru pliku sesji: rotacja przy starcie oraz w trakcie pracy.
         private const long MaxLogSizeBytes = 8 * 1024 * 1024; // 8 MB
+        private const int MaxBatchEntries = 512;
+
+        private static readonly ConcurrentQueue<string> _queue =
+            new ConcurrentQueue<string>();
+        private static readonly SemaphoreSlim _signal = new SemaphoreSlim(0);
+        private static Task _writerTask;
+        private static readonly object _writerLock = new object();
 
         public static void Initialize()
         {
-            bool justInitialized = false;
+            if (initialized) return;
 
-            lock (FileLock)
+            string folderPath;
+            try
+            {
+                folderPath = SVNPrefs.PersistentDataPath;
+                if (string.IsNullOrWhiteSpace(folderPath))
+                    folderPath = Application.persistentDataPath;
+            }
+            catch
+            {
+                return;
+            }
+
+            lock (_writerLock)
             {
                 if (initialized) return;
 
-                try
-                {
-                    string folderPath = SVNPrefs.PersistentDataPath;
-                    if (string.IsNullOrWhiteSpace(folderPath))
-                        folderPath = Application.persistentDataPath;
+                logFilePath = Path.Combine(folderPath, "svn_session.log");
+                _stopping = false;
+                initialized = true;
 
-                    Directory.CreateDirectory(folderPath);
-                    logFilePath = Path.Combine(folderPath, "svn_session.log");
+                Application.logMessageReceived -= HandleUnityLog;
+                Application.logMessageReceived += HandleUnityLog;
 
-                    RotateLogFileLocked(logFilePath);
-
-                    var header = new StringBuilder(256);
-                    header.Append("=== SVN SESSION LOG START: ")
-                          .Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture))
-                          .AppendLine(" ===");
-                    header.Append("OS: ").AppendLine(SystemInfo.operatingSystem);
-                    header.Append("Path: ").AppendLine(Application.dataPath);
-                    header.AppendLine();
-
-                    File.WriteAllText(logFilePath, header.ToString(), Encoding.UTF8);
-
-                    Application.logMessageReceived -= HandleUnityLog;
-                    Application.logMessageReceived += HandleUnityLog;
-                    initialized = true;
-                    justInitialized = true;
-                }
-                catch (Exception e)
-                {
-                    initialized = false;
-                    Debug.LogWarning($"[SVNLogger] Init failed: {e.Message}");
-                }
+                // Setup pliku i caly zapis na watku tla, nie w Awake.
+                _writerTask = Task.Run(() => WriterLoop(folderPath));
             }
 
-            if (justInitialized && !SVNLogBridge.IsShuttingDown)
+            if (!SVNLogBridge.IsShuttingDown)
             {
                 try { SVNLogBridge.LogToOutput("<color=green>[SVN] Logger initialized successfully.</color>"); }
                 catch { }
@@ -65,30 +75,129 @@ namespace SVN.Core
 
         public static void Shutdown()
         {
-            lock (FileLock)
-            {
-                if (!initialized) return;
-                initialized = false;
-                try { Application.logMessageReceived -= HandleUnityLog; } catch { }
-            }
+            if (!initialized) return;
+            initialized = false;
+            _stopping = true;
+
+            try { Application.logMessageReceived -= HandleUnityLog; } catch { }
+
+            // Budzimy writera, zeby dopisal kolejke i sie zakonczyl.
+            // NIE czekamy na niego: zamkniecie aplikacji ma byc natychmiast.
+            try { _signal.Release(); } catch { }
         }
 
         private static void HandleUnityLog(string logString, string stackTrace, LogType type)
         {
             if (!initialized || SVNLogBridge.IsShuttingDown) return;
 
+            // Tylko kolejka. Formatowanie i StripRichText robi writer.
             string timestamp = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
-            string cleanMessage = StripRichText(logString);
+            string entry = "[" + timestamp + "] [" + type + "] " + logString;
 
-            var sb = new StringBuilder(cleanMessage.Length + 64);
-            sb.Append('[').Append(timestamp).Append("] [").Append(type).Append("] ").AppendLine(cleanMessage);
-
-            if ((type == LogType.Error || type == LogType.Exception) && !string.IsNullOrEmpty(stackTrace))
+            if ((type == LogType.Error || type == LogType.Exception) &&
+                !string.IsNullOrEmpty(stackTrace))
             {
-                sb.Append("ST: ").AppendLine(stackTrace);
+                entry += "\nST: " + stackTrace;
             }
 
-            AppendLine(sb.ToString());
+            Enqueue(entry);
+        }
+
+        public static void LogToFile(string message, string tag)
+        {
+            if (SVNLogBridge.IsShuttingDown || string.IsNullOrEmpty(message)) return;
+
+            if (!initialized)
+            {
+                Initialize();
+                if (!initialized) return;
+            }
+
+            string timestamp = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            string safeTag = string.IsNullOrWhiteSpace(tag) ? "LOG" : tag;
+
+            Enqueue("[" + timestamp + "] [" + safeTag + "] " + message);
+        }
+
+        private static void Enqueue(string entry)
+        {
+            if (string.IsNullOrEmpty(entry)) return;
+            _queue.Enqueue(entry);
+            try { _signal.Release(); } catch { }
+        }
+
+        private static void WriterLoop(string folderPath)
+        {
+            long currentSize = 0;
+
+            try
+            {
+                Directory.CreateDirectory(folderPath);
+                RotateLogFile(logFilePath);
+
+                var header = new StringBuilder(256);
+                header.Append("=== SVN SESSION LOG START: ")
+                      .Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture))
+                      .AppendLine(" ===");
+                header.AppendLine();
+                File.WriteAllText(logFilePath, header.ToString(), Encoding.UTF8);
+                currentSize = Encoding.UTF8.GetByteCount(header.ToString());
+            }
+            catch
+            {
+                return;
+            }
+
+            var batch = new StringBuilder(8192);
+
+            while (true)
+            {
+                _signal.Wait();
+
+                batch.Clear();
+                int count = 0;
+
+                while (count < MaxBatchEntries && _queue.TryDequeue(out string entry))
+                {
+                    batch.AppendLine(StripRichText(entry));
+                    count++;
+                }
+
+                if (batch.Length > 0)
+                {
+                    try
+                    {
+                        string text = batch.ToString();
+                        int bytes = Encoding.UTF8.GetByteCount(text);
+
+                        if (currentSize + bytes > MaxLogSizeBytes)
+                        {
+                            RotateLogFile(logFilePath);
+                            currentSize = 0;
+                        }
+
+                        File.AppendAllText(logFilePath, text, Encoding.UTF8);
+                        currentSize += bytes;
+                    }
+                    catch { }
+                }
+
+                if (_stopping && _queue.IsEmpty)
+                    return;
+            }
+        }
+
+        private static void RotateLogFile(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return;
+
+                string prev = path + ".1";
+                if (File.Exists(prev)) File.Delete(prev);
+                File.Move(path, prev);
+            }
+            catch { }
         }
 
         public static void OpenLogFolder()
@@ -109,68 +218,6 @@ namespace SVN.Core
             {
                 Debug.LogWarning($"[SVNLogger] OpenLogFolder failed: {e.Message}");
             }
-        }
-
-        public static void LogToFile(string message, string tag)
-        {
-            if (SVNLogBridge.IsShuttingDown) return;
-
-            if (!initialized)
-            {
-                Initialize();
-                if (!initialized) return;
-            }
-
-            string timestamp = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
-            string safeTag = string.IsNullOrWhiteSpace(tag) ? "LOG" : StripRichText(tag);
-            string safeMessage = StripRichText(message);
-
-            AppendLine($"[{timestamp}] [{safeTag}] {safeMessage}\n");
-        }
-
-        private static void AppendLine(string logEntry)
-        {
-            if (string.IsNullOrEmpty(logEntry)) return;
-
-            try
-            {
-                lock (FileLock)
-                {
-                    if (!initialized || string.IsNullOrEmpty(logFilePath)) return;
-
-                    RotateIfNeededLocked(logFilePath, Encoding.UTF8.GetByteCount(logEntry));
-                    File.AppendAllText(logFilePath, logEntry, Encoding.UTF8);
-                }
-            }
-            catch { }
-        }
-
-        private static void RotateIfNeededLocked(string path, int incomingBytes)
-        {
-            try
-            {
-                var info = new FileInfo(path);
-                if (!info.Exists) return;
-
-                if (info.Length + incomingBytes > MaxLogSizeBytes)
-                {
-                    RotateLogFileLocked(path);
-                }
-            }
-            catch { }
-        }
-
-        private static void RotateLogFileLocked(string path)
-        {
-            try
-            {
-                if (!File.Exists(path)) return;
-
-                string prev = path + ".1";
-                if (File.Exists(prev)) File.Delete(prev);
-                File.Move(path, prev);
-            }
-            catch { }
         }
 
         private static string StripRichText(string input)

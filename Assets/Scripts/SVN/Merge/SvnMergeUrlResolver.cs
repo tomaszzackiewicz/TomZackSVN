@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Collections.Generic;
 using System.Text;
 
 namespace SVN.Core
@@ -113,9 +114,72 @@ namespace SVN.Core
                 "/",
                 relativePath
                     .Split('/')
-                    .Select(Uri.EscapeDataString));
+                    .Select(segment => Uri.EscapeDataString(
+                        Uri.UnescapeDataString(segment))));
 
             return $"{root}/{escapedPath}";
+        }
+
+        /// <summary>
+        /// Layout-aware overload. The two-argument overload above is
+        /// kept for compatibility and still assumes the classic
+        /// trunk/branches/tags layout; new code should pass settings
+        /// so additional branch/tag patterns resolve correctly.
+        /// Existence is not checked here (merge context resolution
+        /// does that); a bare name keeps the old branches/&lt;name&gt;
+        /// preference when several pattern candidates are possible.
+        /// </summary>
+        public static string ResolveSourceUrl(
+            string input,
+            string repoRoot,
+            SvnPathSettings paths)
+        {
+            if (paths == null)
+                return ResolveSourceUrl(input, repoRoot);
+
+            if (string.IsNullOrWhiteSpace(repoRoot))
+            {
+                throw new ArgumentException(
+                    "Repository root is required.",
+                    nameof(repoRoot));
+            }
+
+            List<string> candidates = SvnLayoutResolver
+                .GetBareNameCandidates(input, paths)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            if (candidates.Count == 0)
+            {
+                throw new ArgumentException(
+                    "Invalid SVN source path.",
+                    nameof(input));
+            }
+
+            string chosen = null;
+            string trimmed = (input ?? string.Empty).Trim().Trim('/');
+
+            if (candidates.Count == 1)
+            {
+                chosen = candidates[0];
+            }
+            else if (!trimmed.Contains("/"))
+            {
+                string preferred = paths.BranchesRepoPath + "/" + trimmed;
+
+                if (candidates.Contains(preferred))
+                    chosen = preferred;
+            }
+
+            if (chosen == null)
+            {
+                throw new SvnPathException(
+                    $"Name '{input?.Trim()}' is ambiguous. " +
+                    "Enter a full repo-relative path:\n" +
+                    string.Join("\n", candidates.Select(c => "  " + c)));
+            }
+
+            return SvnLayoutResolver.BuildUrl(repoRoot, chosen);
         }
 
         public static string EscapeSvnArg(string arg)

@@ -138,19 +138,12 @@ namespace SVN.Core
                     return plan;
                 }
 
-                if (wc.IsContainerCheckout(paths))
+                if (!wc.IsOperationRoot(paths))
                 {
                     plan.Message =
-                        $"Operation directory is still a container checkout: '{wc.RelativeUrl}' ({opDir}). " +
-                        "Auto-anchor did not resolve a branch root.";
-                    return plan;
-                }
-
-                if (IsDescendantOfTrunk(wc.RepoPath, paths))
-                {
-                    plan.Message =
-                        $"Operation directory is a subfolder of trunk: '{wc.RelativeUrl}' ({opDir}), " +
-                        "not an operation root.";
+                        $"Operation directory is not a trunk/branch/tag root: '{wc.RelativeUrl}' ({opDir}). " +
+                        SvnLayoutResolver.DescribeOperationRootProblem(
+                            wc.RepoPath, paths);
                     return plan;
                 }
 
@@ -334,10 +327,16 @@ namespace SVN.Core
                     .ConfigureAwait(false);
 
                 if (currentWc == null ||
-                    currentWc.IsContainerCheckout(paths) ||
-                    IsDescendantOfTrunk(currentWc.RepoPath, paths))
+                    !currentWc.IsOperationRoot(paths))
                 {
-                    SafeLog(log, "[Switch] Aborted: operation directory is not a branch root.");
+                    SafeLog(log, "[Switch] Aborted: operation directory is not a trunk/branch/tag root.");
+                    if (currentWc != null)
+                    {
+                        SafeLog(log, "[Switch] " +
+                            SvnLayoutResolver.DescribeOperationRootProblem(
+                                currentWc.RepoPath, paths));
+                    }
+
                     return false;
                 }
 
@@ -381,10 +380,12 @@ namespace SVN.Core
                     return false;
                 }
 
-                if (IsContainerRepoPath(targetRepoPath, paths) ||
-                    IsDescendantOfTrunk(targetRepoPath, paths))
+                if (!SvnLayoutResolver.IsOperationRoot(
+                        targetRepoPath, paths))
                 {
-                    SafeLog(log, $"[Switch] Aborted: target '{targetRepoPath}' is not a trunk/branch/tag root.");
+                    SafeLog(log, "[Switch] Aborted: target is not a trunk/branch/tag root: " +
+                        SvnLayoutResolver.DescribeOperationRootProblem(
+                            targetRepoPath, paths));
                     return false;
                 }
 
@@ -866,61 +867,16 @@ namespace SVN.Core
             if (!SvnLayoutResolver.TryNormalizeRepoPath(name, out string p, out string err))
                 throw new SvnPathException(err);
 
-            string trunkName = PathName(paths.TrunkPath, "trunk");
-            string branchesName = PathName(paths.BranchesPath, "branches");
-            string tagsName = PathName(paths.TagsPath, "tags");
-
-            var candidates = new List<string>();
-
-            if (string.Equals(p, paths.TrunkRepoPath, StringComparison.Ordinal) ||
-                string.Equals(p, trunkName, StringComparison.Ordinal))
-            {
-                if (isTag)
-                    throw new SvnPathException($"'{name}' is trunk, not a tag.");
-
-                candidates.Add(paths.TrunkRepoPath);
-            }
-            else if (p.StartsWith(paths.BranchesRepoPath + "/", StringComparison.Ordinal))
-            {
-                if (isTag)
-                    throw new SvnPathException($"'{name}' is a branch path, not a tag.");
-
-                candidates.Add(p);
-            }
-            else if (p.StartsWith(paths.TagsRepoPath + "/", StringComparison.Ordinal))
-            {
-                candidates.Add(p);
-            }
-            else if (p.StartsWith(branchesName + "/", StringComparison.Ordinal))
-            {
-                if (isTag)
-                    throw new SvnPathException($"'{name}' is a branch path, not a tag.");
-
-                candidates.Add(SvnLayoutResolver.ResolveSourceRepoPath(p, paths));
-            }
-            else if (p.StartsWith(tagsName + "/", StringComparison.Ordinal))
-            {
-                candidates.Add(SvnLayoutResolver.ResolveSourceRepoPath(p, paths));
-            }
-            else if (p.StartsWith(trunkName + "/", StringComparison.Ordinal))
-            {
-                throw new SvnPathException(
-                    $"'{name}' is a subfolder of trunk, not a switch target.");
-            }
-            else
-            {
-                // Bare and nested names: "New" and "feature/New" both
-                // resolve under branches/ (and tags/ when ambiguous).
-                if (isTag)
-                {
-                    candidates.Add($"{paths.TagsRepoPath}/{p}");
-                }
-                else
-                {
-                    candidates.Add($"{paths.BranchesRepoPath}/{p}");
-                    candidates.Add($"{paths.TagsRepoPath}/{p}");
-                }
-            }
+            // One resolver for every layout: classic branches/<name>,
+            // branches/feature/<name>, hotfixes/<name>,
+            // shelves/<team>/<name>, exact roots and trunk.
+            // A bare name may produce several candidates; existence
+            // and ambiguity are decided below, as before.
+            List<string> candidates = SvnLayoutResolver
+                .GetSwitchCandidates(name, paths, isTag)
+                .Select(candidate => RequireOperationRoot(candidate, paths))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
 
             var existing = new List<string>();
             var checkedPaths = new List<string>();
@@ -952,15 +908,24 @@ namespace SVN.Core
                 "POSSIBLE CAUSES:\n" +
                 "1. Branch/tag with this exact name does not exist (click 'Refresh' in the Branch panel).\n" +
                 "2. Name is case-sensitive (e.g., 'new' vs 'New').\n" +
-                "3. The branch is nested (e.g., 'feature/New' instead of just 'New').\n" +
+                "3. Nested names need a configured pattern (e.g. 'branches/feature/*') or a full repo-relative path.\n" +
                 "4. Repository has a custom structure (check Settings > Path Settings).");
         }
 
-        private static string PathName(string value, string fallback)
+        private static string RequireOperationRoot(
+            string repoPath,
+            SvnPathSettings paths)
         {
-            string trimmed = (value ?? string.Empty).Trim().Trim('/');
-            return trimmed.Length == 0 ? fallback : trimmed;
+            if (!SvnLayoutResolver.IsOperationRoot(repoPath, paths))
+            {
+                throw new SvnPathException(
+                    SvnLayoutResolver.DescribeOperationRootProblem(
+                        repoPath, paths));
+            }
+
+            return repoPath;
         }
+
 
         private static async Task<bool> RemotePathExistsAsync(
             string url, string opDir, CancellationToken token)
@@ -1136,38 +1101,8 @@ namespace SVN.Core
             return root;
         }
 
-        private static bool IsContainerRepoPath(
-            string repoPath,
-            SvnPathSettings paths)
-        {
-            if (string.IsNullOrEmpty(repoPath) || paths == null)
-                return true;
 
-            return string.Equals(repoPath, paths.LayoutRootNorm, StringComparison.Ordinal) ||
-                   string.Equals(repoPath, paths.BranchesRepoPath, StringComparison.Ordinal) ||
-                   string.Equals(repoPath, paths.TagsRepoPath, StringComparison.Ordinal) ||
-                   IsAncestor(repoPath, paths.TrunkRepoPath) ||
-                   IsAncestor(repoPath, paths.BranchesRepoPath) ||
-                   IsAncestor(repoPath, paths.TagsRepoPath);
-        }
 
-        private static bool IsDescendantOfTrunk(
-            string repoPath,
-            SvnPathSettings paths)
-        {
-            return !string.IsNullOrEmpty(repoPath) &&
-                   paths != null &&
-                   repoPath.StartsWith(
-                       paths.TrunkRepoPath + "/",
-                       StringComparison.Ordinal);
-        }
-
-        private static bool IsAncestor(string ancestor, string path)
-        {
-            return !string.IsNullOrEmpty(ancestor) &&
-                   !string.IsNullOrEmpty(path) &&
-                   path.StartsWith(ancestor + "/", StringComparison.Ordinal);
-        }
 
         private static void SafeLog(Action<string> log, string message)
         {

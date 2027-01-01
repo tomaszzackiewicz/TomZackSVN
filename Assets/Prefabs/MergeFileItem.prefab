@@ -433,6 +433,8 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::MergeFileItem
   filePathText: {fileID: 4445095602757592276}
   stateText: {fileID: 441647039279475062}
+  showStateName: 1
+  stateColumnWidth: 118
 --- !u!114 &324316107767510900
 MonoBehaviour:
   m_ObjectHideFlags: 0

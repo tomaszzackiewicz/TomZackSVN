@@ -118,20 +118,15 @@ namespace SVN.Core
                     $"Failed to read 'svn info' in '{opDir}': {ex.Message}", ex);
             }
 
-            if (wc == null || wc.IsContainerCheckout(paths))
+            if (wc == null || !wc.IsOperationRoot(paths))
             {
                 throw new SvnPathException(
-                    "Operation directory is a container checkout ('" +
-                    (wc?.RelativeUrl ?? "unknown") + "', " + opDir +
-                    "), not a branch root. Auto-anchor did not resolve it.");
-            }
-
-            if (IsDescendantOfTrunk(wc.RepoPath, paths))
-            {
-                throw new SvnPathException(
-                    "Operation directory is a subfolder of trunk ('" +
-                    wc.RelativeUrl + "', " + opDir +
-                    "), not an operation root.");
+                    "Operation directory is not a trunk/branch/tag root ('" +
+                    (wc?.RelativeUrl ?? "unknown") + "', " + opDir + "). " +
+                    (wc == null
+                        ? "Auto-anchor did not resolve it."
+                        : SvnLayoutResolver.DescribeOperationRootProblem(
+                            wc.RepoPath, paths)));
             }
 
             if (string.IsNullOrWhiteSpace(wc.Url))
@@ -285,16 +280,12 @@ namespace SVN.Core
             string candidate,
             SvnMergeContext ctx)
         {
-            if (IsContainerRepoPath(candidate, ctx.Paths))
+            if (!SvnLayoutResolver.IsMergeSourceRoot(candidate, ctx.Paths))
             {
                 throw new SvnPathException(
-                    $"Merge source '{candidate}' is a container, not a trunk/branch/tag root.");
-            }
-
-            if (IsDescendantOfTrunk(candidate, ctx.Paths))
-            {
-                throw new SvnPathException(
-                    $"Merge source '{candidate}' is a subfolder of trunk, not an operation root.");
+                    "Merge source is not a trunk/branch/tag root: " +
+                    SvnLayoutResolver.DescribeOperationRootProblem(
+                        candidate, ctx.Paths));
             }
 
             if (!string.IsNullOrWhiteSpace(ctx.Wc?.RepoPath) &&
@@ -331,6 +322,9 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
+                if (IsPathNotFoundError(ex.Message))
+                    return result;
+
                 result.Error = ex.Message;
                 return result;
             }
@@ -339,7 +333,10 @@ namespace SVN.Core
 
             if (!string.IsNullOrEmpty(svnError))
             {
-                if (IsPathNotFoundError(svnError))
+                // Check the full output: the not-found detail is in the
+                // W170000 warning line, while ExtractSvnError returns
+                // only the trailing E200009 line.
+                if (IsPathNotFoundError(output) || IsPathNotFoundError(svnError))
                     return result;
 
                 result.Error = svnError;
@@ -638,45 +635,8 @@ namespace SVN.Core
             return opDir.Trim();
         }
 
-        private static bool IsContainerRepoPath(
-            string repoPath,
-            SvnPathSettings paths)
-        {
-            if (string.IsNullOrEmpty(repoPath))
-                return true;
 
-            if (string.Equals(repoPath, paths.LayoutRootNorm, StringComparison.Ordinal) ||
-                string.Equals(repoPath, paths.BranchesRepoPath, StringComparison.Ordinal) ||
-                string.Equals(repoPath, paths.TagsRepoPath, StringComparison.Ordinal) ||
-                IsAncestor(repoPath, paths.TrunkRepoPath) ||
-                IsAncestor(repoPath, paths.BranchesRepoPath) ||
-                IsAncestor(repoPath, paths.TagsRepoPath))
-            {
-                return true;
-            }
 
-            string lastSegment = repoPath.Substring(repoPath.LastIndexOf('/') + 1);
-            string branchesLeaf = paths.BranchesRepoPath.Split('/').Last();
-            string tagsLeaf = paths.TagsRepoPath.Split('/').Last();
-
-            return !string.Equals(repoPath, paths.TrunkRepoPath, StringComparison.Ordinal) &&
-                   (string.Equals(lastSegment, branchesLeaf, StringComparison.Ordinal) ||
-                    string.Equals(lastSegment, tagsLeaf, StringComparison.Ordinal));
-        }
-
-        private static bool IsDescendantOfTrunk(
-            string repoPath,
-            SvnPathSettings paths)
-        {
-            return IsAncestor(paths.TrunkRepoPath, repoPath);
-        }
-
-        private static bool IsAncestor(string ancestor, string path)
-        {
-            return !string.IsNullOrEmpty(ancestor) &&
-                   !string.IsNullOrEmpty(path) &&
-                   path.StartsWith(ancestor + "/", StringComparison.Ordinal);
-        }
 
         private static string NormalizeRepoPathText(string value)
         {
@@ -747,7 +707,11 @@ namespace SVN.Core
         {
             return svnError.IndexOf("E160013", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    svnError.IndexOf("E170000", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   svnError.IndexOf("W170000", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   svnError.IndexOf("E200009", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   svnError.IndexOf("non-existent", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    svnError.IndexOf("path not found", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   svnError.IndexOf("not found", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    svnError.IndexOf("doesn't exist", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    svnError.IndexOf("does not exist", StringComparison.OrdinalIgnoreCase) >= 0;
         }

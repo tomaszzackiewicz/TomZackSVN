@@ -541,7 +541,7 @@ namespace SVN.Core
                     if (string.IsNullOrWhiteSpace(owner))
                         continue;
 
-                    string normalizedSvnPath = svnPath.Replace('\\', '/');
+                    string normalizedSvnPath = svnPath.Replace((char)92, '/');
                     string relativePath = NormalizePath(normalizedSvnPath, cleanRoot);
 
                     locks.Add(new SVNLockDetails
@@ -599,38 +599,80 @@ namespace SVN.Core
 
                 if (isLocked)
                 {
+                    bool unlocked = false;
                     try
                     {
                         await SvnRunner.RunAsync($"unlock {QuoteArg(fullPath)}", root, token: cts.Token)
                             .ConfigureAwait(false);
+                        unlocked = true;
                     }
-                    catch (Exception ex) when (IsNotLockedError(ex))
+                    catch (Exception ex) when (IsNotLockedError(ex) || IsForeignLockError(ex))
                     {
-                        SVNStatus.ClearLockCache();
-                        await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                        PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
-                        LogToLockPanel($"<color=#FFA500>Already unlocked:</color> {SanitizeForLog(elementName)}");
-                        return;
-                    }
-                    catch (Exception ex) when (IsForeignLockError(ex))
-                    {
-                        string owner = ExtractLockOwnerFromError(ex.Message);
-                        SVNStatus.ClearLockCache();
-                        await RefreshLockCacheAsync(true).ConfigureAwait(false);
-                        PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                        // Zwykły unlock nie przeszedł. Najczęstsza przyczyna:
+                        // lock jest Twój na serwerze, ale tokenu nie ma w tej
+                        // kopii roboczej. Weryfikujemy właściciela na serwerze
+                        // i tylko dla własnego locka robimy unlock --force.
+                        var serverLocks = await GetDetailedLocks(root, cts.Token).ConfigureAwait(false);
+                        if (serverLocks == null)
+                        {
+                            LogToLockPanel(
+                                $"<color=#FFA500>[Lock]</color> Cannot verify server lock for " +
+                                $"{SanitizeForLog(elementName)} — unlock aborted. SVN: {SanitizeForLog(ex.Message)}");
+                            SVNStatus.ClearLockCache();
+                            await RefreshLockCacheAsync(true).ConfigureAwait(false);
+                            PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                            return;
+                        }
+
+                        string normalizedRelative = NormalizePath(relative, root);
+                        var serverLock = serverLocks.FirstOrDefault(l =>
+                            l != null &&
+                            string.Equals(NormalizePath(l.Path, root), normalizedRelative,
+                                StringComparison.OrdinalIgnoreCase));
+
+                        if (serverLock == null)
+                        {
+                            SVNStatus.ClearLockCache();
+                            await RefreshLockCacheAsync(true).ConfigureAwait(false);
+                            PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                            LogToLockPanel($"<color=#FFA500>Already unlocked:</color> {SanitizeForLog(elementName)}");
+                            return;
+                        }
+
+                        string owner = (serverLock.Owner ?? "").Trim();
+                        string me = (svnManager?.CurrentUserName ?? "").Trim();
+                        bool ownerIsMe = !string.IsNullOrWhiteSpace(me) &&
+                            owner.Equals(me, StringComparison.OrdinalIgnoreCase);
+
+                        if (!ownerIsMe)
+                        {
+                            SVNStatus.ClearLockCache();
+                            await RefreshLockCacheAsync(true).ConfigureAwait(false);
+                            PostToMainThread(() => svnManager?.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                            LogToLockPanel(
+                                $"<color=#8B0000>[Lock]</color> {SanitizeForLog(elementName)} is now locked by " +
+                                $"<b>{SanitizeForLog(owner.Length > 0 ? owner : "another user")}</b>. Use Steal.");
+                            return;
+                        }
+
                         LogToLockPanel(
-                            $"<color=#8B0000>[Lock]</color> {SanitizeForLog(elementName)} is now locked by " +
-                            $"<b>{SanitizeForLog(owner ?? "another user")}</b>. Use Steal.");
-                        return;
+                            $"<color=#FFA500>[Lock]</color> Own lock without local token: " +
+                            $"{SanitizeForLog(elementName)} — forcing unlock.");
+                        await SvnRunner.RunAsync($"unlock --force {QuoteArg(fullPath)}", root, token: cts.Token)
+                            .ConfigureAwait(false);
+                        unlocked = true;
                     }
 
-                    SVNStatus.ClearLockCache();
-                    PostToMainThread(() =>
+                    if (unlocked)
                     {
-                        element.LockedByMe = false;
-                        element.LockedByOther = false;
-                    });
-                    LogToLockPanel($"<color=green>Unlocked:</color> {SanitizeForLog(elementName)}");
+                        SVNStatus.ClearLockCache();
+                        PostToMainThread(() =>
+                        {
+                            element.LockedByMe = false;
+                            element.LockedByOther = false;
+                        });
+                        LogToLockPanel($"<color=green>Unlocked:</color> {SanitizeForLog(elementName)}");
+                    }
                 }
                 else
                 {
@@ -683,8 +725,8 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(path))
                 return "";
 
-            string p = path.Trim().Trim('"', '\'').Replace('\\', '/').Trim();
-            string r = (root ?? "").Trim().Trim('"', '\'').Replace('\\', '/').TrimEnd('/');
+            string p = path.Trim().Trim('"', (char)39).Replace((char)92, '/').Trim();
+            string r = (root ?? "").Trim().Trim('"', (char)39).Replace((char)92, '/').TrimEnd('/');
 
             if (string.IsNullOrEmpty(p))
                 return "";
@@ -1225,7 +1267,7 @@ namespace SVN.Core
         {
             scopeError = null;
 
-            string s = (input ?? "").Trim().Trim('"', '\'').Replace('\\', '/').Trim().TrimEnd('/');
+            string s = (input ?? "").Trim().Trim('"', (char)39).Replace((char)92, '/').Trim().TrimEnd('/');
 
             if (string.IsNullOrWhiteSpace(s))
             {
@@ -1236,7 +1278,7 @@ namespace SVN.Core
             if (s == ".")
                 return "";
 
-            string r = (root ?? "").Trim().Trim('"', '\'').Replace('\\', '/').TrimEnd('/');
+            string r = (root ?? "").Trim().Trim('"', (char)39).Replace((char)92, '/').TrimEnd('/');
 
             if (!string.IsNullOrEmpty(r))
             {
@@ -1264,8 +1306,8 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(path))
                 return "";
 
-            string p = path.Trim().Trim('"', '\'').Replace('\\', '/').Trim();
-            string r = (root ?? "").Trim().Trim('"', '\'').Replace('\\', '/').TrimEnd('/');
+            string p = path.Trim().Trim('"', (char)39).Replace((char)92, '/').Trim();
+            string r = (root ?? "").Trim().Trim('"', (char)39).Replace((char)92, '/').TrimEnd('/');
 
             if (string.IsNullOrWhiteSpace(p))
                 return "";
@@ -1294,8 +1336,8 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(path))
                 return false;
 
-            string p = path.Replace('\\', '/').Trim().TrimStart('/').TrimEnd('/');
-            string s = (scopeRel ?? "").Replace('\\', '/').Trim().Trim('/');
+            string p = path.Replace((char)92, '/').Trim().TrimStart('/').TrimEnd('/');
+            string s = (scopeRel ?? "").Replace((char)92, '/').Trim().Trim('/');
 
             if (string.IsNullOrEmpty(s))
                 return true;
@@ -1315,8 +1357,8 @@ namespace SVN.Core
             if (string.IsNullOrWhiteSpace(path))
                 return "";
 
-            string cleanPath = path.Trim().Trim('"', '\'').Replace('\\', '/');
-            string cleanRoot = (root ?? "").Trim().Trim('"', '\'').Replace('\\', '/').TrimEnd('/');
+            string cleanPath = path.Trim().Trim('"', (char)39).Replace((char)92, '/');
+            string cleanRoot = (root ?? "").Trim().Trim('"', (char)39).Replace((char)92, '/').TrimEnd('/');
 
             if (string.IsNullOrWhiteSpace(cleanRoot))
                 return cleanPath;
@@ -1619,7 +1661,7 @@ namespace SVN.Core
                 if (idx < 0) continue;
 
                 int start = idx + marker.Length;
-                int end = errorMsg.IndexOf('\'', start);
+                int end = errorMsg.IndexOf((char)39, start);
                 if (end > start)
                     return errorMsg.Substring(start, end - start).Trim();
             }

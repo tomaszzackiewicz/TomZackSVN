@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -10,6 +11,8 @@ namespace SVN.Core
     {
         private int _isBusy = 0;
         private int _disposed = 0;
+        private int _loadGeneration = 0;
+        private int _checkoutInProgress = 0;
         private CancellationTokenSource _loadCts;
         private ProjectSelectionPanel _cachedSelectionPanel;
 
@@ -19,9 +22,12 @@ namespace SVN.Core
         {
             if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
 
-            if (Interlocked.CompareExchange(ref _isBusy, 1, 0) == 1)
+            // FIX: blokujemy tylko checkout. Przelaczanie istniejacego WC
+            // ma anulowac poprzednie ladowanie, a nie dostawac
+            // "Another operation is running" przez kilkanascie sekund.
+            if (Volatile.Read(ref _checkoutInProgress) == 1)
             {
-                LogLineSafe("<color=#8B0000>>Another operation is running. Please wait.</color>");
+                LogLineSafe("<color=#8B0000>>Checkout in progress. Please wait.</color>");
                 return;
             }
 
@@ -50,49 +56,107 @@ namespace SVN.Core
             }
             catch
             {
-                Interlocked.Exchange(ref _isBusy, 0);
                 return;
             }
+
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                LogLineSafe("<color=#FFAA00>Error:</color> Invalid destination path!");
+                return;
+            }
+
+            // FIX: klucz TEGO projektu przed jakimkolwiek svn, na main thread.
+            // Async leci juz przez Task.Run, wiec ustawianie KeyPath w srodku
+            // LoadRepoPathAndRefreshAsync byloby z watku tla.
+            string previousKeyPath = SvnRunner.KeyPath ?? string.Empty;
+            SvnRunner.KeyPath = keyPath ?? string.Empty;
+
+            int generation = Interlocked.Increment(ref _loadGeneration);
+            Interlocked.Exchange(ref _isBusy, 1);
 
             var newCts = new CancellationTokenSource();
             var oldCts = Interlocked.Exchange(ref _loadCts, newCts);
             ScheduleCancelAndDispose(oldCts);
 
-            var token = newCts.Token;
+            // FIX: natychmiastowa reakcja na klikniecie. Napis ustawiamy
+            // PRZED LoadProject, wiec render statusu go nadpisze.
+            if (svnUI?.TreeDisplay != null)
+                SVNLogBridge.UpdateUIField(svnUI.TreeDisplay, "<i>Loading changes...</i>", "TREE", append: false);
+            svnManager?.PanelHandler?.Button_CloseLoad();
 
-            _ = LoadRepoPathAndRefreshAsync(path, manualUrl, keyPath, token).ContinueWith(t =>
-            {
-                Interlocked.Exchange(ref _isBusy, 0);
-
-                var currentCts = Interlocked.CompareExchange(ref _loadCts, null, newCts);
-                if (ReferenceEquals(currentCts, newCts))
-                    ScheduleCancelAndDispose(newCts);
-
-                if (t.IsFaulted && !SVNLogBridge.IsShuttingDown)
+            _ = Task.Run(() => LoadRepoPathAndRefreshAsync(path, manualUrl, keyPath, previousKeyPath, generation, newCts.Token))
+                .ContinueWith(t =>
                 {
-                    var baseEx = t.Exception?.GetBaseException();
-                    if (baseEx is not OperationCanceledException)
+                    if (Volatile.Read(ref _loadGeneration) != generation) return;
+
+                    Interlocked.Exchange(ref _isBusy, 0);
+
+                    // FIX: nie dispose'ujemy newCts tutaj, bo DetectUrlInBackgroundAsync
+                    // uzywa tokenu z tego zrodla jeszcze po zakonczeniu loadu.
+                    // Stary CTS sprzata nastepne ladowanie albo Dispose.
+                    if (t.IsFaulted && !SVNLogBridge.IsShuttingDown)
                     {
-                        EnqueueOnMainThread(() =>
-                            LogErrorSafe($"[SVNLoad] Operation failed: {baseEx?.Message ?? "Unknown"}"));
+                        var baseEx = t.Exception?.GetBaseException();
+                        if (baseEx is not OperationCanceledException)
+                        {
+                            EnqueueOnMainThread(() =>
+                                LogErrorSafe($"[SVNLoad] Operation failed: {baseEx?.Message ?? "Unknown"}"));
+                        }
                     }
-                }
-            }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
         }
 
-        private async Task LoadRepoPathAndRefreshAsync(string path, string manualUrl, string keyPath, CancellationToken token)
+        private async Task LoadRepoPathAndRefreshAsync(string path, string manualUrl, string keyPath, string previousKeyPath, int generation, CancellationToken token)
         {
-            if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+            bool loadedProject = false;
+
+            bool IsCurrent()
+            {
+                try
+                {
+                    return generation == Volatile.Read(ref _loadGeneration) &&
+                           !token.IsCancellationRequested &&
+                           Volatile.Read(ref _disposed) == 0 &&
+                           !SVNLogBridge.IsShuttingDown;
+                }
+                catch { return false; }
+            }
+
+            void ShowTreeError(string msg)
+            {
+                EnqueueOnMainThread(() =>
+                {
+                    if (!IsCurrent()) return;
+                    if (svnUI?.TreeDisplay != null)
+                        SVNLogBridge.UpdateUIField(svnUI.TreeDisplay, msg, "TREE", append: false);
+                });
+            }
+
+            void RestoreKeyIfNotLoaded()
+            {
+                EnqueueOnMainThread(() =>
+                {
+                    if (generation != Volatile.Read(ref _loadGeneration)) return;
+                    if (!loadedProject)
+                        SvnRunner.KeyPath = previousKeyPath ?? string.Empty;
+                });
+            }
+
+            if (!IsCurrent()) return;
 
             if (string.IsNullOrEmpty(path) || !Directory.Exists(path))
             {
                 LogLineSafe("<color=#FFAA00>Error:</color> Invalid destination path!");
+                ShowTreeError("<color=#FFAA00>Invalid destination path.</color>");
+                RestoreKeyIfNotLoaded();
                 return;
             }
 
             if (!string.IsNullOrEmpty(manualUrl) && !IsValidSvnUrl(manualUrl))
             {
                 LogLineSafe("<color=#FFAA00>Error:</color> Invalid SVN URL. Expected svn://, svn+ssh://, http:// or https://.");
+                ShowTreeError("<color=#FFAA00>Invalid SVN URL.</color>");
+                RestoreKeyIfNotLoaded();
                 return;
             }
 
@@ -100,13 +164,11 @@ namespace SVN.Core
 
             try
             {
-                token.ThrowIfCancellationRequested();
-
                 string normalizedPath = path.Replace('\\', '/').TrimEnd('/');
 
                 EnqueueOnMainThread(() =>
                 {
-                    if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+                    if (!IsCurrent()) return;
                     if (svnUI?.LoadDestFolderInput != null)
                         svnUI.LoadDestFolderInput.SetTextWithoutNotify(normalizedPath);
                 });
@@ -116,6 +178,8 @@ namespace SVN.Core
                 if (!hasSvnFolder && string.IsNullOrWhiteSpace(manualUrl))
                 {
                     LogLineSafe("<color=#FFAA00>Error:</color> Path is not a repository and no URL provided!");
+                    ShowTreeError("<color=#FFAA00>Path is not a repository and no URL provided.</color>");
+                    RestoreKeyIfNotLoaded();
                     return;
                 }
 
@@ -138,28 +202,30 @@ namespace SVN.Core
                         LogLineSafe("<color=#8B0000>>Note:</color> Folder not empty. Merging with existing files...");
 
                     LogLineSafe("<color=yellow>Starting Checkout...</color>");
-                    await SvnRunner.RunAsync($"checkout \"{manualUrl}\" .{forceFlag}", normalizedPath, token: token).ConfigureAwait(false);
+                    Interlocked.Exchange(ref _checkoutInProgress, 1);
+                    try
+                    {
+                        await SvnRunner.RunAsync($"checkout \"{manualUrl}\" .{forceFlag}", normalizedPath, token: token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _checkoutInProgress, 0);
+                    }
                     LogLineSafe("<color=green>Checkout completed!</color>");
                 }
-                else if (string.IsNullOrWhiteSpace(manualUrl))
-                {
-                    if (svnManager != null)
-                        await svnManager.RefreshRepositoryInfo().ConfigureAwait(false);
-                }
-                else
+                else if (!string.IsNullOrWhiteSpace(manualUrl))
                 {
                     LogLineSafe(
                         $"<color=#88CCFF>[SVNLoad]</color> Using user-provided URL (ignoring working-copy metadata): {manualUrl}");
                 }
 
-                token.ThrowIfCancellationRequested();
-                if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+                // FIX: bez GetRepoUrl tutaj. To svn info --xml przez siec
+                // i trzymalo przelaczanie projektu do timeoutu 15 s, mimo ze
+                // URL nie jest potrzebny do zaladowania working copy.
+                // Wykrywanie URL idzie w tle po LoadProject.
+                if (!IsCurrent()) return;
 
-                string urlForProject = !string.IsNullOrWhiteSpace(manualUrl)
-                    ? manualUrl
-                    : (svnManager?.RepositoryUrl ?? string.Empty);
-
-                string urlSnapshot = urlForProject;
+                string urlForProject = manualUrl ?? string.Empty;
                 string keySnapshot = keyPath;
 
                 string displayName = SVNProjectNaming.BuildDisplayName(urlForProject, normalizedPath);
@@ -174,38 +240,53 @@ namespace SVN.Core
                     privateKeyPath = keySnapshot
                 };
 
+                // LoadProject w srodku robi InitializeActiveProject, a tam jest
+                // juz pelny RefreshStatus. SVNLoad nie doklada zadnego drugiego
+                // refreshu: wczesniej RefreshStatusAfterLoadAsync odpalal kolejny
+                // pelny status 250 ms po loadzie i to on wygladal jak zawieszenie.
+                var loadSw = Stopwatch.StartNew();
                 bool loaded = svnManager != null && await svnManager.LoadProject(project).ConfigureAwait(false);
+                loadSw.Stop();
+
                 if (!loaded)
                 {
-                    LogLineSafe("<color=#FFAA00>Error:</color> Project could not be loaded (working copy invalid).");
+                    if (IsCurrent())
+                    {
+                        LogLineSafe("<color=#FFAA00>Error:</color> Project could not be loaded (working copy invalid).");
+                        ShowTreeError("<color=#FFAA00>Project could not be loaded (working copy invalid).</color>");
+                    }
+                    RestoreKeyIfNotLoaded();
                     return;
                 }
 
-                SvnRunner.KeyPath = keySnapshot;
+                loadedProject = true;
 
-                // === AUTO-DETECT Path Settings po załadowaniu projektu ===
-                try
+                if (!IsCurrent()) return;
+
+                LogLineSafe($"<color=#88CCFF>[SVNLoad]</color> LoadProject took {loadSw.ElapsedMilliseconds} ms.");
+
+                // FIX: bez fallbacku na svnManager.RepositoryUrl. RefreshRepositoryInfo
+                // idzie w tle, wiec RepositoryUrl moze byc jeszcze URL-em starego
+                // projektu i zapisalby sie do nowego. Pusty URL nie kasuje
+                // zapisanego, a wykryty dochodzi z DetectUrlInBackgroundAsync.
+                string urlSnapshot = urlForProject;
+
+                // FIX: rejestracja i RefreshList w osobnych akcjach dispatchera.
+                // Panel jest juz zamkniety od klikniecia, nie zamykamy go tu
+                // drugi raz, bo uzytkownik mogl go w miedzyczasie otworzyc.
+                EnqueueOnMainThread(() =>
                 {
-                    var settingsModule = svnManager?.GetModule<SVNSettings>();
-                    if (settingsModule != null)
-                    {
-                        LogLineSafe("<color=blue>[SVNLoad]</color> Auto-detecting path settings...");
-                        settingsModule.AutoDetectPathsAfterProjectLoad();
-                    }
-                }
-                catch (Exception autoEx)
-                {
-                    LogLineSafe($"<color=#FFAA00>[SVNLoad]</color> Auto-detect skipped: {autoEx.Message}");
-                }
+                    if (!IsCurrent()) return;
+
+                    RegisterProjectInList(normalizedPath, keySnapshot, urlSnapshot);
+
+                    if (svnUI?.LoadRepoUrlInput != null && !string.IsNullOrWhiteSpace(urlSnapshot))
+                        svnUI.LoadRepoUrlInput.SetTextWithoutNotify(urlSnapshot);
+                });
 
                 EnqueueOnMainThread(() =>
                 {
-                    if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
-
-                    if (svnUI?.TreeDisplay != null)
-                        SVNLogBridge.UpdateUIField(svnUI.TreeDisplay, "<i>Loading changes...</i>", "TREE", append: false);
-
-                    RegisterProjectInList(normalizedPath, keySnapshot, urlSnapshot);
+                    if (!IsCurrent()) return;
 
                     if (_cachedSelectionPanel == null)
                     {
@@ -214,46 +295,103 @@ namespace SVN.Core
                     }
 
                     _cachedSelectionPanel?.RefreshList();
-
-                    if (svnUI?.LoadRepoUrlInput != null)
-                        svnUI.LoadRepoUrlInput.SetTextWithoutNotify(urlSnapshot);
                 });
 
                 LogLineSafe("<color=green>SUCCESS:</color> System synchronized.");
 
-                try
-                {
-                    await Task.Delay(250, token).ConfigureAwait(false);
-                    if (svnManager != null && Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
-                        await svnManager.RefreshStatus(force: true).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception refreshEx)
-                {
-                    LogErrorSafe($"[SVNLoad] Post-load refresh failed: {refreshEx.Message}");
-                }
+                // Auto-detect dopiero po zamknieciu panelu i w tle, zeby skan
+                // katalogow nie blokowal zwolnienia _isBusy ani przelaczania.
+                _ = AutoDetectPathsInBackgroundAsync(normalizedPath, generation);
 
-                if (svnManager?.PanelHandler != null)
-                {
-                    await Task.Delay(300, token).ConfigureAwait(false);
-                    EnqueueOnMainThread(() =>
-                    {
-                        if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
-                            svnManager?.PanelHandler?.Button_CloseLoad();
-                    });
-                }
+                if (string.IsNullOrWhiteSpace(manualUrl))
+                    _ = DetectUrlInBackgroundAsync(normalizedPath, keySnapshot, generation, token);
             }
             catch (OperationCanceledException)
             {
-                LogLineSafe("<color=#8B0000>>[SVNLoad] Operation canceled.</color>");
+                if (IsCurrent())
+                    LogLineSafe("<color=#8B0000>>[SVNLoad] Operation canceled.</color>");
+                RestoreKeyIfNotLoaded();
             }
             catch (Exception ex)
             {
+                RestoreKeyIfNotLoaded();
+                if (!IsCurrent()) return;
                 LogOutputSafe($"<color=#FFAA00>Operation Failed:</color> {ex.Message}");
                 LogErrorOutputSafe($"[SVN] Load Error: {ex}");
+                ShowTreeError("<color=red>Load failed. See output log.</color>");
+            }
+        }
+
+        private async Task DetectUrlInBackgroundAsync(string normalizedPath, string keySnapshot, int generation, CancellationToken token)
+        {
+            try
+            {
+                // Bez timeoutu. Token anuluje sie przy nastepnym
+                // przelaczeniu projektu albo zamykaniu aplikacji.
+                string detectedUrl = await SvnRunner.GetRepoUrlAsync(normalizedPath, token)
+                    .ConfigureAwait(false);
+
+                if (string.IsNullOrWhiteSpace(detectedUrl)) return;
+                if (generation != Volatile.Read(ref _loadGeneration)) return;
+
+                string currentDir = (svnManager?.WorkingDir ?? string.Empty)
+                    .Replace('\\', '/')
+                    .TrimEnd('/');
+                if (!string.Equals(currentDir, normalizedPath, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                if (svnManager?.CurrentProject != null)
+                    svnManager.CurrentProject.repoUrl = detectedUrl;
+
+                EnqueueOnMainThread(() =>
+                {
+                    if (generation != Volatile.Read(ref _loadGeneration)) return;
+                    RegisterProjectInList(normalizedPath, keySnapshot, detectedUrl);
+                    if (svnUI?.LoadRepoUrlInput != null)
+                        svnUI.LoadRepoUrlInput.SetTextWithoutNotify(detectedUrl);
+                });
+            }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex)
+            {
+                if (!SVNLogBridge.IsShuttingDown)
+                    LogLineSafe($"<color=#FFAA00>[SVNLoad]</color> Repository URL detection skipped: {ex.Message}");
+            }
+        }
+
+        private async Task AutoDetectPathsInBackgroundAsync(string expectedDir, int generation)
+        {
+            try
+            {
+                await Task.Yield();
+
+                if (svnManager == null ||
+                    generation != Volatile.Read(ref _loadGeneration) ||
+                    Volatile.Read(ref _disposed) == 1 ||
+                    SVNLogBridge.IsShuttingDown)
+                {
+                    return;
+                }
+
+                string currentDir = (svnManager.WorkingDir ?? string.Empty)
+                    .Replace('\\', '/')
+                    .TrimEnd('/');
+
+                if (!string.Equals(currentDir, expectedDir, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                var settingsModule = svnManager.GetModule<SVNSettings>();
+                if (settingsModule == null)
+                    return;
+
+                LogLineSafe("<color=blue>[SVNLoad]</color> Auto-detecting path settings...");
+                settingsModule.AutoDetectPathsAfterProjectLoad();
+            }
+            catch (Exception autoEx)
+            {
+                if (!SVNLogBridge.IsShuttingDown)
+                    LogLineSafe($"<color=#FFAA00>[SVNLoad]</color> Auto-detect skipped: {autoEx.Message}");
             }
         }
 
@@ -263,14 +401,17 @@ namespace SVN.Core
 
             ProjectSettings.AddOrUpdateProject(path, (p, created) =>
             {
-                if (created)
+                if (created || string.IsNullOrWhiteSpace(p.projectName))
                 {
                     string auto = SVNProjectNaming.BuildDisplayName(url, path);
                     if (!string.IsNullOrWhiteSpace(auto))
                         p.projectName = auto;
                 }
 
-                p.repoUrl = url;
+                // FIX: pusty URL nie kasuje zapisanego adresu repozytorium.
+                if (!string.IsNullOrWhiteSpace(url))
+                    p.repoUrl = url;
+
                 p.privateKeyPath = key;
                 p.lastOpened = DateTime.UtcNow;
             });
@@ -313,6 +454,7 @@ namespace SVN.Core
             if (Interlocked.Exchange(ref _disposed, 1) == 1)
                 return;
 
+            Interlocked.Increment(ref _loadGeneration);
             _cachedSelectionPanel = null;
             ScheduleCancelAndDispose(Interlocked.Exchange(ref _loadCts, null));
             GC.SuppressFinalize(this);

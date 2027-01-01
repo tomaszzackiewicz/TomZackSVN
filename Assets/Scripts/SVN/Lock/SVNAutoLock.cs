@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -19,6 +20,9 @@ namespace SVN.Core
         private const int LogThrottleMs = 60000;
 
         private int _enabledFlag;
+        private string _enabledRoot;
+        private int _manualToggleFlag;
+        private int _protectedCacheGeneration;
         private int _loopRunning;
         private CancellationTokenSource _loopCts;
         private readonly object _loopGate = new object();
@@ -36,15 +40,41 @@ namespace SVN.Core
         public SVNAutoLock(SVNUI svnUI, SVNManager svnManager) : base(svnUI, svnManager)
         {
             if (svnManager != null)
+            {
                 svnManager.OnProjectChanged += OnProjectChangedHandler;
+                svnManager.OnRepositoryStateChanged += InvalidateProtectedCache;
+            }
+            string currentRoot = svnManager?.WorkingDir;
+            if (!string.IsNullOrWhiteSpace(currentRoot))
+            {
+                EnqueueOnMainThread(() =>
+                {
+                    if (Volatile.Read(ref _manualToggleFlag) == 1) return;
+                    if (!string.Equals(NormalizeRoot(svnManager?.WorkingDir),
+                            NormalizeRoot(currentRoot), StringComparison.OrdinalIgnoreCase))
+                        return;
+                    SetEnabledInternal(LoadPersisted(currentRoot), persist: false);
+                });
+            }
         }
 
         private void OnProjectChangedHandler(SVNProject project)
         {
             if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
-            if (project == null || string.IsNullOrEmpty(project.workingDir)) return;
 
             InvalidateProtectedCache();
+
+            if (project == null || string.IsNullOrEmpty(project.workingDir))
+            {
+                // FIX: brak projektu = AutoLock OFF. Wczesniej zostawal wlaczony
+                // na stanie poprzedniego projektu.
+                EnqueueOnMainThread(() =>
+                {
+                    if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
+                    SetEnabledInternal(false, persist: false);
+                });
+                return;
+            }
 
             string dir = project.workingDir;
             EnqueueOnMainThread(() =>
@@ -72,13 +102,20 @@ namespace SVN.Core
         public bool Enabled
         {
             get => Interlocked.CompareExchange(ref _enabledFlag, 0, 0) == 1;
-            set => SetEnabledInternal(value, persist: true);
+            set
+            {
+                Interlocked.Exchange(ref _manualToggleFlag, 1);
+                SetEnabledInternal(value, persist: true);
+            }
         }
 
         private void SetEnabledInternal(bool value, bool persist)
         {
             if (Volatile.Read(ref _disposed) == 1 && value) return;
 
+            // FIX: AutoLock dziala tylko dla roota, dla ktorego zostal wlaczony.
+            // Przy zmianie projektu, zanim dojdzie OnProjectChanged, poll dla nowego roota jest blokowany.
+            Volatile.Write(ref _enabledRoot, value ? NormalizeRoot(svnManager?.WorkingDir) : null);
             Interlocked.Exchange(ref _enabledFlag, value ? 1 : 0);
             if (value)
                 StartLoop();
@@ -91,17 +128,37 @@ namespace SVN.Core
 
         // ================== PERSYSTENCJA ==================
 
-        private static string PrefsKey(string workingDir) =>
+        private static string LegacyPrefsKey(string workingDir) =>
             "SVN_AutoLock_" + NormalizeRoot(workingDir).ToUpperInvariant();
+
+        private static string PrefsKey(string workingDir)
+        {
+            string root = NormalizeRoot(workingDir).ToUpperInvariant();
+            using var sha = SHA256.Create();
+            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(root));
+            var sb = new StringBuilder("SVN_AutoLock_", 13 + 32);
+            for (int i = 0; i < 16; i++) sb.Append(hash[i].ToString("x2"));
+            return sb.ToString();
+        }
 
         private static bool LoadPersisted(string workingDir)
         {
             try
             {
                 if (string.IsNullOrEmpty(workingDir)) return false;
-                return PlayerPrefs.GetInt(PrefsKey(workingDir), 0) == 1;
+                string key = PrefsKey(workingDir);
+                if (PlayerPrefs.HasKey(key))
+                    return PlayerPrefs.GetInt(key, 0) == 1;
+                return PlayerPrefs.GetInt(LegacyPrefsKey(workingDir), 0) == 1;
             }
             catch { return false; }
+        }
+
+        private static void SavePersisted(string workingDir, bool value)
+        {
+            PlayerPrefs.SetInt(PrefsKey(workingDir), value ? 1 : 0);
+            PlayerPrefs.SetInt(LegacyPrefsKey(workingDir), value ? 1 : 0);
+            PlayerPrefs.Save();
         }
 
         private void Persist(bool value)
@@ -113,15 +170,12 @@ namespace SVN.Core
 
                 if (UnityMainThreadDispatcher.IsMainThread)
                 {
-                    PlayerPrefs.SetInt(PrefsKey(dir), value ? 1 : 0);
+                    SavePersisted(dir, value);
                 }
                 else
                 {
                     string snapshot = dir;
-                    EnqueueOnMainThread(() =>
-                    {
-                        PlayerPrefs.SetInt(PrefsKey(snapshot), value ? 1 : 0);
-                    });
+                    EnqueueOnMainThread(() => SavePersisted(snapshot, value));
                 }
             }
             catch (Exception ex)
@@ -161,7 +215,8 @@ namespace SVN.Core
 
         private async Task LoopAsync(CancellationToken token)
         {
-            DateTime lastFallbackUtc = DateTime.UtcNow;
+            // FIX: pierwszy poll od razu po wlaczeniu, a nie dopiero po FallbackIntervalMs.
+            DateTime lastFallbackUtc = DateTime.MinValue;
 
             try
             {
@@ -187,6 +242,14 @@ namespace SVN.Core
                     try { await Task.Delay(FlagCheckMs, token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { break; }
                 }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                LogThrottled(ref _lastErrorLogUtc, "<color=#8B0000>[AutoLock] Loop error — retrying.</color>");
+                SVNLogBridge.LogError("[AutoLock] Loop: " + ex.Message);
+                try { await Task.Delay(5000, token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { }
             }
             finally
             {
@@ -230,12 +293,13 @@ namespace SVN.Core
             catch (TimeoutException)
             {
                 LogThrottled(ref _lastErrorLogUtc,
-                    "<color=#8B0000>>[AutoLock] SVN did not respond in time — will retry automatically. " +
+                    "<color=#8B0000>[AutoLock] SVN did not respond in time — will retry automatically. " +
                     "(Use 'Lock All Modified' if needed.)</color>");
             }
             catch (Exception ex)
             {
-                LogThrottled(ref _lastErrorLogUtc, $"<color=#8B0000>>[AutoLock] {EscapeForTMP(ex.Message)}</color>");
+                LogThrottled(ref _lastErrorLogUtc, "<color=#8B0000>[AutoLock] Poll failed — will retry automatically.</color>");
+                SVNLogBridge.LogError("[AutoLock] Poll: " + ex.Message);
             }
 
             return true;
@@ -248,6 +312,8 @@ namespace SVN.Core
         {
             string expectedRoot = SvnRunner.ForceCleanPath(manager.WorkingDir);
             if (string.IsNullOrEmpty(expectedRoot)) return;
+            if (!string.Equals(NormalizeRoot(expectedRoot), Volatile.Read(ref _enabledRoot), StringComparison.OrdinalIgnoreCase))
+                return;
 
             try
             {
@@ -259,7 +325,10 @@ namespace SVN.Core
             }
 
             string statusOutput = await RunWithTimeoutAsync(
-                ct => SvnRunner.RunAsync("status --no-ignore", expectedRoot, token: ct),
+                // FIX: bez --no-ignore. Zmodyfikowany plik wersjonowany pokazuje sie
+                // jako M takze bez tej flagi, a skan ignorowanych folderow Unity
+                // co 15 s byl najciezsza czescia polla.
+                ct => SvnRunner.RunAsync("status", expectedRoot, token: ct),
                 token).ConfigureAwait(false);
 
             if (string.IsNullOrEmpty(statusOutput)) return;
@@ -274,16 +343,33 @@ namespace SVN.Core
                 protectedSet = await GetProtectedPathsCachedAsync(expectedRoot, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { throw; }
-            catch
+            catch (Exception ex)
             {
-                // Jeśli nie uda się pobrać listy needs-lock, nie blokujemy polling-u.
+                // FIX P0: bez listy needs-lock NIE lockujemy niczego.
+                // Wczesniej protectedSet zostawal null i lockowaly sie WSZYSTKIE zmodyfikowane pliki.
+                LogThrottled(ref _lastErrorLogUtc,
+                    "<color=#8B0000>[AutoLock] Protected list unavailable - skipping poll.</color>");
+                SVNLogBridge.LogError("[AutoLock] Protected list: " + ex.Message);
+                return;
             }
+
+            // FIX P0: pusta lista = brak plikow needs-lock albo blad pobrania.
+            // W obu wypadkach AutoLock nie ma prawa niczego lockowac.
+            if (protectedSet == null || protectedSet.Count == 0)
+                return;
 
             if (!IsSameProjectRoot(manager, expectedRoot)) return;
 
             var lockModule = manager.GetModule<SVNLock>();
             var lockCache = manager.LockCache;
-            if (lockModule != null && lockCache != null && !lockCache.IsValid())
+            if (lockModule == null || lockCache == null)
+            {
+                LogThrottled(ref _lastErrorLogUtc,
+                    "<color=#8B0000>[AutoLock] Lock module/cache unavailable - skipping poll.</color>");
+                return;
+            }
+
+            if (!lockCache.IsValid())
             {
                 try
                 {
@@ -291,7 +377,7 @@ namespace SVN.Core
                     if (!refreshResult.Succeeded)
                     {
                         LogThrottled(ref _lastErrorLogUtc,
-                            "<color=#8B0000>>[AutoLock] Lock cache unavailable — skipping this poll (will retry).</color>");
+                            "<color=#8B0000>[AutoLock] Lock cache unavailable — skipping this poll (will retry).</color>");
                         return;
                     }
                 }
@@ -299,7 +385,8 @@ namespace SVN.Core
                 catch (Exception ex)
                 {
                     LogThrottled(ref _lastErrorLogUtc,
-                        $"<color=#8B0000>>[AutoLock] Lock cache refresh failed — skipping poll: {EscapeForTMP(ex.Message)}</color>");
+                        "<color=#8B0000>[AutoLock] Lock cache refresh failed — skipping poll.</color>");
+                    SVNLogBridge.LogError("[AutoLock] Lock cache refresh: " + ex.Message);
                     return;
                 }
             }
@@ -307,27 +394,37 @@ namespace SVN.Core
             if (!IsSameProjectRoot(manager, expectedRoot)) return;
 
             string me = (manager.CurrentUserName ?? "").Trim();
+            if (string.IsNullOrEmpty(me) ||
+                me.Equals("Unknown", StringComparison.OrdinalIgnoreCase) ||
+                me.Equals("Detecting...", StringComparison.OrdinalIgnoreCase))
+            {
+                LogThrottled(ref _lastErrorLogUtc,
+                    "<color=#8B0000>[AutoLock] SVN user unknown - skipping poll.</color>");
+                return;
+            }
             var toLock = new List<string>();
             int foreign = 0;
 
-            IDictionary<string, SVNLockDetails> locksDict = lockCache?.Locks;
+            // FIX: cache czytamy PONOWNIE po refreshu (instancja mogla zostac podmieniona przy zmianie projektu).
+            IDictionary<string, SVNLockDetails> locksDict = manager.LockCache?.Locks;
+            if (locksDict == null)
+                return;
 
             foreach (var p in modified)
             {
                 string normPath = NormalizePath(p, expectedRoot);
-                if (protectedSet != null && protectedSet.Count > 0 && !protectedSet.Contains(normPath))
+                if (!protectedSet.Contains(normPath))
                     continue;
 
-                if (locksDict != null && locksDict.TryGetValue(normPath, out var info))
+                if (locksDict.TryGetValue(normPath, out var info))
                 {
                     string owner = (info?.Owner ?? "").Trim();
-                    if (!string.IsNullOrEmpty(owner) && owner.Equals(me, StringComparison.OrdinalIgnoreCase))
+                    if (owner.Equals(me, StringComparison.OrdinalIgnoreCase))
                         continue;
-                    if (!string.IsNullOrEmpty(owner))
-                    {
-                        foreign++;
-                        continue;
-                    }
+
+                    // FIX: cudzy LUB nieznany owner = nie ruszamy.
+                    foreign++;
+                    continue;
                 }
                 toLock.Add(p);
             }
@@ -336,23 +433,61 @@ namespace SVN.Core
             {
                 if (foreign > 0)
                     LogThrottled(ref _lastOtherLockLogUtc,
-                        $"<color=#8B0000>>[AutoLock] {foreign} modified file(s) locked by someone else. " +
+                        $"<color=#8B0000>[AutoLock] {foreign} modified file(s) locked by someone else. " +
                         "Use Steal in the Locks panel if you really need them.</color>");
                 return;
             }
 
+            if (manager.IsProcessing || manager.IsUpdateRunning)
+                return;
+
+            int lockedCount = 0;
             string targetsFile = Path.Combine(Path.GetTempPath(), $"svn_lock_{Guid.NewGuid():N}.txt");
             try
             {
                 await File.WriteAllLinesAsync(targetsFile, toLock, new UTF8Encoding(false), token).ConfigureAwait(false);
                 if (!IsSameProjectRoot(manager, expectedRoot)) return;
 
-                await RunWithTimeoutAsync(
-                    ct => SvnRunner.RunAsync($"lock --targets \"{targetsFile}\"", expectedRoot, token: ct),
-                    token).ConfigureAwait(false);
+                try
+                {
+                    await RunWithTimeoutAsync(
+                        ct => SvnRunner.RunAsync($"lock --targets {QuoteArg(targetsFile)}", expectedRoot, token: ct),
+                        token).ConfigureAwait(false);
+                    lockedCount = toLock.Count;
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    SVNLogBridge.LogError("[AutoLock] Batch lock: " + ex.Message);
+                    if (toLock.Count <= 25)
+                    {
+                        foreach (string p in toLock)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (!IsSameProjectRoot(manager, expectedRoot)) return;
+                            try
+                            {
+                                await RunWithTimeoutAsync(
+                                    ct => SvnRunner.RunAsync($"lock {QuoteArg(p)}", expectedRoot, token: ct),
+                                    token, 15000).ConfigureAwait(false);
+                                lockedCount++;
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception fileEx)
+                            {
+                                SVNLogBridge.LogError("[AutoLock] Lock single: " + fileEx.Message);
+                            }
+                        }
+                    }
+                    if (lockedCount == 0)
+                    {
+                        LogThrottled(ref _lastErrorLogUtc,
+                            "<color=#8B0000>[AutoLock] Lock failed — will retry automatically.</color>");
+                    }
+                }
 
-                string names = string.Join(", ", toLock.Select(p => EscapeForTMP(Path.GetFileName(p))));
-                LogToLockPanel($"<color=green>[AutoLock] Locked {toLock.Count} file(s): {names}</color>");
+                if (lockedCount > 0)
+                    LogToLockPanel($"<color=green>[AutoLock] Locked {lockedCount} file(s).</color>");
 
                 SVNStatus.ClearLockCache();
                 var freshLockModule = manager.GetModule<SVNLock>();
@@ -363,7 +498,14 @@ namespace SVN.Core
                     catch { }
                 }
 
-                EnqueueOnMainThread(() => manager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly());
+                string rootSnapshot = expectedRoot;
+                EnqueueOnMainThread(() =>
+                {
+                    if (!string.Equals(NormalizeRoot(manager.WorkingDir),
+                            NormalizeRoot(rootSnapshot), StringComparison.OrdinalIgnoreCase))
+                        return;
+                    manager.GetModule<SVNStatus>()?.RefreshVisibleUIOnly();
+                });
             }
             finally
             {
@@ -386,23 +528,21 @@ namespace SVN.Core
                 char contentStatus = line[0];
                 if (contentStatus != 'M') continue;
 
-                string p = line.Substring(8).Trim();
-                if (string.IsNullOrWhiteSpace(p)) continue;
-
-                p = new string(p.Where(c => !char.IsControl(c) && c != '\u00A0').ToArray()).Trim();
+                string p = line.Substring(8);
                 if (string.IsNullOrWhiteSpace(p)) continue;
 
                 modified.Add(p.Replace('\\', '/'));
             }
 
-            return modified;
+            return modified.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         }
 
         private static async Task<T> RunWithTimeoutAsync<T>(
             Func<CancellationToken, Task<T>> op,
-            CancellationToken outerToken)
+            CancellationToken outerToken,
+            int timeoutMs = SvnTimeoutMs)
         {
-            using var timeoutCts = new CancellationTokenSource(SvnTimeoutMs);
+            using var timeoutCts = new CancellationTokenSource(timeoutMs);
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(outerToken, timeoutCts.Token);
 
             try
@@ -423,21 +563,57 @@ namespace SVN.Core
         }
 
         private static string NormalizeRoot(string path) =>
-            (path ?? "").Replace('\\', '/').Trim().TrimEnd('/');
+            (path ?? "").Trim().Trim('"', '\'').Replace('\\', '/').Trim().TrimEnd('/');
 
         private static string NormalizePath(string path, string workingDir)
         {
-            if (string.IsNullOrEmpty(path)) return "";
+            if (string.IsNullOrWhiteSpace(path)) return "";
 
             string root = NormalizeRoot(workingDir);
             path = path.Replace('\\', '/');
 
-            if (!string.IsNullOrEmpty(root) &&
-                path.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(root))
             {
-                path = path.Substring(root.Length + 1);
+                if (string.Equals(path, root, StringComparison.OrdinalIgnoreCase)) return "";
+                if (path.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase))
+                    path = path.Substring(root.Length + 1);
+                else if (Path.IsPathRooted(path) || path.IndexOf(':') >= 0)
+                    return "";
             }
-            return path.TrimStart('/');
+
+            var segments = new List<string>();
+            foreach (string segment in path.Split('/'))
+            {
+                if (string.IsNullOrEmpty(segment) || segment == ".") continue;
+                segments.Add(segment);
+            }
+            return string.Join("/", segments);
+        }
+
+        private static string QuoteArg(string value)
+        {
+            string v = (value ?? "").Replace("\r", " ").Replace("\n", " ");
+            var sb = new StringBuilder(v.Length + 2);
+            sb.Append('"');
+            int backslashes = 0;
+            foreach (char c in v)
+            {
+                if (c == '\\') { backslashes++; continue; }
+                if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                }
+                else
+                {
+                    sb.Append('\\', backslashes);
+                    sb.Append(c);
+                }
+                backslashes = 0;
+            }
+            sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
         }
 
         private static string EscapeForTMP(string s)
@@ -452,13 +628,15 @@ namespace SVN.Core
             if (action == null || Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
             if (UnityMainThreadDispatcher.IsMainThread)
             {
-                action();
+                try { action(); }
+                catch (Exception ex) { SVNLogBridge.LogError("[AutoLock] Main-thread action: " + ex.Message); }
                 return;
             }
             UnityMainThreadDispatcher.Enqueue(() =>
             {
-                if (Volatile.Read(ref _disposed) == 0 && !SVNLogBridge.IsShuttingDown)
-                    action();
+                if (Volatile.Read(ref _disposed) != 0 || SVNLogBridge.IsShuttingDown) return;
+                try { action(); }
+                catch (Exception ex) { SVNLogBridge.LogError("[AutoLock] Main-thread action: " + ex.Message); }
             });
         }
 
@@ -481,17 +659,22 @@ namespace SVN.Core
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
 
             Interlocked.Exchange(ref _enabledFlag, 0);
+            Volatile.Write(ref _enabledRoot, null);
             StopLoop();
             InvalidateProtectedCache();
 
             if (svnManager != null)
+            {
                 svnManager.OnProjectChanged -= OnProjectChangedHandler;
+                svnManager.OnRepositoryStateChanged -= InvalidateProtectedCache;
+            }
 
             GC.SuppressFinalize(this);
         }
 
         private void InvalidateProtectedCache()
         {
+            Interlocked.Increment(ref _protectedCacheGeneration);
             lock (_protectedCacheGate)
             {
                 _cachedProtectedPaths = null;
@@ -506,7 +689,7 @@ namespace SVN.Core
             if (!string.Equals(expectedRoot, currentRoot, StringComparison.OrdinalIgnoreCase))
             {
                 LogThrottled(ref _lastErrorLogUtc,
-                    "<color=#8B0000>>[AutoLock] Project changed mid-poll — aborting this iteration.</color>");
+                    "<color=#8B0000>[AutoLock] Project changed mid-poll — aborting this iteration.</color>");
                 return false;
             }
             return true;
@@ -520,6 +703,7 @@ namespace SVN.Core
                 return null;
 
             DateTime now = DateTime.UtcNow;
+            int generationAtStart = Volatile.Read(ref _protectedCacheGeneration);
             lock (_protectedCacheGate)
             {
                 if (_cachedProtectedPaths != null &&
@@ -539,15 +723,18 @@ namespace SVN.Core
 
             var set = new HashSet<string>(
                 protectedRaw
-                    .Where(p => !string.IsNullOrWhiteSpace(p))
-                    .Select(p => NormalizePath(p, root)),
+                    .Select(p => NormalizePath(p, root))
+                    .Where(p => p.Length > 0),
                 StringComparer.OrdinalIgnoreCase);
 
             lock (_protectedCacheGate)
             {
-                _cachedProtectedPaths = set;
-                _cachedProtectedRoot = normRoot;
-                _protectedCacheUtc = DateTime.UtcNow;
+                if (Volatile.Read(ref _protectedCacheGeneration) == generationAtStart)
+                {
+                    _cachedProtectedPaths = set;
+                    _cachedProtectedRoot = normRoot;
+                    _protectedCacheUtc = DateTime.UtcNow;
+                }
             }
 
             return new HashSet<string>(set, StringComparer.OrdinalIgnoreCase);

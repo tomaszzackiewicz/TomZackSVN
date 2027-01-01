@@ -276,12 +276,11 @@ namespace SVN.Core
                             .ConfigureAwait(false);
 
                         if (paths == null || wc == null ||
-                            wc.IsContainerCheckout(paths) ||
-                            IsDescendantOfTrunk(wc.RepoPath, paths))
+                            !wc.IsOperationRoot(paths))
                         {
                             merge.LogErrorLocal(
                                 "[SafeCleanup] Aborted: operation directory is not " +
-                                "a branch root ('" +
+                                "a trunk/branch/tag root ('" +
                                 (wc?.RelativeUrl ?? "unknown") + "', " +
                                 operationDir + "). Nothing was reverted.");
                             return;
@@ -397,16 +396,6 @@ namespace SVN.Core
             }
         }
 
-        private static bool IsDescendantOfTrunk(
-            string repoPath,
-            SvnPathSettings paths)
-        {
-            return !string.IsNullOrEmpty(paths?.TrunkRepoPath) &&
-                   !string.IsNullOrEmpty(repoPath) &&
-                   repoPath.StartsWith(
-                       paths.TrunkRepoPath + "/",
-                       StringComparison.Ordinal);
-        }
 
         private static bool PathsEqual(string a, string b)
         {

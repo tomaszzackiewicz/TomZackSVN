@@ -49,7 +49,12 @@ public class ProjectSelectionPanel : MonoBehaviour
     private bool _addPanelListenersAttached;
 
     private string _renderFingerprint;
-    private CancellationTokenSource _postLoadCts;
+    private int _reloadInFlight;
+
+    // Przelaczanie projektu: jedno naraz, latest-wins.
+    private readonly object _switchGate = new object();
+    private bool _switching;
+    private SVNProject _pendingProject;
 
     private UnityAction<string> _onSearchChanged;
     private UnityAction<int> _onSortChanged;
@@ -80,10 +85,9 @@ public class ProjectSelectionPanel : MonoBehaviour
         SubscribePanelEvents();
 
         if (_dataDirty)
-        {
-            ReloadData();
+            RefreshList();
+        else
             RenderList();
-        }
     }
 
     private void OnEnable()
@@ -98,15 +102,14 @@ public class ProjectSelectionPanel : MonoBehaviour
         SubscribePanelEvents();
 
         if (_dataDirty)
-            ReloadData();
-
-        RenderList();
+            RefreshList();
+        else
+            RenderList();
     }
 
     private void OnDisable()
     {
         Interlocked.Increment(ref _sessionVersion);
-        CancelPostLoadRefresh();
         DetachAddProjectListeners();
         UnsubscribePanelEvents();
     }
@@ -130,7 +133,6 @@ public class ProjectSelectionPanel : MonoBehaviour
     {
         _isDestroyed = true;
         Interlocked.Increment(ref _sessionVersion);
-        CancelPostLoadRefresh();
         DetachAddProjectListeners();
         UnsubscribePanelEvents();
 
@@ -245,16 +247,11 @@ public class ProjectSelectionPanel : MonoBehaviour
     private static string NormalizePath(string path)
         => (path ?? string.Empty).Replace('\\', '/').TrimEnd('/');
 
-    private void ReloadData()
+    // Wywolywane tylko w tle z RefreshList. Bez Unity API.
+    private void ReloadDataCore()
     {
         if (_isDestroyed || SVNLogBridge.IsShuttingDown)
             return;
-
-        if (!isActiveAndEnabled)
-        {
-            _dataDirty = true;
-            return;
-        }
 
         List<SVNProject> allProjects = ProjectSettings.LoadProjects() ?? new List<SVNProject>();
 
@@ -370,8 +367,41 @@ public class ProjectSelectionPanel : MonoBehaviour
             return;
 
         _dataDirty = true;
-        ReloadData();
-        RenderList();
+
+        // FIX: LoadProjects (IO + parsowanie) szlo synchronicznie na
+        // main threadzie przy kazdym RefreshList, m.in. z
+        // OnProjectChanged po przelaczeniu projektu. Teraz laduje
+        // w tle, render wraca dispatcherem. Kolejne wywolania w
+        // trakcie ladowania tylko ustawiaja _dataDirty.
+        if (Interlocked.CompareExchange(ref _reloadInFlight, 1, 0) == 1)
+            return;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                ReloadDataCore();
+            }
+            catch
+            {
+                // Lista zostaje poprzednia, render nizej i tak pojdzie.
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _reloadInFlight, 0);
+            }
+
+            UnityMainThreadDispatcher.Enqueue(() =>
+            {
+                if (_isDestroyed || SVNLogBridge.IsShuttingDown)
+                    return;
+
+                RenderList();
+
+                if (_dataDirty)
+                    RefreshList();
+            });
+        });
     }
 
     #region Rename
@@ -672,13 +702,31 @@ public class ProjectSelectionPanel : MonoBehaviour
         if (!EnsureBound() || !svnManager.isActiveAndEnabled)
             return;
 
-        if (svnManager.IsProcessing)
+        // Tylko update blokuje przelaczenie. IsProcessing NIE, bo
+        // background init i postprocess trzymaja je jeszcze dlugo po
+        // zaladowaniu drzewa. Przelaczenie ma je anulowac, nie czekac.
+        if (svnManager.IsUpdateRunning)
         {
-            SVNLogBridge.LogLine($"<color={SVNColors.StatusDeleted}>>Another operation is running. Please wait.</color>");
+            SVNLogBridge.LogLine($"<color={SVNColors.StatusDeleted}>>Update is running. Please wait.</color>");
             return;
         }
 
-        _ = OnProjectSelectedAsync(project).ContinueWith(t =>
+        // Latest-wins: jedno przelaczenie naraz, nowsze klikniecie
+        // podmienia oczekujacy projekt zamiast dokladac kolejna probe
+        // LoadProject do kolejki na gate managera.
+        lock (_switchGate)
+        {
+            _pendingProject = project;
+            if (_switching)
+                return;
+            _switching = true;
+        }
+
+        // FIX: SwitchLoopAsync wywolane wprost startowalo synchronicznie
+        // na main threadzie az do pierwszego await, wiec anulowanie
+        // poprzedniego projektu i jego callbacki szly na main threadzie
+        // i zawieszaly aplikacje przy kliknieciu. Cala petla idzie w tlo.
+        _ = Task.Run(() => SwitchLoopAsync()).ContinueWith(t =>
         {
             if (t.IsFaulted && t.Exception?.InnerException is not OperationCanceledException)
             {
@@ -686,25 +734,52 @@ public class ProjectSelectionPanel : MonoBehaviour
                 UnityMainThreadDispatcher.Enqueue(() =>
                 {
                     if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
-                        SVNLogBridge.LogError($"[ProjectSelection] OnProjectSelected failed: {msg}");
+                        SVNLogBridge.LogError($"[ProjectSelection] Switch failed: {msg}");
                 });
             }
         }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
     }
 
-    private async Task OnProjectSelectedAsync(SVNProject project)
+    private async Task SwitchLoopAsync()
+    {
+        while (true)
+        {
+            SVNProject project;
+            lock (_switchGate)
+            {
+                project = _pendingProject;
+                _pendingProject = null;
+
+                if (project == null)
+                {
+                    _switching = false;
+                    return;
+                }
+            }
+
+            try
+            {
+                await SwitchToProjectAsync(project).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
+                    SVNLogBridge.LogError($"[ProjectSelection] Switch failed: {ex.Message}");
+            }
+        }
+    }
+
+    private async Task SwitchToProjectAsync(SVNProject project)
     {
         SVNManager manager = svnManager != null ? svnManager : SVNManager.Instance;
         if (manager == null)
             return;
 
-        await manager.CancelBackgroundTasksAsync().ConfigureAwait(false);
-        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
-            return;
+        // Anuluj prace poprzedniego projektu, bez czekania na semafor.
+        manager.CancelProjectScopedWorkForSwitch();
 
-        manager.CurrentSnapshot = null;
-        manager.IsUpdateRunning = false;
-
+        // Kazdy kawalek czyszczenia UI osobna akcja dispatchera,
+        // budzet klatki nie dzieli pojedynczej akcji.
         UnityMainThreadDispatcher.Enqueue(() =>
         {
             if (_isDestroyed || SVNLogBridge.IsShuttingDown)
@@ -716,96 +791,80 @@ public class ProjectSelectionPanel : MonoBehaviour
 
             SVNLogBridge.LogLine(string.Empty, append: false);
 
-            manager.GetModule<SVNRevGraph>()?.ClearGraph();
-
-            SVNStatus statusModule = manager.GetModule<SVNStatus>();
-            statusModule?.ClearCurrentData();
-            statusModule?.ClearSVNTreeView();
-
             if (ui.TreeDisplay != null)
                 SVNLogBridge.UpdateUIField(ui.TreeDisplay, "<i>Loading changes...</i>", "TREE", append: false);
         });
 
-        ProjectSettings.UpdateProject(project.workingDir, p => p.lastOpened = DateTime.UtcNow);
-        _dataDirty = true;
-
-        try
+        UnityMainThreadDispatcher.Enqueue(() =>
         {
-            SVNSettings settingsModule = manager.GetModule<SVNSettings>();
-
-            bool loaded = await manager.LoadProject(project).ConfigureAwait(false);
             if (_isDestroyed || SVNLogBridge.IsShuttingDown)
                 return;
 
-            if (!loaded)
-            {
-                SVNLogBridge.LogError(
-                    $"[ProjectSelection] '{project.projectName}' could not be loaded — working copy missing/invalid at: {project.workingDir}");
+            manager.GetModule<SVNRevGraph>()?.ClearGraph();
+        });
 
-                int version = _sessionVersion;
-                UnityMainThreadDispatcher.Enqueue(() =>
-                {
-                    if (!_isDestroyed && !SVNLogBridge.IsShuttingDown && version == _sessionVersion)
-                        RefreshList();
-                });
+        UnityMainThreadDispatcher.Enqueue(() =>
+        {
+            if (_isDestroyed || SVNLogBridge.IsShuttingDown)
                 return;
-            }
 
-            manager.RaiseProjectChanged(project);
+            SVNStatus statusModule = manager.GetModule<SVNStatus>();
+            statusModule?.ClearCurrentData();
+            statusModule?.ClearSVNTreeView();
+        });
 
-            UnityMainThreadDispatcher.Enqueue(() =>
-            {
-                if (!_isDestroyed && !SVNLogBridge.IsShuttingDown && gameObject.activeSelf)
-                    gameObject.SetActive(false);
-            });
+        _dataDirty = true;
 
-            settingsModule?.UpdateUIFromManager();
-
-            CancelPostLoadRefresh();
-            CancellationTokenSource cts = new CancellationTokenSource();
-            _postLoadCts = cts;
-            CancellationToken token = cts.Token;
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await Task.Delay(250, token).ConfigureAwait(false);
-                    if (token.IsCancellationRequested || _isDestroyed || SVNLogBridge.IsShuttingDown)
-                        return;
-
-                    await manager.RefreshStatus(force: true).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Anulowane.
-                }
-                catch (Exception refreshEx)
-                {
-                    if (!token.IsCancellationRequested && !_isDestroyed && !SVNLogBridge.IsShuttingDown)
-                        SVNLogBridge.LogError($"[ProjectSelection] Post-load refresh failed: {refreshEx.Message}");
-                }
-            }, token);
+        bool loaded;
+        try
+        {
+            loaded = await manager.LoadProject(project).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             if (!_isDestroyed && !SVNLogBridge.IsShuttingDown)
-                SVNLogBridge.LogError($"[ProjectSelection] OnProjectSelected failed: {ex}");
+                SVNLogBridge.LogError($"[ProjectSelection] OnProjectSelected failed: {ex.Message}");
+            return;
         }
-    }
 
-    private void CancelPostLoadRefresh()
-    {
-        if (_postLoadCts == null)
+        if (_isDestroyed || SVNLogBridge.IsShuttingDown)
             return;
 
-        try { _postLoadCts.Cancel(); }
-        catch { }
+        if (!loaded)
+        {
+            SVNLogBridge.LogError(
+                $"[ProjectSelection] '{project.projectName}' could not be loaded — working copy missing/invalid at: {project.workingDir}");
 
-        try { _postLoadCts.Dispose(); }
-        catch { }
+            int version = _sessionVersion;
+            UnityMainThreadDispatcher.Enqueue(() =>
+            {
+                if (!_isDestroyed && !SVNLogBridge.IsShuttingDown && version == _sessionVersion)
+                    RefreshList();
+            });
+            return;
+        }
 
-        _postLoadCts = null;
+        // Nowsze klikniecie czeka w kolejce: nie chowaj panelu,
+        // petla przelaczy na tamten projekt.
+        lock (_switchGate)
+        {
+            if (_pendingProject != null)
+                return;
+        }
+
+        manager.RaiseProjectChanged(project);
+
+        UnityMainThreadDispatcher.Enqueue(() =>
+        {
+            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown && gameObject.activeSelf)
+                gameObject.SetActive(false);
+        });
+
+        manager.GetModule<SVNSettings>()?.UpdateUIFromManager();
+
+        // Bez post-load RefreshStatus: InitializeActiveProject juz
+        // robi status. Duplikat tylko dolaczal do niego albo go
+        // anulowal i zaczynal skan od zera.
     }
 
     #endregion

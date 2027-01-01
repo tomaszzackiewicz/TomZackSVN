@@ -361,7 +361,7 @@ public class ProtectedRowController : MonoBehaviour
 
         try
         {
-            string abs = MakeAbsolutePath(_info.Path).Replace('/', '\\');
+            string abs = MakeAbsolutePath(_info.Path).Replace('/', (char)92);
 
             if (File.Exists(abs))
             {
@@ -400,10 +400,10 @@ public class ProtectedRowController : MonoBehaviour
 
     private static string MakeAbsolutePath(string path)
     {
-        string p = (path ?? "").Replace('\\', '/').Trim();
+        string p = (path ?? "").Replace((char)92, '/').Trim();
         if (Path.IsPathRooted(p) || p.StartsWith("//", StringComparison.Ordinal)) return p;
 
-        string root = (SVNManager.Instance?.WorkingDir ?? "").Replace('\\', '/').Trim().TrimEnd('/');
+        string root = (SVNManager.Instance?.WorkingDir ?? "").Replace((char)92, '/').Trim().TrimEnd('/');
         if (string.IsNullOrEmpty(root)) return p;
         return root + "/" + p.TrimStart('/');
     }

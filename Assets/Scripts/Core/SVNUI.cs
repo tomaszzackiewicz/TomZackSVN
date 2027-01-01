@@ -50,6 +50,8 @@ namespace SVN.Core
         [SerializeField] private TMP_InputField branchSourcePathInput;
         [SerializeField] private Toggle ignoreAncestryToggle;
         [SerializeField] private TMP_InputField mergeCherryPickRevisionInput;
+        [SerializeField] private TMP_InputField settingsAdditionalBranchPatternsInput;
+        [SerializeField] private TMP_InputField settingsAdditionalTagPatternsInput;
         [Header("Status Info")]
         [SerializeField] private TextMeshProUGUI statusInfoText;
         [SerializeField] private TMP_InputField commitMessageInput;
@@ -172,6 +174,8 @@ namespace SVN.Core
         public TMP_InputField BranchSourcePathInput => branchSourcePathInput;
         public Toggle IgnoreAncestryToggle => ignoreAncestryToggle;
         public TMP_InputField MergeCherryPickRevisionInput => mergeCherryPickRevisionInput;
+        public TMP_InputField SettingsAdditionalBranchPatternsInput => settingsAdditionalBranchPatternsInput;
+        public TMP_InputField SettingsAdditionalTagPatternsInput => settingsAdditionalTagPatternsInput;
         public TextMeshProUGUI StatusInfoText => statusInfoText;
         public TMP_InputField CommitMessageInput => commitMessageInput;
         public TMP_InputField FilterTreeViewInput => filterTreeViewInput;

@@ -839,6 +839,7 @@ namespace SVN.Core
         }
 
         // null = blad, empty array = folder istnieje, ale jest pusty.
+        // Tylko katalogi: plik pod branches/ nie jest branchem.
         internal async Task<string[]> GetRepoListAsync(
             string url,
             CancellationToken token = default)
@@ -882,8 +883,13 @@ namespace SVN.Core
                     .Split(
                         new[] { '\r', '\n' },
                         StringSplitOptions.RemoveEmptyEntries)
-                    .Select(x => x.Trim().TrimEnd('/'))
+                    .Select(x => x.Trim())
+                    // svn list marks directories with a trailing '/'.
+                    .Where(x => x.EndsWith("/", StringComparison.Ordinal))
+                    .Select(x => x.TrimEnd('/'))
                     .Where(x => !string.IsNullOrWhiteSpace(x))
+                    .Where(x => x.IndexOf('/') < 0 &&
+                                x.IndexOf('\\') < 0)
                     .Where(x => !x.StartsWith("*", StringComparison.Ordinal))
                     .Where(x => !x.StartsWith("WARNING", StringComparison.OrdinalIgnoreCase))
                     .Where(x => !x.StartsWith("svn:", StringComparison.OrdinalIgnoreCase))

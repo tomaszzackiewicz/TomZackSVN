@@ -12,6 +12,7 @@ namespace SVN.Core
     public sealed class SvnAncestryReport
     {
         public bool Ok;
+        public bool SamePath;
         public string SourceUrl = string.Empty;
         public string TargetUrl = string.Empty;
         public string OperationDir = string.Empty;
@@ -71,7 +72,8 @@ namespace SVN.Core
             string operationDir,
             SvnPathSettings s,
             string sourceRepoPath,
-            CancellationToken ct)
+            CancellationToken ct,
+            bool allowSamePath = false)
         {
             var r = new SvnAncestryReport
             {
@@ -159,40 +161,48 @@ namespace SVN.Core
             r.SourceUrl = SvnLayoutResolver.BuildUrl(repoRoot, normalizedSource);
             r.Info.Add($"WC: {wc.RelativeUrl} @ r{wc.Revision} (anchor: {operationDir})");
 
-            if (wc.IsContainerCheckout(s))
+            if (!wc.IsOperationRoot(s))
             {
                 r.Errors.Add(
-                    $"Operation directory is still anchored at '{wc.RelativeUrl}' (root/container), not at a branch root.\n" +
-                    $"Auto-anchor did not resolve a branch root. Check layout paths: trunk='{s.TrunkPath}', branches='{s.BranchesPath}', tags='{s.TagsPath}', and that the local '{s.TrunkPath}' directory exists and is versioned.\n" +
-                    "Switching or merging the container directory would cause E195012.");
+                    "Working copy is not an operation root: " +
+                    SvnLayoutResolver.DescribeOperationRootProblem(wc.RepoPath, s) +
+                    " Auto-anchor did not resolve a trunk/branch/tag root.");
             }
 
-            if (IsContainerRepoPath(normalizedSource, s))
+            if (!SvnLayoutResolver.IsMergeSourceRoot(normalizedSource, s))
             {
                 r.Errors.Add(
-                    $"Source '{normalizedSource}' is a container, not a trunk/branch/tag root.");
+                    "Source is not a merge source root: " +
+                    SvnLayoutResolver.DescribeOperationRootProblem(normalizedSource, s));
             }
 
             if (string.Equals(normalizedSource, wc.RepoPath, StringComparison.Ordinal))
             {
-                r.Errors.Add("Source and working copy are the same repository path.");
-            }
+                r.SamePath = true;
 
-            if (IsDescendantOfTrunk(normalizedSource, s))
-            {
-                r.Errors.Add(
-                    $"Source '{normalizedSource}' is a subfolder of trunk, not an operation root.");
-            }
-
-            if (IsDescendantOfTrunk(wc.RepoPath, s))
-            {
-                r.Errors.Add(
-                    $"Working copy '{wc.RepoPath}' is a subfolder of trunk, not an operation root.");
+                if (allowSamePath)
+                {
+                    r.Info.Add(
+                        "Source and working copy are the same repository path (^/" +
+                        normalizedSource + "). Ancestry is trivially OK, " +
+                        "there is nothing to merge or switch. " +
+                        "Pick a different branch to validate merge ancestry.");
+                }
+                else
+                {
+                    r.Errors.Add("Source and working copy are the same repository path.");
+                }
             }
 
             if (r.Errors.Count > 0)
             {
                 r.Ok = false;
+                return r;
+            }
+
+            if (r.SamePath && allowSamePath)
+            {
+                r.Ok = true;
                 return r;
             }
 
@@ -713,49 +723,16 @@ namespace SVN.Core
                     }));
         }
 
-        private static bool IsContainerRepoPath(string repoPath, SvnPathSettings s)
-        {
-            if (string.IsNullOrEmpty(repoPath))
-                return true;
 
-            if (string.Equals(repoPath, s.LayoutRootNorm, StringComparison.Ordinal) ||
-                string.Equals(repoPath, s.BranchesRepoPath, StringComparison.Ordinal) ||
-                string.Equals(repoPath, s.TagsRepoPath, StringComparison.Ordinal) ||
-                IsAncestor(repoPath, s.TrunkRepoPath) ||
-                IsAncestor(repoPath, s.BranchesRepoPath) ||
-                IsAncestor(repoPath, s.TagsRepoPath))
-            {
-                return true;
-            }
-
-            string lastSegment = repoPath.Substring(repoPath.LastIndexOf('/') + 1);
-            string branchesLeaf = s.BranchesRepoPath.Split('/').Last();
-            string tagsLeaf = s.TagsRepoPath.Split('/').Last();
-
-            return !string.Equals(repoPath, s.TrunkRepoPath, StringComparison.Ordinal) &&
-                   (string.Equals(lastSegment, branchesLeaf, StringComparison.Ordinal) ||
-                    string.Equals(lastSegment, tagsLeaf, StringComparison.Ordinal));
-        }
-
-        private static bool IsDescendantOfTrunk(string repoPath, SvnPathSettings s)
-        {
-            return IsAncestor(s.TrunkRepoPath, repoPath);
-        }
 
         private static bool IsMeaningfulAncestor(string pathWithSlash, SvnPathSettings s)
         {
             string repoPath = NormalizeRepoPathText(pathWithSlash);
 
             return repoPath.Length > 0 &&
-                   !IsContainerRepoPath(repoPath, s);
+                   SvnLayoutResolver.IsMergeSourceRoot(repoPath, s);
         }
 
-        private static bool IsAncestor(string ancestor, string path)
-        {
-            return !string.IsNullOrEmpty(ancestor) &&
-                   !string.IsNullOrEmpty(path) &&
-                   path.StartsWith(ancestor + "/", StringComparison.Ordinal);
-        }
 
         private static bool UrlsEqual(string a, string b)
         {

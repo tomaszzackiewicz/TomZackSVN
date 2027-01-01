@@ -1,54 +1,117 @@
+using System.Globalization;
+using System.Text;
 using SVN.Core;
 using TMPro;
 using UnityEngine;
+using UnityEngine.UI;
 
 public class MergeFileItem : MonoBehaviour
 {
     [SerializeField] private TMP_Text filePathText;
     [SerializeField] private TMP_Text stateText;
 
-    private static readonly Color AddedColor = new Color(0.33f, 1f, 0.33f);
-    private static readonly Color DeletedColor = new Color(1f, 0.33f, 0.33f);
-    private static readonly Color ModifiedColor = new Color(1f, 1f, 0.33f);
-    private static readonly Color ConflictColor = new Color(1f, 0f, 1f);
-    private static readonly Color ReplacedColor = new Color(1f, 0.65f, 0f);
-    private static readonly Color UpdatedColor = new Color(0.33f, 0.8f, 1f);
-    private static readonly Color MergedColor = new Color(0.33f, 1f, 0.8f);
+    [Header("Single line layout")]
+    [SerializeField] private bool showStateName = true;
+    [SerializeField] private float stateColumnWidth = 118f;
+
+    private void Awake()
+    {
+        ConfigureSingleLine();
+    }
 
     public void Setup(SVNMerge.MergeFileInfo info)
     {
-        if (info == null)
-        {
-            if (filePathText != null)
-            {
-                filePathText.text = string.Empty;
-                filePathText.color = Color.white;
-            }
+        ConfigureSingleLine();
 
-            if (stateText != null)
-            {
-                stateText.text = string.Empty;
-                stateText.color = Color.white;
-            }
-
-            Debug.LogWarning("[MergeFileItem] Merge file info is null.", this);
-            return;
-        }
-
-        if (filePathText == null || stateText == null)
+        if (filePathText == null)
         {
             Debug.LogError(
-                "[MergeFileItem] Assign the text fields in the Inspector.",
+                "[MergeFileItem] Assign filePathText in the Inspector.",
                 this);
             return;
         }
 
-        char state = char.ToUpperInvariant(info.State);
+        if (info == null)
+        {
+            filePathText.text = string.Empty;
+            filePathText.color = SVNColors.StatusDefaultColor;
+            Debug.LogWarning("[MergeFileItem] Merge file info is null.", this);
+            return;
+        }
 
-        filePathText.text = info.Path ?? string.Empty;
-        filePathText.color = Color.white;
-        stateText.text = GetStateText(state);
-        stateText.color = GetStateColor(state);
+        char state = char.ToUpperInvariant(info.State);
+        string stateLabel = showStateName
+            ? GetStateText(state)
+            : state + ":";
+
+        float columnWidth = showStateName
+            ? Mathf.Max(stateColumnWidth, filePathText.fontSize * 6f)
+            : Mathf.Max(34f, filePathText.fontSize * 2.2f);
+
+        string column = columnWidth.ToString("0", CultureInfo.InvariantCulture);
+        string stateHex = SVNColors.GetStatusHex(state.ToString());
+
+        filePathText.color = SVNColors.StatusDefaultColor;
+        filePathText.text =
+            $"<color={stateHex}><b>{stateLabel}</b></color>" +
+            $"<pos={column}>{EscapeRichText(info.Path)}";
+    }
+
+    private void ConfigureSingleLine()
+    {
+        // State is rendered inside filePathText now. Hiding the old
+        // separate text removes the extra line from the prefab layout.
+        if (stateText != null)
+            stateText.gameObject.SetActive(false);
+
+        if (filePathText == null)
+            return;
+
+        filePathText.richText = true;
+        filePathText.enableWordWrapping = false;
+        filePathText.overflowMode = TextOverflowModes.Ellipsis;
+        filePathText.maxVisibleLines = 1;
+        filePathText.alignment = TextAlignmentOptions.MidlineLeft;
+
+        float rowHeight = Mathf.Max(24f, filePathText.fontSize + 8f);
+
+        LayoutElement rootLayout = GetComponent<LayoutElement>();
+        if (rootLayout == null)
+            rootLayout = gameObject.AddComponent<LayoutElement>();
+
+        rootLayout.minHeight = rowHeight;
+        rootLayout.preferredHeight = rowHeight;
+        rootLayout.flexibleHeight = 0f;
+
+        LayoutElement textLayout =
+            filePathText.GetComponent<LayoutElement>();
+        if (textLayout == null)
+            textLayout = filePathText.gameObject.AddComponent<LayoutElement>();
+
+        textLayout.minHeight = rowHeight;
+        textLayout.preferredHeight = rowHeight;
+        textLayout.flexibleWidth = 1f;
+        textLayout.flexibleHeight = 0f;
+    }
+
+    private static string EscapeRichText(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return string.Empty;
+
+        var builder = new StringBuilder(value.Length);
+
+        foreach (char c in value)
+        {
+            if (c == '<')
+                builder.Append("<noparse><</noparse>");
+            else if (c == '>')
+                builder.Append("<noparse>></noparse>");
+            else
+                builder.Append(c);
+        }
+
+        return builder.ToString();
     }
 
     private static string GetStateText(char state)
@@ -62,22 +125,8 @@ public class MergeFileItem : MonoBehaviour
             'R' => "R: Replaced",
             'U' => "U: Updated",
             'G' => "G: Merged",
+            'E' => "E: Existed",
             _ => "?: Unknown"
-        };
-    }
-
-    private static Color GetStateColor(char state)
-    {
-        return state switch
-        {
-            'A' => AddedColor,
-            'D' => DeletedColor,
-            'M' => ModifiedColor,
-            'C' => ConflictColor,
-            'R' => ReplacedColor,
-            'U' => UpdatedColor,
-            'G' => MergedColor,
-            _ => Color.white
         };
     }
 }

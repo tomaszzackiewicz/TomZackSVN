@@ -14,6 +14,7 @@ namespace SVN.Core
     public static class SvnRunner
     {
         private static string _keyPath = "";
+        private static int _shutdownNowDone;
         private static readonly AsyncReaderWriterLock _svnLock = new();
 
         public static event Action<bool> OnProcessingStateChanged;
@@ -49,31 +50,46 @@ namespace SVN.Core
 
         private static void IncrementOperations()
         {
+            bool notify = false;
+
             lock (_processingLock)
             {
                 _activeOperationsCount++;
                 if (!_processingState)
                 {
                     _processingState = true;
-                    SVNLogBridge.LogToOutput("<color=#00FFAA>[SVN]</color> Processing START");
-                    InvokeProcessingStateChanged(true);
+                    notify = true;
                 }
+            }
+
+            if (notify)
+            {
+                SVNLogBridge.LogToOutput("<color=#00FFAA>[SVN]</color> Processing START");
+                InvokeProcessingStateChanged(true);
             }
         }
 
         private static void DecrementOperations()
         {
+            bool notify = false;
+
             lock (_processingLock)
             {
                 _activeOperationsCount--;
-                if (_activeOperationsCount < 0) _activeOperationsCount = 0;
+                if (_activeOperationsCount < 0)
+                    _activeOperationsCount = 0;
 
                 if (_processingState && _activeOperationsCount == 0)
                 {
                     _processingState = false;
-                    SVNLogBridge.LogToOutput("<color=#FFCC00>[SVN]</color> Processing END");
-                    InvokeProcessingStateChanged(false);
+                    notify = true;
                 }
+            }
+
+            if (notify)
+            {
+                SVNLogBridge.LogToOutput("<color=#FFCC00>[SVN]</color> Processing END");
+                InvokeProcessingStateChanged(false);
             }
         }
 
@@ -1674,25 +1690,27 @@ namespace SVN.Core
 
             SynchronizationContext context = SynchronizationContext.Current;
             int callerThreadId = Thread.CurrentThread.ManagedThreadId;
-            var gate = new SemaphoreSlim(1, 1);
 
             return message =>
             {
-                gate.Wait();
-                try
-                {
-                    if (context == null || Thread.CurrentThread.ManagedThreadId == callerThreadId)
-                    {
-                        callback(message);
-                        return;
-                    }
+                if (SVNLogBridge.IsShuttingDown)
+                    return;
 
-                    context.Send(_ => callback(message), null);
-                }
-                finally
+                if (context == null ||
+                    Thread.CurrentThread.ManagedThreadId == callerThreadId)
                 {
-                    gate.Release();
+                    try { callback(message); } catch { }
+                    return;
                 }
+
+                // Post, nie Send. Wątek pompy nie czeka na main thread.
+                context.Post(_ =>
+                {
+                    if (SVNLogBridge.IsShuttingDown)
+                        return;
+
+                    try { callback(message); } catch { }
+                }, null);
             };
         }
 
@@ -1725,12 +1743,48 @@ namespace SVN.Core
             }
         }
 
+        // Natychmiastowe, nieblokujące zamknięcie. Nie czeka na taski,
+        // locki ani pompy stdout/stderr.
+        public static void ShutdownNow()
+        {
+            if (Interlocked.Exchange(ref _shutdownNowDone, 1) == 1)
+                return;
+
+            // Najpierw zabij procesy svn/ssh. Pompy dostaną EOF
+            // i same się zakończą.
+            try { SvnProcessTracker.KillAll(); } catch { }
+
+            lock (_infoCacheLock)
+            {
+                _infoCache.Clear();
+            }
+
+            bool notify = false;
+            lock (_processingLock)
+            {
+                _activeOperationsCount = 0;
+                if (_processingState)
+                {
+                    _processingState = false;
+                    notify = true;
+                }
+            }
+
+            // Event poza lockiem.
+            if (notify)
+            {
+                try { InvokeProcessingStateChanged(false); } catch { }
+            }
+        }
+
         #endregion
 
 #if UNITY_EDITOR
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         public static void ResetStaticState()
         {
+            Interlocked.Exchange(ref _shutdownNowDone, 0);
+
             lock (_infoCacheLock)
             {
                 _infoCache.Clear();
@@ -1739,15 +1793,8 @@ namespace SVN.Core
             lock (_processingLock)
             {
                 _activeOperationsCount = 0;
-                if (_processingState)
-                {
-                    _processingState = false;
-                    if (!SVNLogBridge.IsShuttingDown)
-                        InvokeProcessingStateChanged(false);
-                }
+                _processingState = false;
             }
-
-            _svnLock.ResetForEditorReload();
         }
 #endif
     }

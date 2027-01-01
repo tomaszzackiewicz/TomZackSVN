@@ -4,7 +4,6 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
-using System.Text.RegularExpressions;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -23,11 +22,18 @@ public class SVNGraphItem : MonoBehaviour, IPointerClickHandler, IPointerEnterHa
     public TextMeshProUGUI filesSummaryText;
 
     [Header("Scrollable File List")]
+    // Stary tryb: rozwijana zawartość siedzi w prefabie wiersza.
+    // Nowy tryb: te pola zostają puste, a zawartość powstaje dopiero
+    // przy pierwszym rozwinięciu z expandedContentPrefab.
     public GameObject filesContainer;
     public Transform scrollContent;
     public TextMeshProUGUI summaryText;
     public GameObject fileButtonPrefab;
     public TMP_InputField fileFilterInput;
+
+    [Header("Lazy Expanded Content")]
+    public GameObject expandedContentPrefab;
+    public Transform expandedContentParent;
 
     [Header("Edit Message")]
     public Button editMessageButton;
@@ -43,9 +49,16 @@ public class SVNGraphItem : MonoBehaviour, IPointerClickHandler, IPointerEnterHa
     private bool isExpanded;
     private bool isSelected;
     private bool isHovered;
-    private bool _fullDetailsLoaded = false;
+    private bool _fullDetailsLoaded;
     private SVNManager svnManager;
+
     private Coroutine _fileBuildCoroutine;
+    private Coroutine _heightCoroutine;
+    private Coroutine _filterCoroutine;
+
+    // Token stanu. Każde Setup, zwinięcie/rozwinięcie, rebuild listy plików
+    // i wyłączenie itemu unieważnia stare coroutine'y po recyklingu.
+    private int _stateVersion;
 
     private string rawAuthor = "";
     private string rawBranchName = "";
@@ -65,21 +78,27 @@ public class SVNGraphItem : MonoBehaviour, IPointerClickHandler, IPointerEnterHa
 
     public Action<float> OnHeightChanged;
 
-    private static readonly Regex HtmlStripRegex = new Regex("<.*?>", RegexOptions.Compiled);
-    private static readonly Regex ColorExtractRegex = new Regex("<color=([^>]+)>", RegexOptions.Compiled);
+    private static readonly List<string> EmptyChangedPaths = new List<string>(0);
+    private static readonly Dictionary<string, DateTime> ParsedDateCache =
+        new Dictionary<string, DateTime>();
+    private static readonly Dictionary<string, string> ValidatedColorCache =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
     private readonly StringBuilder Sb = new StringBuilder(256);
 
-    private readonly Dictionary<char, List<string>> fileGroups = new Dictionary<char, List<string>>(5)
+    private readonly Dictionary<char, List<string>> fileGroups = new Dictionary<char, List<string>>(6)
     {
         ['A'] = new List<string>(16),
         ['M'] = new List<string>(16),
         ['D'] = new List<string>(16),
         ['R'] = new List<string>(4),
+        ['C'] = new List<string>(4),
         ['?'] = new List<string>(8)
     };
 
     private readonly List<SVNFileItem> itemPool = new List<SVNFileItem>(32);
+    private int _activeFileItemCount;
+    private bool _expandedContentInstantiated;
 
     public string GetBranchName() => rawBranchName;
     public string GetMessage() => rawMessage;
@@ -90,84 +109,184 @@ public class SVNGraphItem : MonoBehaviour, IPointerClickHandler, IPointerEnterHa
     public bool IsSelected => isSelected;
     public bool IsExpanded => isExpanded;
     public bool HasFullDetailsLoaded => _fullDetailsLoaded;
+    public string CurrentFilter => currentFilter;
 
     private void Awake()
     {
         if (editMessageButton != null)
+        {
+            editMessageButton.onClick.RemoveListener(OnEditMessageClicked);
             editMessageButton.onClick.AddListener(OnEditMessageClicked);
+        }
+
+        // Jeżeli podpięty jest osobny prefab rozwijanej zawartości,
+        // a stary kontener nadal siedzi w prefabie wiersza, usuń go.
+        // Uwaga: prawdziwy zysk daje dopiero usunięcie kontenera
+        // z prefaba wiersza w edytorze, bo inaczej Unity i tak
+        // klonuje go przy każdym Instantiate wiersza.
+        if (expandedContentPrefab != null && filesContainer != null &&
+            filesContainer.transform.IsChildOf(transform))
+        {
+            filesContainer.SetActive(false);
+            Destroy(filesContainer);
+            filesContainer = null;
+            scrollContent = null;
+            summaryText = null;
+            fileFilterInput = null;
+        }
 
         if (fileFilterInput != null)
+        {
+            fileFilterInput.onValueChanged.RemoveListener(OnFileFilterChanged);
             fileFilterInput.onValueChanged.AddListener(OnFileFilterChanged);
+        }
 
-        ConfigureScrollContentLayout();
+        if (filesContainer != null)
+            ConfigureScrollContentLayout();
+    }
+
+    private void OnEnable()
+    {
+        UpdateBackground();
+
+        // OnDisable zatrzymuje coroutine'y i usuwa rozwijaną zawartość.
+        // Jeżeli panel był tylko ukryty, a item pozostał rozwinięty,
+        // odtwórz zawartość i zbuduj listę plików jeszcze raz.
+        if (isExpanded && _fileBuildCoroutine == null &&
+            EnsureExpandedContent())
+        {
+            SetActiveIfChanged(filesContainer, true);
+            RebuildFilesAsync();
+        }
+    }
+
+    private void OnDisable()
+    {
+        _stateVersion++;
+        _fileBuildCoroutine = null;
+        _heightCoroutine = null;
+        _filterCoroutine = null;
+        isHovered = false;
+        ReleaseExpandedContent();
+        UpdateBackground();
     }
 
     private void OnDestroy()
     {
         if (editMessageButton != null)
             editMessageButton.onClick.RemoveListener(OnEditMessageClicked);
+
         if (fileFilterInput != null)
             fileFilterInput.onValueChanged.RemoveListener(OnFileFilterChanged);
     }
 
-    private void OnDisable()
-    {
-        _fileBuildCoroutine = null;
-        isHovered = false;
-        UpdateBackground();
-    }
-
     private void OnFileFilterChanged(string _)
     {
-        if (isExpanded) RebuildFilesAsync();
+        if (!isExpanded)
+            return;
+
+        StopFilterDebounce();
+        _filterCoroutine = StartCoroutine(FileFilterDebounceRoutine(_stateVersion));
+    }
+
+    private IEnumerator FileFilterDebounceRoutine(int version)
+    {
+        yield return new WaitForSecondsRealtime(0.15f);
+
+        _filterCoroutine = null;
+
+        if (version != _stateVersion || !isExpanded)
+            yield break;
+
+        RebuildFilesAsync();
     }
 
     private void ConfigureScrollContentLayout()
     {
-        if (scrollContent == null) return;
+        if (scrollContent == null)
+            return;
 
-        var lg = scrollContent.GetComponent<VerticalLayoutGroup>();
-        if (lg == null) lg = scrollContent.gameObject.AddComponent<VerticalLayoutGroup>();
-        lg.childAlignment = TextAnchor.UpperLeft;
-        lg.childControlWidth = true;
-        lg.childControlHeight = true;
-        lg.childForceExpandWidth = true;
-        lg.childForceExpandHeight = false;
+        var layoutGroup = scrollContent.GetComponent<VerticalLayoutGroup>();
+        if (layoutGroup == null)
+            layoutGroup = scrollContent.gameObject.AddComponent<VerticalLayoutGroup>();
 
-        var csf = scrollContent.GetComponent<ContentSizeFitter>();
-        if (csf == null) csf = scrollContent.gameObject.AddComponent<ContentSizeFitter>();
-        csf.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
-        csf.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+        layoutGroup.childAlignment = TextAnchor.UpperLeft;
+        layoutGroup.childControlWidth = true;
+        layoutGroup.childControlHeight = true;
+        layoutGroup.childForceExpandWidth = true;
+        layoutGroup.childForceExpandHeight = false;
+
+        var sizeFitter = scrollContent.GetComponent<ContentSizeFitter>();
+        if (sizeFitter == null)
+            sizeFitter = scrollContent.gameObject.AddComponent<ContentSizeFitter>();
+
+        sizeFitter.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
+        sizeFitter.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
     }
 
-    public void Setup(string graphUnused, SVNRevisionNode node, string branchName, string hexColor, SVNManager mgr,
-                      string contextLabel = "", NodeType nodeType = NodeType.Unknown, bool isBranchPoint = false,
-                      GraphData.NodeInfo details = default, bool loadFullDetails = false)
+    private static void SetTextIfChanged(TextMeshProUGUI text, string value)
     {
+        if (text == null)
+            return;
+
+        value = value ?? string.Empty;
+        if (!string.Equals(text.text, value, StringComparison.Ordinal))
+            text.text = value;
+    }
+
+    private static void SetActiveIfChanged(GameObject go, bool active)
+    {
+        if (go != null && go.activeSelf != active)
+            go.SetActive(active);
+    }
+
+    public void Setup(
+        string graphUnused,
+        SVNRevisionNode node,
+        string branchName,
+        string hexColor,
+        SVNManager mgr,
+        string contextLabel = "",
+        NodeType nodeType = NodeType.Unknown,
+        bool isBranchPoint = false,
+        GraphData.NodeInfo details = default,
+        bool loadFullDetails = false)
+    {
+        _stateVersion++;
         StopFileBuild();
+        StopHeightNotification();
+        StopFilterDebounce();
+
         isExpanded = false;
         isSelected = false;
         isHovered = false;
         currentFilter = null;
         _fullDetailsLoaded = false;
+
         ClearFiles();
-        if (filesContainer != null) filesContainer.SetActive(false);
-        if (fileFilterInput != null) fileFilterInput.SetTextWithoutNotify(string.Empty);
-        if (summaryText != null) summaryText.text = string.Empty;
+        ReleaseExpandedContent();
+        SetActiveIfChanged(filesContainer, false);
+
+        if (fileFilterInput != null && fileFilterInput.text.Length > 0)
+            fileFilterInput.SetTextWithoutNotify(string.Empty);
+
+        SetTextIfChanged(summaryText, string.Empty);
 
         svnManager = mgr;
         revisionNumber = node?.Revision ?? 0;
-        branchHexColor = string.IsNullOrEmpty(hexColor) ? "#FFFFFF" : hexColor;
-        changedPaths = node?.ChangedPaths ?? new List<string>();
-        rawContextLabel = contextLabel ?? "";
+        branchHexColor = ValidateHexColor(hexColor, "#FFFFFF");
+        // Bez kopii listy: przy dużej rewizji to tysiące stringów
+        // kopiowanych przy każdym recyklingu itemu. Lista jest tylko
+        // czytana, a SetChangedPaths nadal robi własną kopię.
+        changedPaths = node?.ChangedPaths ?? EmptyChangedPaths;
+        rawContextLabel = contextLabel ?? string.Empty;
         this.isBranchPoint = isBranchPoint;
         this.nodeType = nodeType;
         rawAuthor = string.IsNullOrEmpty(node?.Author) ? "Unknown" : node.Author;
         rawBranchName = string.IsNullOrEmpty(branchName) ? "trunk" : branchName;
         rawRevisionStr = "r" + revisionNumber.ToString(CultureInfo.InvariantCulture);
-        rawMessage = node?.Message ?? "";
+        rawMessage = node?.Message ?? string.Empty;
         rawDisplayMessage = FirstLine(rawMessage);
-
         rawDate = FormatDate(node?.Date);
 
         _originalNode = node;
@@ -176,127 +295,188 @@ public class SVNGraphItem : MonoBehaviour, IPointerClickHandler, IPointerEnterHa
         if (editMessageButton != null)
         {
             string currentUser = mgr != null ? mgr.CurrentUserName : null;
-            bool isOwnCommit = !string.IsNullOrEmpty(currentUser) &&
-                               currentUser != "Unknown" &&
-                               string.Equals(currentUser, node?.Author, StringComparison.OrdinalIgnoreCase);
+            bool isOwnCommit =
+                !string.IsNullOrEmpty(currentUser) &&
+                currentUser != "Unknown" &&
+                string.Equals(currentUser, node?.Author, StringComparison.OrdinalIgnoreCase);
+
             editMessageButton.interactable = isOwnCommit;
         }
 
-        // 1. Symbol grafu
         if (graphVisualText != null)
         {
-            graphVisualText.gameObject.SetActive(true);
+            SetActiveIfChanged(graphVisualText.gameObject, true);
+
             if (!string.IsNullOrEmpty(details.MergeSource))
-                graphVisualText.text = "<color=#FF88FF>◉</color>";
+                SetTextIfChanged(graphVisualText, "<color=#FF88FF>◉</color>");
             else if (isBranchPoint)
-                graphVisualText.text = "<color=#55FF55>▣</color>";
+                SetTextIfChanged(graphVisualText, "<color=#55FF55>▣</color>");
             else if (nodeType == NodeType.Trunk)
-                graphVisualText.text = "<color=#3B82F6>■</color>";
+                SetTextIfChanged(graphVisualText, "<color=#3B82F6>■</color>");
             else if (nodeType == NodeType.Tag)
-                graphVisualText.text = "<color=" + branchHexColor + ">◆</color>";
+                SetTextIfChanged(graphVisualText, "<color=" + branchHexColor + ">◆</color>");
             else if (details.HasMergeInfoChange)
-                graphVisualText.text = "<color=#FFAA00>⚡</color>";
+                SetTextIfChanged(graphVisualText, "<color=#FFAA00>⚡</color>");
             else
-                graphVisualText.text = "<color=" + branchHexColor + ">●</color>";
+                SetTextIfChanged(graphVisualText, "<color=" + branchHexColor + ">●</color>");
         }
 
-        // 2. Nazwa gałęzi - badge
-        if (branchNameText != null)
-        {
-            branchNameText.text = $"<mark={branchHexColor}66><color=#FFFFFF><b>[ {EscapeTmp(rawBranchName)} ]</b></color></mark>";
-        }
+        SetTextIfChanged(branchNameText,
+            "<mark=" + GetMarkColor(branchHexColor) + "><color=#FFFFFF><b>[ " +
+            EscapeTmp(rawBranchName) +
+            " ]</b></color></mark>");
 
-        // 3. Podstawowe teksty
-        if (revisionText != null) revisionText.text = "<color=white><b>" + rawRevisionStr + "</b></color>";
-        if (authorText != null) authorText.text = "<color=#FFFFFF>" + EscapeTmp(rawAuthor) + "</color>";
-        if (messageText != null) messageText.text = "<color=#FFFFFF>" + EscapeTmp(rawDisplayMessage) + "</color>";
-        if (dateText != null) dateText.text = "<color=#CCCCCC>" + EscapeTmp(rawDate) + "</color>";
+        SetTextIfChanged(revisionText,
+            "<color=white><b>" + rawRevisionStr + "</b></color>");
+        SetTextIfChanged(authorText,
+            "<color=#FFFFFF>" + EscapeTmp(rawAuthor) + "</color>");
+        SetTextIfChanged(messageText,
+            "<color=#FFFFFF>" + EscapeTmp(rawDisplayMessage) + "</color>");
+        SetTextIfChanged(dateText,
+            "<color=#CCCCCC>" + EscapeTmp(rawDate) + "</color>");
 
-        // 4. Context label - ZAWSZE WIDOCZNE (stały rozmiar pola)
         if (contextInfoText != null)
         {
-            contextInfoText.gameObject.SetActive(true);
-            contextInfoText.text = !string.IsNullOrEmpty(rawContextLabel)
-                ? BuildSmartContextLabel(rawContextLabel)
-                : "";
+            SetActiveIfChanged(contextInfoText.gameObject, true);
+            SetTextIfChanged(contextInfoText,
+                !string.IsNullOrEmpty(rawContextLabel)
+                    ? BuildSmartContextLabel(rawContextLabel)
+                    : string.Empty);
         }
 
-        // 5. Files summary (lazy loading)
         if (filesSummaryText != null)
         {
             if (loadFullDetails)
             {
                 string summary = BuildFilesSummary(details);
-                filesSummaryText.gameObject.SetActive(summary.Length > 0);
-                filesSummaryText.text = summary;
+                SetActiveIfChanged(filesSummaryText.gameObject, summary.Length > 0);
+                SetTextIfChanged(filesSummaryText, summary);
             }
             else
             {
-                filesSummaryText.gameObject.SetActive(false);
-                filesSummaryText.text = string.Empty;
+                SetActiveIfChanged(filesSummaryText.gameObject, false);
+                SetTextIfChanged(filesSummaryText, string.Empty);
             }
         }
 
+        _fullDetailsLoaded = loadFullDetails;
         UpdateBackground();
-
-        if (loadFullDetails)
-        {
-            _fullDetailsLoaded = true;
-        }
     }
 
     public void LoadFullDetails()
     {
-        if (_fullDetailsLoaded) return;
+        if (_fullDetailsLoaded)
+            return;
+
         _fullDetailsLoaded = true;
 
         if (filesSummaryText != null)
         {
             string summary = BuildFilesSummary(_originalDetails);
-            filesSummaryText.gameObject.SetActive(summary.Length > 0);
-            filesSummaryText.text = summary;
+            SetActiveIfChanged(filesSummaryText.gameObject, summary.Length > 0);
+            SetTextIfChanged(filesSummaryText, summary);
         }
+
+        if (_fileBuildCoroutine == null)
+            QueueHeightNotification();
     }
 
     private string BuildFilesSummary(GraphData.NodeInfo details)
     {
-        if (details.AddedCount == 0 && details.ModifiedCount == 0 && details.DeletedCount == 0)
+        int added = details.AddedCount;
+        int modified = details.ModifiedCount;
+        int deleted = details.DeletedCount;
+        int replaced = details.ReplacedCount;
+        int conflicted = details.ConflictedCount;
+        int other = details.OtherCount;
+
+        if (added + modified + deleted + replaced + conflicted + other == 0 &&
+            changedPaths != null)
+        {
+            for (int i = 0; i < changedPaths.Count; i++)
+            {
+                if (string.IsNullOrWhiteSpace(changedPaths[i]))
+                    continue;
+
+                ParseChangedPath(changedPaths[i], out char status, out _);
+
+                switch (status)
+                {
+                    case 'A': added++; break;
+                    case 'M': modified++; break;
+                    case 'D': deleted++; break;
+                    case 'R': replaced++; break;
+                    case 'C': conflicted++; break;
+                    default: other++; break;
+                }
+            }
+        }
+
+        if (added + modified + deleted + replaced + conflicted + other == 0)
             return string.Empty;
 
         Sb.Clear();
         Sb.Append("<size=85%>");
-        if (details.AddedCount > 0)
-            Sb.Append("<color=#55FF55>+</color><color=#FFFFFF>").Append(details.AddedCount).Append("</color> ");
-        if (details.ModifiedCount > 0)
-            Sb.Append("<color=#FFFF55>~</color><color=#FFFFFF>").Append(details.ModifiedCount).Append("</color> ");
-        if (details.DeletedCount > 0)
-            Sb.Append("<color=#FF9900>-</color><color=#FFFFFF>").Append(details.DeletedCount).Append("</color>");
+
+        if (added > 0)
+            Sb.Append("<color=#55FF55>+</color><color=#FFFFFF>").Append(added).Append("</color> ");
+        if (modified > 0)
+            Sb.Append("<color=#FFFF55>~</color><color=#FFFFFF>").Append(modified).Append("</color> ");
+        if (deleted > 0)
+            Sb.Append("<color=#FF9900>-</color><color=#FFFFFF>").Append(deleted).Append("</color> ");
+        if (replaced > 0)
+            Sb.Append("<color=#FFAAFF>R</color><color=#FFFFFF>").Append(replaced).Append("</color> ");
+        if (conflicted > 0)
+            Sb.Append("<color=#FF5555>C</color><color=#FFFFFF>").Append(conflicted).Append("</color> ");
+        if (other > 0)
+            Sb.Append("<color=#BBBBBB>?</color><color=#FFFFFF>").Append(other).Append("</color>");
+
         Sb.Append("</size>");
         return Sb.ToString();
     }
 
     private static string FirstLine(string text)
     {
-        if (string.IsNullOrEmpty(text)) return "";
-        int nl = text.IndexOf('\n');
-        if (nl < 0) return text.Trim();
-        string first = text.Substring(0, nl).Trim();
-        return text.Length > nl + 1 ? first + " …" : first;
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
+
+        int newline = text.IndexOf('\n');
+        if (newline < 0)
+            return text.Trim();
+
+        string first = text.Substring(0, newline).Trim();
+        string rest = text.Substring(newline + 1).Trim();
+        return rest.Length > 0 ? first + " …" : first;
     }
 
     private string FormatDate(string date)
     {
-        if (string.IsNullOrEmpty(date)) return "";
+        commitDateUtc = default;
 
-        if (DateTimeOffset.TryParse(date, CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal, out var dto))
+        if (string.IsNullOrEmpty(date))
+            return string.Empty;
+
+        if (ParsedDateCache.TryGetValue(date, out commitDateUtc))
+        {
+            // Data już parsowana wcześniej, np. przy scrollu w górę.
+        }
+        else if (DateTimeOffset.TryParse(
+                date,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal,
+                out var dto))
         {
             commitDateUtc = dto.UtcDateTime;
+            CacheParsedDate(date, commitDateUtc);
         }
-        else if (DateTime.TryParse(date, CultureInfo.InvariantCulture,
-                     DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dt))
+        else if (DateTime.TryParse(
+                     date,
+                     CultureInfo.InvariantCulture,
+                     DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                     out var dt))
         {
             commitDateUtc = dt;
+            CacheParsedDate(date, commitDateUtc);
         }
         else
         {
@@ -305,63 +485,108 @@ public class SVNGraphItem : MonoBehaviour, IPointerClickHandler, IPointerEnterHa
 
         Sb.Clear();
         FormatRelativeTime(commitDateUtc, Sb);
-        Sb.Append(" • ").Append(commitDateUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture));
+        Sb.Append(" • ")
+          .Append(commitDateUtc.ToLocalTime().ToString(
+              "yyyy-MM-dd HH:mm",
+              CultureInfo.InvariantCulture));
         return Sb.ToString();
+    }
+
+    private static void CacheParsedDate(string date, DateTime utc)
+    {
+        if (ParsedDateCache.Count > 4096)
+            ParsedDateCache.Clear();
+
+        ParsedDateCache[date] = utc;
     }
 
     private void FormatRelativeTime(DateTime utc, StringBuilder builder)
     {
         var span = DateTime.UtcNow - utc;
 
-        if (span.TotalMinutes < 1) builder.Append("just now");
-        else if (span.TotalMinutes < 60) AppendUnit(builder, (int)span.TotalMinutes, "min");
-        else if (span.TotalHours < 24) AppendUnit(builder, (int)span.TotalHours, "hour");
-        else if (span.TotalDays < 7) AppendUnit(builder, (int)span.TotalDays, "day");
-        else if (span.TotalDays < 30) AppendUnit(builder, (int)(span.TotalDays / 7), "week");
-        else if (span.TotalDays < 365) AppendUnit(builder, (int)(span.TotalDays / 30), "month");
-        else builder.Append(utc.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+        if (span.TotalMinutes < -1)
+            builder.Append(utc.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+        else if (span.TotalMinutes < 1)
+            builder.Append("just now");
+        else if (span.TotalMinutes < 60)
+            AppendUnit(builder, (int)span.TotalMinutes, "min");
+        else if (span.TotalHours < 24)
+            AppendUnit(builder, (int)span.TotalHours, "hour");
+        else if (span.TotalDays < 7)
+            AppendUnit(builder, (int)span.TotalDays, "day");
+        else if (span.TotalDays < 30)
+            AppendUnit(builder, (int)(span.TotalDays / 7), "week");
+        else if (span.TotalDays < 365)
+            AppendUnit(builder, (int)(span.TotalDays / 30), "month");
+        else
+            builder.Append(utc.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
     }
 
     private static void AppendUnit(StringBuilder builder, int value, string unit)
     {
         builder.Append(value).Append(' ').Append(unit);
-        if (value != 1 && unit != "min") builder.Append('s');
+        if (value != 1 && unit != "min")
+            builder.Append('s');
         builder.Append(" ago");
     }
 
     private string BuildSmartContextLabel(string contextLabel, string filter = null)
     {
-        if (string.IsNullOrEmpty(contextLabel)) return string.Empty;
+        if (string.IsNullOrEmpty(contextLabel))
+            return string.Empty;
 
-        string plain = HtmlStripRegex.Replace(contextLabel, "").Trim();
-
-        if (!string.IsNullOrEmpty(filter) &&
-            plain.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0)
+        // Ręczne zdjęcie tagów TMP zamiast dwóch regexów przy każdym Setup.
+        Sb.Clear();
+        bool inTag = false;
+        for (int i = 0; i < contextLabel.Length; i++)
         {
-            return "<size=85%><i>" + GetMarkedText(plain, filter) + "</i></size>";
+            char c = contextLabel[i];
+            if (c == '<') inTag = true;
+            else if (c == '>') inTag = false;
+            else if (!inTag) Sb.Append(c);
         }
 
-        if (plain.Length <= 50)
-            return contextLabel;
+        string plain = Sb.ToString().Trim();
+        if (plain.Length == 0)
+            return string.Empty;
 
         string color = "#BBBBBB";
-        var colorMatch = ColorExtractRegex.Match(contextLabel);
-        if (colorMatch.Success) color = colorMatch.Groups[1].Value;
-
-        int revIndex = plain.LastIndexOf(" r", StringComparison.Ordinal);
-        string truncated;
-        if (revIndex > 10)
+        int colorIndex = contextLabel.IndexOf("<color=", StringComparison.OrdinalIgnoreCase);
+        if (colorIndex >= 0)
         {
-            string prefix = plain.Substring(0, revIndex).Trim();
-            if (prefix.Length > 25) prefix = prefix.Substring(0, 22) + "...";
-            truncated = prefix + plain.Substring(revIndex);
-        }
-        else
-        {
-            truncated = plain.Substring(0, 47) + "...";
+            int valueStart = colorIndex + 7;
+            int valueEnd = contextLabel.IndexOf('>', valueStart);
+            if (valueEnd > valueStart)
+            {
+                string rawColor = contextLabel
+                    .Substring(valueStart, valueEnd - valueStart)
+                    .Trim().Trim('"', '\'');
+                color = ValidateHexColor(rawColor, color);
+            }
         }
 
-        return "<color=" + color + "><size=85%><i>" + EscapeTmp(truncated) + "</i></size></color>";
+        string display = plain;
+
+        if (plain.Length > 50)
+        {
+            int revisionIndex = plain.LastIndexOf(" r", StringComparison.Ordinal);
+
+            if (revisionIndex > 10)
+            {
+                string prefix = plain.Substring(0, revisionIndex).Trim();
+                if (prefix.Length > 25)
+                    prefix = prefix.Substring(0, 22) + "...";
+
+                display = prefix + plain.Substring(revisionIndex);
+            }
+            else
+            {
+                display = plain.Substring(0, 47) + "...";
+            }
+        }
+
+        string marked = GetMarkedText(display, filter);
+        return "<color=" + color + "><size=85%><i>" + marked + "</i></size></color>";
     }
 
     public void SetSelected(bool selected)
@@ -384,17 +609,31 @@ public class SVNGraphItem : MonoBehaviour, IPointerClickHandler, IPointerEnterHa
 
     private void UpdateBackground()
     {
-        if (backgroundImage == null) return;
-        backgroundImage.color = isSelected ? selectedColor
-                              : isHovered ? hoverColor
-                              : normalColor;
+        if (backgroundImage == null)
+            return;
+
+        backgroundImage.color = isSelected
+            ? selectedColor
+            : isHovered
+                ? hoverColor
+                : normalColor;
     }
 
     public void OnPointerClick(PointerEventData eventData)
     {
+        if (eventData == null)
+            return;
+
         var hitGo = eventData.pointerCurrentRaycast.gameObject;
-        if (hitGo == null) return;
+        if (hitGo == null)
+            return;
+
         if (hitGo != gameObject && !hitGo.transform.IsChildOf(transform))
+            return;
+
+        // Kliknięcia w listę plików, filtr, scrollbar i przyciski należą
+        // do dzieci. Główny wiersz obsługuje tylko własne teksty i tło.
+        if (IsInteractiveChild(hitGo))
             return;
 
         if (eventData.button == PointerEventData.InputButton.Left)
@@ -406,16 +645,18 @@ public class SVNGraphItem : MonoBehaviour, IPointerClickHandler, IPointerEnterHa
             else
             {
                 if (!_fullDetailsLoaded)
-                {
                     LoadFullDetails();
-                }
 
                 bool multi = false;
                 try
                 {
-                    multi = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+                    multi =
+                        Input.GetKey(KeyCode.LeftControl) ||
+                        Input.GetKey(KeyCode.RightControl);
                 }
-                catch (InvalidOperationException) { }
+                catch (InvalidOperationException)
+                {
+                }
 
                 var panel = GetComponentInParent<RevGraphPanel>();
                 if (panel != null)
@@ -423,22 +664,54 @@ public class SVNGraphItem : MonoBehaviour, IPointerClickHandler, IPointerEnterHa
                 else
                     SetSelected(!isSelected);
             }
+
             eventData.Use();
         }
         else if (eventData.button == PointerEventData.InputButton.Right)
         {
-            SVNLogBridge.LogLine($"[ContextMenu] r{revisionNumber} | {rawAuthor} | {rawBranchName}");
+            SVNLogBridge.LogLine(
+                $"[ContextMenu] r{revisionNumber} | {rawAuthor} | {rawBranchName}");
             eventData.Use();
         }
     }
 
+    private bool IsInteractiveChild(GameObject hitGo)
+    {
+        Transform current = hitGo.transform;
+
+        while (current != null && current != transform)
+        {
+            if (filesContainer != null && current == filesContainer.transform)
+                return true;
+
+            if (current.GetComponent<Selectable>() != null)
+                return true;
+
+            if (current.GetComponent<TMP_InputField>() != null)
+                return true;
+
+            if (current.GetComponent<Scrollbar>() != null)
+                return true;
+
+            current = current.parent;
+        }
+
+        return false;
+    }
+
     private void OnEditMessageClicked()
     {
-        long revAtOpen = revisionNumber;
-        EditMessagePopup.Show(revAtOpen, rawMessage, svnManager, newMessage =>
+        long revisionAtOpen = revisionNumber;
+        int versionAtOpen = _stateVersion;
+        string messageAtOpen = rawMessage;
+        var managerAtOpen = svnManager;
+
+        EditMessagePopup.Show(revisionAtOpen, messageAtOpen, managerAtOpen, newMessage =>
         {
-            if (revisionNumber != revAtOpen) return;
-            rawMessage = newMessage ?? "";
+            if (versionAtOpen != _stateVersion || revisionNumber != revisionAtOpen)
+                return;
+
+            rawMessage = newMessage ?? string.Empty;
             rawDisplayMessage = FirstLine(rawMessage);
             ApplyHighlight(currentFilter);
         });
@@ -446,246 +719,632 @@ public class SVNGraphItem : MonoBehaviour, IPointerClickHandler, IPointerEnterHa
 
     public void ApplyHighlight(string filter)
     {
-        currentFilter = filter;
+        currentFilter = string.IsNullOrEmpty(filter) ? null : filter;
 
         if (revisionText != null)
-            revisionText.text = "<color=white><b>" + GetMarkedText(rawRevisionStr, filter) + "</b></color>";
+        {
+            revisionText.text =
+                "<color=white><b>" + GetMarkedText(rawRevisionStr, currentFilter) + "</b></color>";
+        }
+
         if (authorText != null)
-            authorText.text = "<color=#FFFFFF>" + GetMarkedText(rawAuthor, filter) + "</color>";
+            authorText.text = "<color=#FFFFFF>" + GetMarkedText(rawAuthor, currentFilter) + "</color>";
+
         if (branchNameText != null)
-            branchNameText.text = "<mark=" + branchHexColor + "66><color=#FFFFFF><b>[ " + GetMarkedText(rawBranchName, filter) + " ]</b></color></mark>";
+        {
+            branchNameText.text =
+                "<mark=" + GetMarkColor(branchHexColor) + "><color=#FFFFFF><b>[ " +
+                GetMarkedText(rawBranchName, currentFilter) +
+                " ]</b></color></mark>";
+        }
+
         if (messageText != null)
-            messageText.text = "<color=#FFFFFF>" + GetMarkedText(rawDisplayMessage, filter) + "</color>";
+        {
+            messageText.text =
+                "<color=#FFFFFF>" + GetMarkedText(rawDisplayMessage, currentFilter) + "</color>";
+        }
+
         if (dateText != null)
-            dateText.text = "<color=#CCCCCC>" + GetMarkedText(rawDate, filter) + "</color>";
+            dateText.text = "<color=#CCCCCC>" + GetMarkedText(rawDate, currentFilter) + "</color>";
+
         if (contextInfoText != null)
         {
             contextInfoText.text = !string.IsNullOrEmpty(rawContextLabel)
-                ? BuildSmartContextLabel(rawContextLabel, filter)
-                : "";
+                ? BuildSmartContextLabel(rawContextLabel, currentFilter)
+                : string.Empty;
         }
     }
 
     private string GetMarkedText(string text, string filter)
     {
-        if (string.IsNullOrEmpty(text)) return "";
-        if (string.IsNullOrEmpty(filter)) return EscapeTmp(text);
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
 
-        int idx = text.IndexOf(filter, StringComparison.OrdinalIgnoreCase);
-        if (idx < 0) return EscapeTmp(text);
+        if (string.IsNullOrEmpty(filter))
+            return EscapeTmp(text);
+
+        int index = text.IndexOf(filter, StringComparison.OrdinalIgnoreCase);
+        if (index < 0)
+            return EscapeTmp(text);
 
         Sb.Clear();
-        int pos = 0;
-        while (idx >= 0)
+        int position = 0;
+
+        while (index >= 0)
         {
-            AppendEscaped(Sb, text, pos, idx - pos);
+            AppendEscaped(Sb, text, position, index - position);
             Sb.Append("<mark=#FFFF00AA>");
-            AppendEscaped(Sb, text, idx, filter.Length);
+            AppendEscaped(Sb, text, index, filter.Length);
             Sb.Append("</mark>");
-            pos = idx + filter.Length;
-            if (pos >= text.Length) break;
-            idx = text.IndexOf(filter, pos, StringComparison.OrdinalIgnoreCase);
+
+            position = index + filter.Length;
+            if (position >= text.Length)
+                break;
+
+            index = text.IndexOf(filter, position, StringComparison.OrdinalIgnoreCase);
         }
-        if (pos < text.Length) AppendEscaped(Sb, text, pos, text.Length - pos);
+
+        if (position < text.Length)
+            AppendEscaped(Sb, text, position, text.Length - position);
+
         return Sb.ToString();
     }
 
     private static string EscapeTmp(string text)
     {
-        if (string.IsNullOrEmpty(text)) return "";
-        if (text.IndexOf('<') < 0 && text.IndexOf('>') < 0) return text;
-        return text.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
+
+        if (text.IndexOf('<') < 0 && text.IndexOf('>') < 0)
+            return text;
+
+        return text
+            .Replace("<", "<noparse><</noparse>")
+            .Replace(">", "<noparse>></noparse>");
     }
 
-    private static void AppendEscaped(StringBuilder sb, string text, int start, int length)
+    private static void AppendEscaped(StringBuilder builder, string text, int start, int length)
     {
         int end = start + length;
+
         for (int i = start; i < end; i++)
         {
             char c = text[i];
-            if (c == '<') sb.Append("<noparse><</noparse>");
-            else if (c == '>') sb.Append("<noparse>></noparse>");
-            else sb.Append(c);
+
+            if (c == '<')
+                builder.Append("<noparse><</noparse>");
+            else if (c == '>')
+                builder.Append("<noparse>></noparse>");
+            else
+                builder.Append(c);
         }
+    }
+
+    private static string ValidateHexColor(string color, string fallback)
+    {
+        if (string.IsNullOrEmpty(color))
+            return fallback;
+
+        string trimmed = color.Trim();
+
+        if (ValidatedColorCache.TryGetValue(trimmed, out string cached))
+            return cached;
+
+        bool valid = (trimmed.Length == 7 || trimmed.Length == 9) &&
+                     trimmed[0] == '#';
+
+        if (valid)
+        {
+            for (int i = 1; i < trimmed.Length; i++)
+            {
+                char c = trimmed[i];
+                bool hex = (c >= '0' && c <= '9') ||
+                           (c >= 'a' && c <= 'f') ||
+                           (c >= 'A' && c <= 'F');
+                if (!hex)
+                {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+
+        if (!valid)
+            return fallback;
+
+        if (ValidatedColorCache.Count > 256)
+            ValidatedColorCache.Clear();
+
+        ValidatedColorCache[trimmed] = trimmed;
+        return trimmed;
+    }
+
+    private static string GetMarkColor(string color)
+    {
+        color = ValidateHexColor(color, "#FFFFFF");
+        return color.Length == 7 ? color + "66" : color;
     }
 
     public void OnItemClicked() => SetExpanded(!isExpanded);
 
+    /// <summary>
+    /// Wywoływane przez VirtualList przed zwrotem wiersza do puli.
+    /// Wiersz w puli ma być samą linią, bez rozwijanej zawartości.
+    /// </summary>
+    public void PrepareForPool()
+    {
+        _stateVersion++;
+        StopFileBuild();
+        StopHeightNotification();
+        StopFilterDebounce();
+
+        isExpanded = false;
+        isSelected = false;
+        isHovered = false;
+        currentFilter = null;
+
+        ClearFiles();
+        SetActiveIfChanged(filesContainer, false);
+        ReleaseExpandedContent();
+        UpdateBackground();
+    }
+
+    private bool EnsureExpandedContent()
+    {
+        if (filesContainer != null)
+            return true;
+
+        if (expandedContentPrefab == null)
+            return false;
+
+        Transform parent = expandedContentParent != null
+            ? expandedContentParent
+            : transform;
+
+        var instance = Instantiate(expandedContentPrefab, parent);
+        instance.transform.SetAsLastSibling();
+
+        filesContainer = instance;
+        _expandedContentInstantiated = true;
+
+        BindExpandedContentReferences(instance);
+        SetActiveIfChanged(filesContainer, false);
+        return true;
+    }
+
+    private void BindExpandedContentReferences(GameObject instance)
+    {
+        fileFilterInput = instance.GetComponentInChildren<TMP_InputField>(true);
+        if (fileFilterInput != null)
+        {
+            fileFilterInput.onValueChanged.RemoveListener(OnFileFilterChanged);
+            fileFilterInput.onValueChanged.AddListener(OnFileFilterChanged);
+            fileFilterInput.SetTextWithoutNotify(string.Empty);
+        }
+
+        var scrollRect = instance.GetComponentInChildren<ScrollRect>(true);
+        scrollContent = scrollRect != null ? scrollRect.content : null;
+
+        if (scrollContent == null)
+        {
+            SVNLogBridge.LogError(
+                "[SVNGraphItem] expandedContentPrefab has no ScrollRect/content.");
+        }
+
+        summaryText = null;
+        var texts = instance.GetComponentsInChildren<TextMeshProUGUI>(true);
+
+        for (int i = 0; i < texts.Length; i++)
+        {
+            if (texts[i].name.IndexOf("Summary", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                summaryText = texts[i];
+                break;
+            }
+        }
+
+        if (summaryText == null)
+        {
+            for (int i = 0; i < texts.Length; i++)
+            {
+                if (fileFilterInput == null ||
+                    !texts[i].transform.IsChildOf(fileFilterInput.transform))
+                {
+                    summaryText = texts[i];
+                    break;
+                }
+            }
+        }
+
+        ConfigureScrollContentLayout();
+    }
+
+    private void ReleaseExpandedContent()
+    {
+        if (!_expandedContentInstantiated)
+            return;
+
+        _expandedContentInstantiated = false;
+
+        if (fileFilterInput != null)
+            fileFilterInput.onValueChanged.RemoveListener(OnFileFilterChanged);
+
+        if (filesContainer != null)
+            Destroy(filesContainer);
+
+        filesContainer = null;
+        scrollContent = null;
+        summaryText = null;
+        fileFilterInput = null;
+
+        // Itemy plików były dziećmi scrollContent, więc zniknęły
+        // razem z kontenerem.
+        itemPool.Clear();
+        _activeFileItemCount = 0;
+    }
+
     public void SetExpanded(bool state)
     {
-        if (state == isExpanded) return;
+        if (state == isExpanded)
+            return;
+
         isExpanded = state;
+        _stateVersion++;
+
         StopFileBuild();
+        StopHeightNotification();
+        StopFilterDebounce();
 
         if (isExpanded)
         {
-            if (filesContainer != null) filesContainer.SetActive(true);
-            _fileBuildCoroutine = StartCoroutine(BuildFileButtonsRoutine());
+            // Rozwijana zawartość powstaje dopiero teraz, przy kliknięciu,
+            // a nie przy ładowaniu listy rewizji.
+            if (!EnsureExpandedContent())
+            {
+                isExpanded = false;
+                SVNLogBridge.LogError(
+                    "[SVNGraphItem] No filesContainer and expandedContentPrefab is NULL.");
+                return;
+            }
+
+            SetActiveIfChanged(filesContainer, true);
+
+            if (!_fullDetailsLoaded)
+                LoadFullDetails();
+
+            _fileBuildCoroutine = gameObject.activeInHierarchy
+                ? StartCoroutine(BuildFileButtonsRoutine(_stateVersion))
+                : null;
         }
         else
         {
             ClearFiles();
-            if (filesContainer != null) filesContainer.SetActive(false);
+            SetActiveIfChanged(filesContainer, false);
+            ReleaseExpandedContent();
 
-            if (OnHeightChanged != null)
-            {
-                StartCoroutine(ResetHeightAfterCollapse());
-            }
+            RefreshLayout();
+            QueueHeightNotification();
+        }
+    }
+
+    public void SetChangedPaths(List<string> paths)
+    {
+        changedPaths = paths != null
+            ? new List<string>(paths)
+            : new List<string>();
+
+        if (_fullDetailsLoaded && filesSummaryText != null)
+        {
+            string summary = BuildFilesSummary(_originalDetails);
+            SetActiveIfChanged(filesSummaryText.gameObject, summary.Length > 0);
+            SetTextIfChanged(filesSummaryText, summary);
         }
 
-        RefreshLayout();
-        NotifyHeightChanged();
+        if (isExpanded)
+            RebuildFilesAsync();
     }
 
-    private void NotifyHeightChanged()
+    private void QueueHeightNotification()
     {
-        if (OnHeightChanged == null) return;
-        StartCoroutine(WaitAndNotifyHeight());
+        if (OnHeightChanged == null || !gameObject.activeInHierarchy)
+            return;
+
+        StopHeightNotification();
+        _heightCoroutine = StartCoroutine(HeightNotificationRoutine(_stateVersion));
     }
 
-    private IEnumerator WaitAndNotifyHeight()
+    private IEnumerator HeightNotificationRoutine(int version)
     {
         yield return null;
-        yield return new WaitForEndOfFrame();
 
-        var rt = GetComponent<RectTransform>();
-        if (rt != null)
-        {
-            Canvas.ForceUpdateCanvases();
-            LayoutRebuilder.ForceRebuildLayoutImmediate(rt);
-            LayoutRebuilder.MarkLayoutForRebuild(rt);
+        _heightCoroutine = null;
 
-            yield return null;
-            yield return new WaitForEndOfFrame();
+        if (version != _stateVersion)
+            yield break;
 
-            Canvas.ForceUpdateCanvases();
-            LayoutRebuilder.ForceRebuildLayoutImmediate(rt);
-
-            float height = rt.rect.height;
-            if (height < 10) height = 30;
-
-            OnHeightChanged?.Invoke(height);
-        }
+        NotifyHeightChangedImmediate(version);
     }
 
-    private IEnumerator ResetHeightAfterCollapse()
+    private void NotifyHeightChangedImmediate(int version)
     {
-        yield return null;
-        yield return new WaitForEndOfFrame();
+        if (version != _stateVersion)
+            return;
 
-        var rt = GetComponent<RectTransform>();
-        if (rt != null)
-        {
-            Canvas.ForceUpdateCanvases();
-            LayoutRebuilder.ForceRebuildLayoutImmediate(rt);
+        var callback = OnHeightChanged;
+        if (callback == null)
+            return;
 
-            float height = rt.rect.height;
-            if (height < 10) height = 30;
+        callback.Invoke(MeasurePreferredHeight());
+    }
 
-            OnHeightChanged?.Invoke(height);
-        }
+    private float MeasurePreferredHeight()
+    {
+        var rectTransform = transform as RectTransform;
+        if (rectTransform == null)
+            return 30f;
+
+        LayoutRebuilder.ForceRebuildLayoutImmediate(rectTransform);
+
+        float height = LayoutUtility.GetPreferredHeight(rectTransform);
+
+        if (float.IsNaN(height) || float.IsInfinity(height) || height < 10f)
+            height = rectTransform.rect.height;
+
+        if (float.IsNaN(height) || float.IsInfinity(height) || height < 10f)
+            height = 30f;
+
+        return height;
     }
 
     private void StopFileBuild()
     {
-        if (_fileBuildCoroutine == null) return;
+        if (_fileBuildCoroutine == null)
+            return;
+
         StopCoroutine(_fileBuildCoroutine);
         _fileBuildCoroutine = null;
     }
 
+    private void StopHeightNotification()
+    {
+        if (_heightCoroutine == null)
+            return;
+
+        StopCoroutine(_heightCoroutine);
+        _heightCoroutine = null;
+    }
+
+    private void StopFilterDebounce()
+    {
+        if (_filterCoroutine == null)
+            return;
+
+        StopCoroutine(_filterCoroutine);
+        _filterCoroutine = null;
+    }
+
     private void RebuildFilesAsync()
     {
+        if (!isExpanded || !gameObject.activeInHierarchy)
+            return;
+
+        if (!EnsureExpandedContent())
+            return;
+
+        SetActiveIfChanged(filesContainer, true);
+
+        _stateVersion++;
         StopFileBuild();
-        if (isExpanded)
-            _fileBuildCoroutine = StartCoroutine(BuildFileButtonsRoutine());
+        StopHeightNotification();
+        _fileBuildCoroutine = StartCoroutine(BuildFileButtonsRoutine(_stateVersion));
     }
 
     private static void ParseChangedPath(string raw, out char status, out string path)
     {
         status = '?';
-        path = raw.Trim();
+        path = string.IsNullOrWhiteSpace(raw) ? string.Empty : raw.Trim();
 
-        if (path.Length >= 2 && path[1] == ' ')
+        if (path.Length >= 2 && IsStatusChar(path[0]) && path[1] == ' ')
         {
-            char s = char.ToUpperInvariant(path[0]);
-            if (s == 'A' || s == 'M' || s == 'D' || s == 'R' || s == 'C' || s == '?' || s == '!' || s == '~')
-            {
-                status = s;
-                path = path.Substring(2).Trim();
-            }
+            status = char.ToUpperInvariant(path[0]);
+            path = path.Substring(2).TrimStart();
+        }
+        else if (path.Length >= 3 &&
+                 IsStatusChar(path[0]) &&
+                 path[1] == '+' &&
+                 path[2] == ' ')
+        {
+            status = char.ToUpperInvariant(path[0]);
+            path = path.Substring(3).TrimStart();
         }
 
-        int copyFrom = path.LastIndexOf(" (from ", StringComparison.Ordinal);
-        if (copyFrom > 0 && path.EndsWith(")", StringComparison.Ordinal))
-            path = path.Substring(0, copyFrom).Trim();
+        int copyFromIndex = path.LastIndexOf(" (from ", StringComparison.OrdinalIgnoreCase);
+        if (copyFromIndex > 0 && path.EndsWith(")", StringComparison.Ordinal))
+        {
+            int insideStart = copyFromIndex + 7;
+            int insideLength = path.Length - insideStart - 1;
+
+            if (insideLength > 0)
+            {
+                string inside = path.Substring(insideStart, insideLength).Trim();
+                int colon = inside.LastIndexOf(':');
+                bool validCopyFrom = false;
+
+                if (colon > 0 && colon < inside.Length - 1)
+                {
+                    validCopyFrom = long.TryParse(
+                        inside.Substring(colon + 1).Trim(),
+                        out _);
+                }
+                else if (inside.StartsWith("/", StringComparison.Ordinal))
+                {
+                    validCopyFrom = true;
+                }
+
+                if (validCopyFrom)
+                    path = path.Substring(0, copyFromIndex).Trim();
+            }
+        }
     }
 
-    private IEnumerator BuildFileButtonsRoutine()
+    private static bool IsStatusChar(char c)
+    {
+        switch (char.ToUpperInvariant(c))
+        {
+            case 'A':
+            case 'M':
+            case 'D':
+            case 'R':
+            case 'C':
+            case '?':
+            case '!':
+            case '~':
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private IEnumerator BuildFileButtonsRoutine(int version)
     {
         ClearFiles();
+
+        if (summaryText != null)
+            summaryText.text = "<color=#BBBBBB><i>Loading files...</i></color>";
+
+        // Najpierw pokaż sam kontener z filtrem i summary, żeby VirtualList
+        // nie trzymał zwiniętej wysokości przez cały czas budowania listy.
+        yield return null;
+
+        if (version != _stateVersion || !isExpanded)
+            yield break;
+
+        RefreshLayout();
+        NotifyHeightChangedImmediate(version);
 
         if (changedPaths == null || changedPaths.Count == 0)
         {
             if (summaryText != null)
                 summaryText.text = "<color=#BBBBBB><i>No file data available.</i></color>";
-            _fileBuildCoroutine = null;
+
+            yield return null;
+
+            if (version == _stateVersion && isExpanded)
+            {
+                RefreshLayout();
+                NotifyHeightChangedImmediate(version);
+            }
+
+            if (version == _stateVersion)
+                _fileBuildCoroutine = null;
+
             yield break;
         }
 
-        string fileFilter = fileFilterInput != null ? fileFilterInput.text.Trim() : string.Empty;
+        string fileFilter = fileFilterInput != null
+            ? fileFilterInput.text.Trim()
+            : string.Empty;
         bool hasFilter = !string.IsNullOrEmpty(fileFilter);
 
-        int added = 0, modified = 0, deleted = 0, shown = 0;
+        int totalPaths = 0;
+        int added = 0;
+        int modified = 0;
+        int deleted = 0;
+        int replaced = 0;
+        int conflicted = 0;
+        int other = 0;
+        int shown = 0;
 
-        foreach (var group in fileGroups.Values) group.Clear();
+        foreach (var group in fileGroups.Values)
+            group.Clear();
 
         for (int i = 0; i < changedPaths.Count; i++)
         {
             string raw = changedPaths[i];
-            if (string.IsNullOrWhiteSpace(raw)) continue;
+            if (string.IsNullOrWhiteSpace(raw))
+                continue;
 
+            totalPaths++;
             ParseChangedPath(raw, out char status, out string filePath);
 
-            if (hasFilter && filePath.IndexOf(fileFilter, StringComparison.OrdinalIgnoreCase) < 0)
+            if (hasFilter &&
+                filePath.IndexOf(fileFilter, StringComparison.OrdinalIgnoreCase) < 0)
+            {
                 continue;
+            }
 
             if (!fileGroups.TryGetValue(status, out var list))
                 list = fileGroups['?'];
+
             list.Add(filePath);
 
-            if (status == 'A') added++;
-            else if (status == 'M') modified++;
-            else if (status == 'D') deleted++;
+            switch (status)
+            {
+                case 'A': added++; break;
+                case 'M': modified++; break;
+                case 'D': deleted++; break;
+                case 'R': replaced++; break;
+                case 'C': conflicted++; break;
+                default: other++; break;
+            }
+
+            if (i > 0 && i % 2000 == 0)
+            {
+                yield return null;
+
+                if (version != _stateVersion || !isExpanded)
+                    yield break;
+            }
         }
 
         int activeItemIndex = 0;
         int processedThisFrame = 0;
-        const int FilesPerFrame = 60;
+        const int filesPerFrame = 60;
 
         IEnumerator AddGroup(char status, string title, string color, List<string> list)
         {
-            if (list.Count == 0) yield break;
+            if (list.Count == 0)
+                yield break;
 
-            Sb.Clear();
-            Sb.Append("<b>").Append(title).Append(" (").Append(list.Count).Append(")</b>");
-            string headerText = Sb.ToString();
+            string headerText = "<b>" + title + " (" + list.Count + ")</b>";
 
             var headerScript = GetPooledItem(activeItemIndex++);
             if (headerScript != null)
-                headerScript.Setup("[" + status + "]", headerText, color, revisionNumber, svnManager,
-                                   displayPath: headerText, header: true);
+            {
+                headerScript.Setup(
+                    "[" + status + "]",
+                    headerText,
+                    color,
+                    revisionNumber,
+                    svnManager,
+                    displayPath: headerText,
+                    header: true);
+            }
 
             for (int i = 0; i < list.Count; i++)
             {
-                string fPath = list[i];
-                string highlighted = hasFilter ? GetMarkedText(fPath, fileFilter) : fPath;
+                if (version != _stateVersion || !isExpanded)
+                    yield break;
+
+                string filePath = list[i];
+                string displayPath = hasFilter
+                    ? GetMarkedText(filePath, fileFilter)
+                    : EscapeTmp(filePath);
 
                 var script = GetPooledItem(activeItemIndex++);
                 if (script != null)
-                    script.Setup("[" + status + "]", fPath, color, revisionNumber, svnManager, highlighted);
+                {
+                    script.Setup(
+                        "[" + status + "]",
+                        filePath,
+                        color,
+                        revisionNumber,
+                        svnManager,
+                        displayPath);
+                    shown++;
+                }
 
-                shown++;
-                if (++processedThisFrame >= FilesPerFrame)
+                if (++processedThisFrame >= filesPerFrame)
                 {
                     processedThisFrame = 0;
                     yield return null;
@@ -694,10 +1353,22 @@ public class SVNGraphItem : MonoBehaviour, IPointerClickHandler, IPointerEnterHa
         }
 
         yield return AddGroup('A', "Added", "#55FF55", fileGroups['A']);
+        if (version != _stateVersion || !isExpanded) yield break;
+
         yield return AddGroup('M', "Modified", "#FFFF55", fileGroups['M']);
+        if (version != _stateVersion || !isExpanded) yield break;
+
         yield return AddGroup('D', "Deleted", "#FF9900", fileGroups['D']);
+        if (version != _stateVersion || !isExpanded) yield break;
+
         yield return AddGroup('R', "Replaced", "#FFAAFF", fileGroups['R']);
+        if (version != _stateVersion || !isExpanded) yield break;
+
+        yield return AddGroup('C', "Conflicted", "#FF5555", fileGroups['C']);
+        if (version != _stateVersion || !isExpanded) yield break;
+
         yield return AddGroup('?', "Other", "yellow", fileGroups['?']);
+        if (version != _stateVersion || !isExpanded) yield break;
 
         if (summaryText != null)
         {
@@ -705,73 +1376,105 @@ public class SVNGraphItem : MonoBehaviour, IPointerClickHandler, IPointerEnterHa
             Sb.Append("<size=85%><b>Summary:</b> ")
               .Append("<color=#55FF55>").Append(added).Append("A</color> ")
               .Append("<color=#FFFF55>").Append(modified).Append("M</color> ")
-              .Append("<color=#FF9900>").Append(deleted).Append("D</color> • shown ")
-              .Append(shown).Append('/').Append(changedPaths.Count).Append("</size>");
+              .Append("<color=#FF9900>").Append(deleted).Append("D</color> ")
+              .Append("<color=#FFAAFF>").Append(replaced).Append("R</color> ")
+              .Append("<color=#FF5555>").Append(conflicted).Append("C</color> ")
+              .Append("<color=#BBBBBB>").Append(other).Append("?</color> • shown ")
+              .Append(shown).Append('/').Append(totalPaths)
+              .Append("</size>");
             summaryText.text = Sb.ToString();
         }
 
         RefreshLayout();
-        _fileBuildCoroutine = null;
+
+        // Finalna wysokość dopiero po zbudowaniu wszystkich plików
+        // i jednej klatce na przeliczenie layoutu.
+        yield return null;
+
+        if (version != _stateVersion || !isExpanded)
+            yield break;
+
+        RefreshLayout();
+        NotifyHeightChangedImmediate(version);
+
+        if (version == _stateVersion)
+            _fileBuildCoroutine = null;
     }
 
     private SVNFileItem GetPooledItem(int index)
     {
-        if (fileButtonPrefab == null || scrollContent == null) return null;
+        if (fileButtonPrefab == null || scrollContent == null)
+            return null;
 
-        SVNFileItem script;
+        SVNFileItem script = null;
+
         if (index < itemPool.Count)
-        {
             script = itemPool[index];
-            if (script == null) return null;
-            script.gameObject.SetActive(true);
-        }
-        else
+
+        if (script == null)
         {
             var go = Instantiate(fileButtonPrefab, scrollContent);
             script = go.GetComponent<SVNFileItem>();
+
             if (script == null)
             {
-                SVNLogBridge.LogError("[SVNGraphItem] fileButtonPrefab has no SVNFileItem component.");
+                SVNLogBridge.LogError(
+                    "[SVNGraphItem] fileButtonPrefab has no SVNFileItem component.");
                 Destroy(go);
                 return null;
             }
-            itemPool.Add(script);
+
+            if (index < itemPool.Count)
+                itemPool[index] = script;
+            else
+                itemPool.Add(script);
         }
 
         if (script.transform.parent != scrollContent)
             script.transform.SetParent(scrollContent, false);
+
+        script.gameObject.SetActive(true);
         script.transform.SetSiblingIndex(index);
+
+        if (index + 1 > _activeFileItemCount)
+            _activeFileItemCount = index + 1;
+
         return script;
     }
 
     private void ClearFiles()
     {
-        for (int i = 0; i < itemPool.Count; i++)
+        // Tylko itemy faktycznie pokazane. Po rozwinięciu rewizji
+        // z tysiącami plików pula jest duża i nie ma sensu wołać
+        // SetActive(false) na każdym przy każdym recyklingu wiersza.
+        int count = Math.Min(_activeFileItemCount, itemPool.Count);
+
+        for (int i = 0; i < count; i++)
         {
             if (itemPool[i] != null)
                 itemPool[i].gameObject.SetActive(false);
         }
+
+        _activeFileItemCount = 0;
     }
 
     private void MarkLayoutDirty()
     {
-        if (transform is RectTransform rt)
-            LayoutRebuilder.MarkLayoutForRebuild(rt);
-        if (transform.parent is RectTransform parentRt)
-            LayoutRebuilder.MarkLayoutForRebuild(parentRt);
+        if (transform is RectTransform rectTransform)
+            LayoutRebuilder.MarkLayoutForRebuild(rectTransform);
+
+        if (transform.parent is RectTransform parentRectTransform)
+            LayoutRebuilder.MarkLayoutForRebuild(parentRectTransform);
     }
 
     private void RefreshLayout()
     {
-        if (transform is RectTransform rt)
-            LayoutRebuilder.ForceRebuildLayoutImmediate(rt);
-        if (transform.parent is RectTransform parentRt)
-            LayoutRebuilder.ForceRebuildLayoutImmediate(parentRt);
-    }
+        if (transform is RectTransform rectTransform)
+            LayoutRebuilder.ForceRebuildLayoutImmediate(rectTransform);
 
-    public void SetChangedPaths(List<string> paths)
-    {
-        changedPaths = paths ?? new List<string>();
-        if (isExpanded) RebuildFilesAsync();
+        // Rodzic to content VirtualListy. Nie wymuszamy rebuilda całego
+        // contentu, bo VirtualList sam pozycjonuje aktywne itemy.
+        if (transform.parent is RectTransform parentRectTransform)
+            LayoutRebuilder.MarkLayoutForRebuild(parentRectTransform);
     }
 }

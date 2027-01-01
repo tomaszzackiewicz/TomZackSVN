@@ -239,10 +239,13 @@ namespace SVN.Core
                 return false;
             }
 
-            // Cancel cleanup is allowed to revert the anchor. Undo is
-            // only allowed from a clean anchor, so cleanup after a
-            // cancelled Undo reverts only the partial reverse merge.
-            merge._hadLocalChangesBeforeMerge = !isCancel && pending > 0;
+            // Undo is only allowed from a clean anchor, so cleanup after
+            // a cancelled Undo reverts only the partial reverse merge.
+            // Cancel starts from a dirty anchor that may also contain
+            // unrelated edits: marking them as pre-existing prevents
+            // cleanup from reverting the whole anchor when the user
+            // cancels the Cancel operation itself.
+            merge._hadLocalChangesBeforeMerge = pending > 0;
 
             if (isCancel && pending == 0)
             {
@@ -326,7 +329,21 @@ namespace SVN.Core
                 return false;
             }
 
-            if (!isCancel)
+            if (isCancel)
+            {
+                if (!ProjectUnchanged(merge, workingDir, operationName))
+                    return false;
+
+                return await ExecuteCancelByRevertAsync(
+                        merge,
+                        ctx,
+                        snapshot,
+                        operationName,
+                        state,
+                        token)
+                    .ConfigureAwait(false);
+            }
+
             {
                 await SvnMergeCommandRunner.RunUpdateOrThrowAsync(
                         merge,
@@ -347,6 +364,36 @@ namespace SVN.Core
                             ? "Could not read anchor status after update."
                             : "Update left uncommitted changes in the anchor.\n" +
                               "Clear them before Undo.");
+                    return false;
+                }
+
+                EvidenceResult committedEvidence =
+                    await CheckCommittedMergeEvidenceAsync(
+                            ctx,
+                            snapshot,
+                            token)
+                        .ConfigureAwait(false);
+
+                if (committedEvidence.State == EvidenceState.Error)
+                {
+                    merge.LogWarningBlock(
+                        $"{operationName} Blocked",
+                        "Could not verify committed svn:mergeinfo: " +
+                        committedEvidence.Error +
+                        "\nSnapshot was NOT cleared.");
+                    return false;
+                }
+
+                if (committedEvidence.State != EvidenceState.Found)
+                {
+                    merge.LogWarningBlock(
+                        $"{operationName} Blocked",
+                        "The snapshot revisions are not present in the " +
+                        "committed svn:mergeinfo of this working copy.\n" +
+                        "The merge was already undone, was never committed, " +
+                        "or the snapshot is stale.\n" +
+                        "Stale snapshot was cleared; nothing was reverse-merged.");
+                    ClearSnapshotAndVerify(merge, operationName);
                     return false;
                 }
             }
@@ -543,7 +590,155 @@ namespace SVN.Core
             {
                 merge.LogWarning(
                     $"[{operationName}] Reverse merge changes are uncommitted. " +
-                    "Review and commit them manually.");
+                    "Review and commit them manually. " +
+                    "Snapshot was kept: if you revert these changes, " +
+                    "Undo can be run again; after you commit them, " +
+                    "the next Undo attempt will detect the stale " +
+                    "snapshot from mergeinfo and clear it.");
+            }
+
+            if (autoCommit)
+                ClearSnapshotAndVerify(merge, operationName);
+            await RefreshAfterOperationAsync(merge).ConfigureAwait(false);
+
+            merge.LogSuccessBlock(
+                $"{operationName} Complete",
+                $"Successfully reverted merge of {snapshot.Source}");
+            return true;
+        }
+
+        // Cancel of an uncommitted merge must not use a reverse merge:
+        // SVN then removes the local mergeinfo but leaves replaced or
+        // added-with-history files untouched, producing a state that
+        // looks cancelled in mergeinfo while merged content remains.
+        // Reverting exactly the paths changed by the snapshot revisions
+        // (plus mergeinfo on the root and parent directories) restores
+        // the pre-merge working copy and preserves unrelated edits on
+        // other paths. File names are never written to the UI log.
+        private static async Task<bool> ExecuteCancelByRevertAsync(
+            SVNMerge merge,
+            SvnMergeContext ctx,
+            SnapshotInfo snapshot,
+            string operationName,
+            ReverseState state,
+            CancellationToken token)
+        {
+            List<string> changedPaths;
+            try
+            {
+                changedPaths = await GetSourceChangedPathsAsync(
+                        ctx,
+                        snapshot,
+                        token)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                merge.LogWarningBlock(
+                    $"{operationName} Blocked",
+                    "Could not list paths changed by the snapshot " +
+                    "revisions: " + ex.Message +
+                    "\nSnapshot was NOT cleared.");
+                return false;
+            }
+
+            merge.LogInfo(
+                $"[{operationName}] Reverting {changedPaths.Count} " +
+                "merge path(s) and local mergeinfo.");
+
+            state.CommandStarted = true;
+            merge._mergeCommandStarted = true;
+
+            var parentPaths = new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase) { "." };
+
+            foreach (string path in changedPaths)
+            {
+                string parent = path;
+                int slash;
+                while ((slash = parent.LastIndexOf('/')) > 0)
+                {
+                    parent = parent.Substring(0, slash);
+                    parentPaths.Add(parent);
+                }
+            }
+
+            string revertError = await RunRevertAsync(
+                    ctx.OpDir,
+                    parentPaths.ToList(),
+                    depthInfinity: false,
+                    token)
+                .ConfigureAwait(false);
+
+            if (revertError == null && changedPaths.Count > 0)
+            {
+                revertError = await RunRevertAsync(
+                        ctx.OpDir,
+                        changedPaths,
+                        depthInfinity: true,
+                        token)
+                    .ConfigureAwait(false);
+            }
+
+            if (revertError != null)
+            {
+                merge.LogErrorLocal(
+                    $"[{operationName}] Revert failed: {revertError}");
+                merge.LogWarning("Snapshot was NOT cleared.");
+                await RefreshAfterOperationAsync(merge).ConfigureAwait(false);
+                return false;
+            }
+
+            int pendingAfter = await SvnMergeGuard
+                .CountPendingChangesAsync(
+                    ctx.OpDir,
+                    CancellationToken.None)
+                .ConfigureAwait(false);
+
+            if (pendingAfter == int.MaxValue)
+            {
+                merge.LogErrorLocal(
+                    $"[{operationName}] Revert ran, but anchor status " +
+                    "could not be read. Snapshot was NOT cleared.");
+                await RefreshAfterOperationAsync(merge).ConfigureAwait(false);
+                return false;
+            }
+
+            if (pendingAfter > 0)
+            {
+                List<string> pendingAfterLines =
+                    await GetPendingStatusLinesAsync(
+                            ctx.OpDir,
+                            CancellationToken.None)
+                        .ConfigureAwait(false);
+
+                var mergePaths = new HashSet<string>(
+                    changedPaths.Concat(parentPaths),
+                    StringComparer.OrdinalIgnoreCase);
+
+                int leftover = pendingAfterLines.Count(line =>
+                    mergePaths.Contains(StatusPath(line)));
+
+                if (leftover > 0)
+                {
+                    merge.LogWarningBlock(
+                        $"{operationName} Incomplete",
+                        $"{leftover} merge path(s) are still pending " +
+                        "after revert.\nDo NOT commit this state. " +
+                        "Use 'Revert to HEAD'.\n" +
+                        "Snapshot was NOT cleared.");
+                    await RefreshAfterOperationAsync(merge)
+                        .ConfigureAwait(false);
+                    return false;
+                }
+
+                merge.LogWarning(
+                    $"[{operationName}] Local merge cancelled, but " +
+                    $"{pendingAfter} unrelated pending change(s) remain.");
             }
 
             ClearSnapshotAndVerify(merge, operationName);
@@ -551,8 +746,143 @@ namespace SVN.Core
 
             merge.LogSuccessBlock(
                 $"{operationName} Complete",
-                $"Successfully reverted merge of {snapshot.Source}");
+                $"Successfully cancelled local merge of {snapshot.Source}");
             return true;
+        }
+
+        private static async Task<string> RunRevertAsync(
+            string operationDir,
+            List<string> paths,
+            bool depthInfinity,
+            CancellationToken token)
+        {
+            const int chunkSize = 50;
+
+            for (int start = 0; start < paths.Count; start += chunkSize)
+            {
+                List<string> chunk = paths
+                    .Skip(start)
+                    .Take(chunkSize)
+                    .ToList();
+
+                string command =
+                    "revert --non-interactive " +
+                    (depthInfinity
+                        ? "--depth=infinity "
+                        : "--depth=empty ") +
+                    "-- " +
+                    string.Join(
+                        " ",
+                        chunk.Select(
+                            SvnMergeUrlResolver.EscapeSvnArg));
+
+                string output = await SvnRunner.RunAsync(
+                        command,
+                        operationDir,
+                        false,
+                        token)
+                    .ConfigureAwait(false);
+
+                string svnError =
+                    SvnMergeCommandRunner.ExtractSvnError(output);
+
+                if (!string.IsNullOrEmpty(svnError))
+                    return svnError;
+            }
+
+            return null;
+        }
+
+        private static async Task<List<string>> GetSourceChangedPathsAsync(
+            SvnMergeContext ctx,
+            SnapshotInfo snapshot,
+            CancellationToken token)
+        {
+            var revisions = new List<long>();
+
+            if (snapshot.Revisions.Count > 0)
+            {
+                revisions.AddRange(snapshot.Revisions);
+            }
+            else
+            {
+                for (long revision = snapshot.RevisionBefore + 1;
+                     revision <= snapshot.RevisionAfter;
+                     revision++)
+                {
+                    revisions.Add(revision);
+                }
+            }
+
+            string sourcePrefix = "/" + snapshot.SourceRepoPath + "/";
+            var changedPaths = new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (long revision in revisions)
+            {
+                string output = await SvnRunner.RunAsync(
+                        $"log -v -r {revision} " +
+                        SvnMergeUrlResolver.EscapeSvnArg(snapshot.Source) +
+                        " --non-interactive",
+                        ctx.OpDir,
+                        false,
+                        token)
+                    .ConfigureAwait(false);
+
+                string svnError =
+                    SvnMergeCommandRunner.ExtractSvnError(output);
+
+                if (!string.IsNullOrEmpty(svnError))
+                    throw new InvalidOperationException(svnError);
+
+                foreach (string rawLine in (output ?? string.Empty).Split(
+                             new[] { '\r', '\n' },
+                             StringSplitOptions.None))
+                {
+                    string line = rawLine.TrimEnd();
+
+                    if (line.Length < 6 ||
+                        line[0] != ' ' || line[1] != ' ' || line[2] != ' ' ||
+                        !"AMDR".Contains(line[3]) ||
+                        line[4] != ' ')
+                    {
+                        continue;
+                    }
+
+                    string repoPath = line.Substring(5).Trim();
+
+                    int copyFrom = repoPath.IndexOf(
+                        " (from ",
+                        StringComparison.Ordinal);
+                    if (copyFrom > 0)
+                        repoPath = repoPath.Substring(0, copyFrom).Trim();
+
+                    if (!repoPath.StartsWith(
+                            sourcePrefix,
+                            StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    string relativePath = repoPath
+                        .Substring(sourcePrefix.Length)
+                        .Trim('/');
+
+                    if (relativePath.Length == 0 ||
+                        relativePath.Split('/').Any(
+                            segment => segment == ".."))
+                    {
+                        continue;
+                    }
+
+                    changedPaths.Add(relativePath);
+                }
+            }
+
+            return changedPaths
+                .OrderByDescending(path => path.Count(c => c == '/'))
+                .ThenBy(path => path, StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
 
         private static SnapshotInfo LoadAndValidateSnapshot(
@@ -632,6 +962,17 @@ namespace SVN.Core
                 merge.LogErrorLocal(
                     $"[{operationName}] Snapshot source is the current " +
                     "working-copy path; aborting.");
+                return null;
+            }
+
+            if (!SvnLayoutResolver.IsMergeSourceRoot(
+                    sourceRepoPath, ctx.Paths))
+            {
+                merge.LogErrorLocal(
+                    $"[{operationName}] Snapshot source is not a " +
+                    "trunk/branch/tag root; aborting. " +
+                    SvnLayoutResolver.DescribeOperationRootProblem(
+                        sourceRepoPath, ctx.Paths));
                 return null;
             }
 
@@ -1032,6 +1373,62 @@ namespace SVN.Core
                 : 0;
         }
 
+        private static async Task<List<string>> GetPendingStatusLinesAsync(
+            string operationDir,
+            CancellationToken token)
+        {
+            var lines = new List<string>();
+
+            try
+            {
+                string status = await SvnRunner.RunAsync(
+                        "status --depth=infinity -q --non-interactive",
+                        operationDir,
+                        false,
+                        token)
+                    .ConfigureAwait(false);
+
+                foreach (string line in (status ?? string.Empty).Split(
+                             new[] { '\r', '\n' },
+                             StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (line.Length < 8)
+                        continue;
+
+                    char c0 = line[0];
+                    char c1 = line[1];
+
+                    if ((c0 == 'X' || c0 == 'I' || c0 == '?') &&
+                        c1 == ' ' &&
+                        line[6] != 'C')
+                    {
+                        continue;
+                    }
+
+                    if (c0 != ' ' || c1 != ' ' || line[6] == 'C')
+                        lines.Add(line.TrimEnd());
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Diagnostic only; pending count already validated state.
+            }
+
+            return lines;
+        }
+
+        private static string StatusPath(string statusLine)
+        {
+            if (string.IsNullOrEmpty(statusLine) || statusLine.Length <= 8)
+                return string.Empty;
+
+            return statusLine.Substring(8).Trim().Replace('\\', '/');
+        }
+
         private static async Task<EvidenceResult> CheckLocalMergeEvidenceAsync(
             SVNMerge merge,
             SvnMergeContext ctx,
@@ -1106,12 +1503,37 @@ namespace SVN.Core
                 if (!inMergeInfo || line.Length < 2)
                     continue;
 
-                char sign = line[0];
+                // svn diff prints mergeinfo changes in two forms:
+                //   +/branches/Asuka:318-321        (property added)
+                //   Merged /branches/Asuka:r318-321 (property modified)
+                //   Reverse-merged /branches/Asuka:r318-321
+                string trimmed = line.Trim();
+                char sign;
+                string candidate;
 
-                if (sign != '+' && sign != '-')
-                    continue;
+                if (trimmed.StartsWith("Merged ", StringComparison.Ordinal))
+                {
+                    sign = '+';
+                    candidate = trimmed.Substring("Merged ".Length).Trim();
+                }
+                else if (trimmed.StartsWith(
+                             "Reverse-merged ",
+                             StringComparison.Ordinal))
+                {
+                    sign = '-';
+                    candidate = trimmed
+                        .Substring("Reverse-merged ".Length)
+                        .Trim();
+                }
+                else
+                {
+                    sign = line[0];
 
-                string candidate = line.Substring(1).Trim();
+                    if (sign != '+' && sign != '-')
+                        continue;
+
+                    candidate = line.Substring(1).Trim();
+                }
 
                 if (!candidate.StartsWith("/", StringComparison.Ordinal))
                     continue;
@@ -1179,6 +1601,66 @@ namespace SVN.Core
             };
         }
 
+        private static async Task<EvidenceResult>
+            CheckCommittedMergeEvidenceAsync(
+                SvnMergeContext ctx,
+                SnapshotInfo snapshot,
+                CancellationToken token)
+        {
+            string output;
+
+            try
+            {
+                output = await SvnRunner.RunAsync(
+                        "mergeinfo --show-revs merged " +
+                        SvnMergeUrlResolver.EscapeSvnArg(snapshot.Source) +
+                        " . --non-interactive",
+                        ctx.OpDir,
+                        false,
+                        token)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new EvidenceResult
+                {
+                    State = EvidenceState.Error,
+                    Error = ex.Message
+                };
+            }
+
+            string svnError = SvnMergeCommandRunner.ExtractSvnError(output);
+
+            if (!string.IsNullOrEmpty(svnError))
+            {
+                return new EvidenceResult
+                {
+                    State = EvidenceState.Error,
+                    Error = svnError
+                };
+            }
+
+            List<SvnRevisionRange> merged =
+                SvnMergeRevisionParser.ParseRevisionRanges(output);
+
+            bool found = snapshot.Revisions.Count > 0
+                ? snapshot.Revisions.All(revision =>
+                    SvnMergeRevisionParser.RevisionRangesContain(
+                        merged, revision))
+                : merged.Any(range =>
+                    range.End > snapshot.RevisionBefore &&
+                    range.Start <= snapshot.RevisionAfter);
+
+            return new EvidenceResult
+            {
+                State = found ? EvidenceState.Found : EvidenceState.NotFound
+            };
+        }
+
         private static bool RangeIntervalHasNewRevision(
             List<SvnRevisionRange> added,
             List<SvnRevisionRange> removed,
@@ -1239,6 +1721,8 @@ namespace SVN.Core
                         character != '-' &&
                         character != ',' &&
                         character != '*' &&
+                        character != 'r' &&
+                        character != 'R' &&
                         character != ' '))
                 {
                     continue;
@@ -1437,13 +1921,11 @@ namespace SVN.Core
                 .ReadAsync(opDir, token)
                 .ConfigureAwait(false);
 
-            if (wc == null ||
-                wc.IsContainerCheckout(paths) ||
-                IsDescendantOfTrunk(wc.RepoPath, paths))
+            if (wc == null || !wc.IsOperationRoot(paths))
             {
                 throw new InvalidOperationException(
-                    "Reset aborted: operation directory is a container " +
-                    "checkout or trunk subfolder ('" +
+                    "Reset aborted: operation directory is not a " +
+                    "trunk/branch/tag root ('" +
                     (wc?.RelativeUrl ?? "unknown") + "', " + opDir +
                     "), not an operation root. Nothing was reverted.");
             }
@@ -1776,21 +2258,6 @@ namespace SVN.Core
             }
         }
 
-        private static bool IsDescendantOfTrunk(
-            string repoPath,
-            SvnPathSettings paths)
-        {
-            if (string.IsNullOrWhiteSpace(repoPath) || paths == null)
-                return false;
-
-            string trunk = (paths.TrunkRepoPath ?? string.Empty).Trim('/');
-            string current = repoPath.Trim('/');
-
-            return trunk.Length > 0 &&
-                   current.StartsWith(
-                       trunk + "/",
-                       StringComparison.Ordinal);
-        }
 
         private static bool UrlsEqual(string left, string right)
         {

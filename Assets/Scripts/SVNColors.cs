@@ -15,13 +15,16 @@ namespace SVN.Core
 
         public const string StatusModified = "#FFD700";
         public const string StatusAdded = "#5CE65C";
-        public const string StatusDeleted = "#FF4444";
+        public const string StatusDeleted = "#B71C1C";
         public const string StatusMissing = "#FF4444";
         public const string StatusConflict = "#FF1493";
         public const string StatusUnversioned = "#1E90FF";
         public const string StatusIgnored = "#808080";
         public const string StatusReplaced = "#FFA500";
         public const string StatusObstructed = "#FF8800";
+        public const string StatusUpdated = "#4FC3F7";
+        public const string StatusMerged = "#54FFCC";
+        public const string StatusExisted = "#FFAA00";
         public const string StatusLockedByMe = "#00FF00";
         public const string StatusLockedByOther = "#FF4444";
         public const string StatusDefault = "#FFFFFF";
@@ -101,6 +104,15 @@ namespace SVN.Core
 
         public static readonly Color StatusObstructedColor =
             ParseColor(StatusObstructed, Color.white);
+
+        public static readonly Color StatusUpdatedColor =
+            ParseColor(StatusUpdated, Color.white);
+
+        public static readonly Color StatusMergedColor =
+            ParseColor(StatusMerged, Color.white);
+
+        public static readonly Color StatusExistedColor =
+            ParseColor(StatusExisted, Color.white);
 
         public static readonly Color StatusLockedByMeColor =
             ParseColor(StatusLockedByMe, Color.white);
@@ -183,6 +195,9 @@ namespace SVN.Core
                 case "~": return StatusObstructed;
                 case "K": return StatusLockedByMe;
                 case "O": return StatusLockedByOther;
+                case "U": return StatusUpdated;
+                case "G": return StatusMerged;
+                case "E": return StatusExisted;
                 default: return StatusDefault;
             }
         }
@@ -202,6 +217,9 @@ namespace SVN.Core
                 case "~": return StatusObstructedColor;
                 case "K": return StatusLockedByMeColor;
                 case "O": return StatusLockedByOtherColor;
+                case "U": return StatusUpdatedColor;
+                case "G": return StatusMergedColor;
+                case "E": return StatusExistedColor;
                 default: return StatusDefaultColor;
             }
         }
@@ -262,6 +280,15 @@ namespace SVN.Core
 
                 case "O":
                     return $"<color={StatusLockedByOther}><b>[O]</b></color>";
+
+                case "U":
+                    return $"<color={StatusUpdated}><b>[U]</b></color>";
+
+                case "G":
+                    return $"<color={StatusMerged}><b>[G]</b></color>";
+
+                case "E":
+                    return $"<color={StatusExisted}><b>[E]</b></color>";
 
                 default:
                     return $"<color={Dim}>[ ]</color>";

@@ -17,6 +17,11 @@ namespace SVN.Core
         //  ATOMIC HIGH-LEVEL API (S1) — używać zamiast Load→modify→Save!
         //  Cały read-modify-write pod JEDNYM lockiem — koniec lost-update
         //  między modułami (checkout/terminal/load/manager/settings/panel).
+        //
+        //  WAŻNE: gdy projects.json jest uszkodzony i .bak też nie działa,
+        //  te metody RZUCAJĄ InvalidDataException zamiast zwracać pustą
+        //  listę. Pusta lista + zapis = nadpisanie wszystkich projektów
+        //  jednym wpisem i utrata dobrego .bak przez File.Replace.
         // ===================================================================
 
         /// <summary>
@@ -32,7 +37,7 @@ namespace SVN.Core
             lock (_fileLock)
             {
                 string path = FilePath;
-                List<SVNProject> projects = LoadFrom(path);
+                List<SVNProject> projects = LoadFromStrict(path);
 
                 SVNProject existing = FindByDir(projects, normalized);
                 bool created = false;
@@ -47,10 +52,11 @@ namespace SVN.Core
                 else
                 {
                     created = true;
+                    string name = Path.GetFileName(normalized.TrimEnd('/'));
                     project = new SVNProject
                     {
                         workingDir = normalized,
-                        projectName = Path.GetFileName(normalized),
+                        projectName = string.IsNullOrEmpty(name) ? normalized : name,
                         lastOpened = DateTime.UtcNow
                     };
                     projects.Add(project);
@@ -61,13 +67,16 @@ namespace SVN.Core
                 if (string.IsNullOrWhiteSpace(project.workingDir))
                     project.workingDir = normalized;
 
+                ThrowIfDuplicateDir(projects, project);
                 SaveTo(path, projects);
                 return project;
             }
         }
 
         /// <summary>
-        /// Atomowo mutuj ISTNIEJĄCY projekt (bez tworzenia). Zwraca false, gdy nie znaleziono.
+        /// Atomowo mutuj ISTNIEJĄCY projekt (bez tworzenia).
+        /// Zwraca false, gdy nie znaleziono — caller MUSI to sprawdzić,
+        /// inaczej zapis po cichu znika (tak gubiły się path settings).
         /// </summary>
         public static bool UpdateProject(string workingDir, Action<SVNProject> mutate)
         {
@@ -81,37 +90,74 @@ namespace SVN.Core
             lock (_fileLock)
             {
                 string path = FilePath;
-                List<SVNProject> projects = LoadFrom(path);
+                List<SVNProject> projects = LoadFromStrict(path);
 
                 SVNProject existing = FindByDir(projects, normalized);
                 if (existing == null)
                     return false;
 
                 mutate(existing);
+
+                if (string.IsNullOrWhiteSpace(existing.workingDir))
+                    existing.workingDir = normalized;
+
+                ThrowIfDuplicateDir(projects, existing);
                 SaveTo(path, projects);
                 return true;
             }
         }
 
         // ===================================================================
-        //  BASIC API — semantyka bez zmian (dla pozostałych callerów)
+        //  BASIC API
         // ===================================================================
+
+        /// <summary>
+        /// false = projects.json istnieje, ale nie da się go odczytać
+        /// ani z .bak. Caller nie może wtedy traktować wyniku jak
+        /// "brak projektów" i zapisywać defaultów.
+        /// </summary>
+        public static bool TryLoadProjects(out List<SVNProject> projects, out string error)
+        {
+            lock (_fileLock)
+            {
+                try
+                {
+                    projects = LoadFromStrict(FilePath);
+                    error = null;
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    projects = null;
+                    error = ex.Message;
+                    return false;
+                }
+            }
+        }
+
+        public static List<SVNProject> LoadProjects()
+        {
+            // Kompatybilność dla starych callerów UI: uszkodzony plik
+            // daje pustą listę, ale zapis przez API powyżej jest wtedy
+            // zablokowany wyjątkiem, więc nic nie zostanie nadpisane.
+            if (TryLoadProjects(out List<SVNProject> projects, out string error))
+                return projects;
+
+            LogWarningSafe($"[ProjectSettings] {error}");
+            return new List<SVNProject>();
+        }
 
         public static void SaveProjects(List<SVNProject> projects)
         {
             lock (_fileLock)
             {
                 string path = FilePath;
+
+                // Nie pozwól nadpisać uszkodzonego pliku listą z pamięci.
+                LoadFromStrict(path);
+
                 List<SVNProject> sanitized = SanitizeList(projects);
                 SaveTo(path, sanitized);
-            }
-        }
-
-        public static List<SVNProject> LoadProjects()
-        {
-            lock (_fileLock)
-            {
-                return LoadFrom(FilePath);
             }
         }
 
@@ -124,7 +170,7 @@ namespace SVN.Core
             lock (_fileLock)
             {
                 string path = FilePath;
-                List<SVNProject> projects = LoadFrom(path);
+                List<SVNProject> projects = LoadFromStrict(path);
 
                 int removed = projects.RemoveAll(p =>
                     p != null &&
@@ -139,29 +185,36 @@ namespace SVN.Core
         //  Internals — lock trzymany przez wywołującego (Monitor reentrant).
         // ===================================================================
 
-        private static List<SVNProject> LoadFrom(string path)
+        private static List<SVNProject> LoadFromStrict(string path)
         {
             if (string.IsNullOrWhiteSpace(path))
-                return new List<SVNProject>();
+                throw new InvalidDataException("Project settings path is empty.");
 
             string bakPath = path + ".bak";
+            bool primaryExists = File.Exists(path);
+            bool bakExists = File.Exists(bakPath);
 
-            if (File.Exists(path))
+            if (primaryExists && TryReadAndParse(path, out List<SVNProject> primary))
+                return primary;
+
+            if (bakExists && TryReadAndParse(bakPath, out List<SVNProject> backup))
             {
-                if (TryReadAndParse(path, out List<SVNProject> primary))
-                    return primary;
+                if (primaryExists)
+                {
+                    LogWarningSafe(
+                        $"[ProjectSettings] Corrupted projects.json, recovered from backup: {bakPath}");
+                }
 
-                LogWarningSafe($"[ProjectSettings] Corrupted projects.json, attempting backup recovery: {bakPath}");
-                if (File.Exists(bakPath) && TryReadAndParse(bakPath, out List<SVNProject> backupFromCorrupt))
-                    return backupFromCorrupt;
-
-                return new List<SVNProject>();
+                return backup;
             }
 
-            if (File.Exists(bakPath) && TryReadAndParse(bakPath, out List<SVNProject> backup))
-                return backup;
+            if (!primaryExists && !bakExists)
+                return new List<SVNProject>();
 
-            return new List<SVNProject>();
+            throw new InvalidDataException(
+                $"projects.json is corrupted and no readable backup exists " +
+                $"({path}). Fix or remove the file manually; refusing to " +
+                "overwrite it with an empty project list.");
         }
 
         private static bool TryReadAndParse(string filePath, out List<SVNProject> projects)
@@ -170,13 +223,20 @@ namespace SVN.Core
             try
             {
                 string json = File.ReadAllText(filePath, Utf8NoBom);
-                if (string.IsNullOrWhiteSpace(json))
-                {
-                    projects = new List<SVNProject>();
-                    return true;
-                }
 
-                projects = Parse(json);
+                // Pusty plik to urwany zapis, nie "zero projektów":
+                // SaveTo zawsze pisze {"projects":[...]}. Traktowanie
+                // pustego jako pustej listy pomijało recovery z .bak,
+                // a następny zapis podmieniał dobry .bak pustym plikiem.
+                if (string.IsNullOrWhiteSpace(json))
+                    return false;
+
+                var wrapper = JsonUtility.FromJson<SVNProjectList>(json);
+
+                if (wrapper == null || wrapper.projects == null)
+                    return false;
+
+                projects = SanitizeList(wrapper.projects);
                 return true;
             }
             catch
@@ -184,12 +244,6 @@ namespace SVN.Core
                 projects = null;
                 return false;
             }
-        }
-
-        private static List<SVNProject> Parse(string json)
-        {
-            var wrapper = JsonUtility.FromJson<SVNProjectList>(json);
-            return SanitizeList(wrapper?.projects);
         }
 
         private static void SaveTo(string path, List<SVNProject> projects)
@@ -213,16 +267,27 @@ namespace SVN.Core
 
                 if (File.Exists(path))
                 {
-                    try
+                    if (!TryReadAndParse(path, out _))
                     {
-                        File.Replace(tmpPath, path, bakPath, ignoreMetadataErrors: true);
-                    }
-                    catch (IOException)
-                    {
-                        // Fallback gdy File.Replace nie może wykonać atomowej zamiany (np. blokada/wolumen).
-                        File.Copy(path, bakPath, overwrite: true);
+                        // Primary jest uszkodzony (dane przyszły z .bak):
+                        // nie rób z niego nowego .bak przez File.Replace,
+                        // bo stracisz jedyną dobrą kopię.
                         File.Copy(tmpPath, path, overwrite: true);
                         TryDeleteFile(tmpPath);
+                    }
+                    else
+                    {
+                        try
+                        {
+                            File.Replace(tmpPath, path, bakPath, ignoreMetadataErrors: true);
+                        }
+                        catch (IOException)
+                        {
+                            // Fallback gdy File.Replace nie może wykonać atomowej zamiany (np. blokada/wolumen).
+                            File.Copy(path, bakPath, overwrite: true);
+                            File.Copy(tmpPath, path, overwrite: true);
+                            TryDeleteFile(tmpPath);
+                        }
                     }
                 }
                 else
@@ -244,19 +309,74 @@ namespace SVN.Core
                 return new List<SVNProject>();
 
             var result = new List<SVNProject>(source.Count);
+            var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             for (int i = 0; i < source.Count; i++)
             {
                 SVNProject item = source[i];
-                if (item != null)
-                    result.Add(item);
+                if (item == null)
+                    continue;
+
+                // Duplikaty workingDir: FindByDir bierze pierwszy,
+                // UI może pokazywać drugi i ustawienia "znikają".
+                string normalized = NormalizeDir(item.workingDir);
+
+                if (normalized.Length > 0 && !seenDirs.Add(normalized))
+                    continue;
+
+                result.Add(item);
             }
+
             return result;
         }
 
-        private static string NormalizeDir(string dir) =>
-            string.IsNullOrWhiteSpace(dir)
-                ? string.Empty
-                : dir.Replace('\\', '/').Trim().TrimEnd('/');
+        private static void ThrowIfDuplicateDir(List<SVNProject> projects, SVNProject changed)
+        {
+            string normalized = NormalizeDir(changed.workingDir);
+            if (normalized.Length == 0)
+                return;
+
+            for (int i = 0; i < projects.Count; i++)
+            {
+                SVNProject other = projects[i];
+
+                if (other == null || ReferenceEquals(other, changed))
+                    continue;
+
+                if (string.Equals(
+                        NormalizeDir(other.workingDir),
+                        normalized,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Another project already uses workingDir '{other.workingDir}'.");
+                }
+            }
+        }
+
+        private static string NormalizeDir(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir))
+                return string.Empty;
+
+            string normalized = dir.Trim().Replace('\\', '/');
+
+            // UNC: zachowaj wiodące "//", resztę duplikatów zwiń.
+            bool unc = normalized.StartsWith("//", StringComparison.Ordinal);
+            string body = unc ? normalized.Substring(2) : normalized;
+
+            while (body.Contains("//"))
+                body = body.Replace("//", "/");
+
+            normalized = unc ? "//" + body : body;
+            normalized = normalized.TrimEnd('/');
+
+            // "E:" i "E:/" to ten sam katalog; "/" zostaje "/".
+            if (normalized.Length == 2 && normalized[1] == ':')
+                return normalized + "/";
+
+            return normalized.Length == 0 ? "/" : normalized;
+        }
 
         private static SVNProject FindByDir(List<SVNProject> projects, string normalizedDir)
         {
@@ -287,7 +407,7 @@ namespace SVN.Core
         private static void LogWarningSafe(string message)
         {
             if (SVNLogBridge.IsShuttingDown) return;
-            try { SVNLogBridge.LogLine($"<color=#FFAA00>{message}</color>"); }
+            try { SVNLogBridge.LogLine($"<color={SVNColors.Warning}>{message}</color>"); }
             catch { }
         }
 

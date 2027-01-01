@@ -40,6 +40,12 @@ namespace SVN.Core
         {
             _isShuttingDown = true;
             CancelCurrentCheck();
+
+            // Wczesniej lifetime CTS byl anulowany dopiero w OnDestroy,
+            // wiec check mogl jeszcze odpalic kolejne komendy svn
+            // w trakcie zamykania aplikacji.
+            try { _lifetimeCts?.Cancel(); }
+            catch (ObjectDisposedException) { }
         }
 
         private void OnDestroy()

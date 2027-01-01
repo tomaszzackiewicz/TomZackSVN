@@ -12,7 +12,10 @@ namespace SVN.Core
         // przy odkładaniu niewykonanych akcji z bieżącego budżetu klatki.
         private static readonly LinkedList<Action> ExecutionQueue = new LinkedList<Action>();
         private static readonly List<Action> BatchBuffer = new List<Action>(512);
-        private static readonly long MaxProcessingTicks = (long)(Stopwatch.Frequency * 0.008); // 8 ms
+        // 2 ms, nie 8 ms. Budzet jest sprawdzany MIEDZY akcjami, wiec jedna
+        // ciezka akcja (przebudowa TMP) i tak go przekracza. Przy 8 ms
+        // dispatcher dokladal pol klatki pracy do kazdej klatki po kliknieciu.
+        private static readonly long MaxProcessingTicks = (long)(Stopwatch.Frequency * 0.002); // 2 ms
 
         private static UnityMainThreadDispatcher _instance;
         private static int _mainThreadId = -1;
@@ -27,9 +30,23 @@ namespace SVN.Core
         {
             _isQuitting = false;
             _mainThreadId = Thread.CurrentThread.ManagedThreadId;
+            Application.wantsToQuit -= OnWantsToQuit;
+            Application.wantsToQuit += OnWantsToQuit;
             Application.quitting -= OnApplicationQuitting;
             Application.quitting += OnApplicationQuitting;
             CreateInstance();
+        }
+
+        // wantsToQuit leci PRZED OnApplicationQuit i przed OnDestroy.
+        // Samo ustawienie flagi w OnApplicationQuit nie konczylo aplikacji,
+        // bo niszczenie obiektow i procesy svn/ssh dalej trzymaly proces.
+        // Tu zabijamy procesy potomne i w buildzie konczymy proces od razu.
+        private static bool OnWantsToQuit()
+        {
+            _isQuitting = true;
+            ClearQueuesLocked();
+            SVNForceShutdown.ShutdownNow();
+            return true;
         }
 
         /// <summary>
@@ -52,6 +69,11 @@ namespace SVN.Core
 
                 ExecutionQueue.AddLast(action);
             }
+        }
+
+        public static int PendingCount
+        {
+            get { lock (ExecutionQueue) { return ExecutionQueue.Count; } }
         }
 
         private void Update()
@@ -137,6 +159,7 @@ namespace SVN.Core
                 if (action == null)
                     continue;
 
+                long actionStart = Stopwatch.GetTimestamp();
                 try
                 {
                     action.Invoke();
@@ -147,6 +170,18 @@ namespace SVN.Core
                     {
                         try { UnityEngine.Debug.LogError($"[UnityMainThreadDispatcher] Action failed: {ex}"); }
                         catch { }
+                    }
+                }
+                finally
+                {
+                    double actionMs = (Stopwatch.GetTimestamp() - actionStart) * 1000.0 / Stopwatch.Frequency;
+                    if (actionMs > 16.0)
+                    {
+                        var method = action.Method;
+                        LogToFileSafe(
+                            $"[FREEZE] Dispatcher action {actionMs:F1} ms: " +
+                            $"{method.DeclaringType?.FullName}.{method.Name}, pending={PendingCount}",
+                            "FREEZE");
                     }
                 }
             }
@@ -225,6 +260,7 @@ namespace SVN.Core
         {
             _isQuitting = true;
             ClearQueuesLocked();
+            SVNForceShutdown.ShutdownNow();
         }
 
         private static void ClearQueuesLocked()

@@ -19,6 +19,11 @@ namespace SVN.Core
         public string TrunkPath = "trunk";
         public string BranchesPath = "branches";
         public string TagsPath = "tags";
+        // Additional branch/tag root patterns, separated by ';' or
+        // newlines, e.g. "branches/feature/*; hotfixes/*".
+        // The classic BranchesPath/* and TagsPath/* are always implied.
+        public string AdditionalBranchPatterns = "";
+        public string AdditionalTagPatterns = "";
         public string WcAnchorLocalPath = "";
         public string MergeSourcePath = "";
 
@@ -51,6 +56,11 @@ namespace SVN.Core
 
         private bool _loadedFromCache;
         private long _cacheGeneration;
+        private bool _loadedFromProject;
+        private bool _loadFailed;
+
+        public bool LoadedFromProject => _loadedFromProject;
+        public bool LoadFailed => _loadFailed;
 
         public static void InvalidateCache()
         {
@@ -73,7 +83,9 @@ namespace SVN.Core
 
         public void Save() => SaveFor(SVNManager.Instance?.WorkingDir);
 
-        public void SaveFor(string workingDir)
+        public void SaveFor(string workingDir) => SaveForCore(workingDir);
+
+        private bool SaveForCore(string workingDir)
         {
             NormalizeSettingsFields();
 
@@ -81,8 +93,10 @@ namespace SVN.Core
 
             if (key.Length == 0)
             {
+                _loadedFromProject = false;
+                _loadFailed = false;
                 SetCacheAndStamp(SessionKey, incrementGeneration: true);
-                return;
+                return false;
             }
 
             string anchor = NormalizeAnchorValue(WcAnchorLocalPath);
@@ -98,43 +112,74 @@ namespace SVN.Core
 
                 if (loadFailed)
                 {
-                    SVNLogBridge.LogLine("<color=#991B1B>[Paths]</color> Failed to read " +
+                    // Do not cache unsaved settings as if they were
+                    // persisted, and do not overwrite a corrupted
+                    // projects.json with defaults.
+                    _loadFailed = true;
+                    SVNLogBridge.LogLine("<color=" + SVNColors.Error + ">[Paths]</color> Failed to read " +
                         "ProjectSettings; settings were not saved.");
-                    SetCacheAndStamp(key, incrementGeneration: true);
-                    return;
+                    return false;
                 }
 
-                // UpdateProject must get the exact stored workingDir,
-                // not our normalized key (slashes / trailing slash).
-                string updateKey = found && project != null
-                    ? project.workingDir
-                    : workingDir;
+                bool saved;
 
-                ProjectSettings.UpdateProject(updateKey, WriteTo);
+                if (found && project != null)
+                {
+                    // UpdateProject must get the exact stored workingDir,
+                    // not our normalized key (slashes / trailing slash).
+                    // It returns false when the entry vanished meanwhile;
+                    // it never creates one.
+                    saved = ProjectSettings.UpdateProject(project.workingDir, WriteTo);
+
+                    if (!saved)
+                    {
+                        ProjectSettings.AddOrUpdateProject(
+                            workingDir, (p, created) => WriteTo(p));
+                        saved = true;
+                    }
+                }
+                else
+                {
+                    // No project entry yet: create it, otherwise path
+                    // settings (including patterns) silently vanish.
+                    ProjectSettings.AddOrUpdateProject(
+                        workingDir, (p, created) => WriteTo(p));
+                    saved = true;
+                }
+
+                if (!saved)
+                    return false;
+
+                _loadedFromProject = true;
+                _loadFailed = false;
                 SetCacheAndStamp(key, incrementGeneration: true);
 
                 if (anchor.Length > 0)
                 {
                     bool reloadedFound = TryFindProject(key, out SVNProject reloaded, out bool reloadFailed);
 
-                    string saved = reloadedFound && reloaded != null
+                    string savedAnchor = reloadedFound && reloaded != null
                         ? NormalizeAnchorValue(reloaded.wcAnchorLocalPath)
                         : string.Empty;
 
-                    if (!reloadFailed && !string.Equals(saved, anchor, StringComparison.Ordinal) &&
+                    if (!reloadFailed &&
+                        !string.Equals(savedAnchor, anchor, StringComparison.Ordinal) &&
                         TryAddAnchorSaveWarning(key))
                     {
-                        SVNLogBridge.LogLine("<color=#FFAA00>[Paths]</color> WC anchor '" + anchor +
-                            "' was not persisted to ProjectSettings " +
-                            "(UpdateProject key mismatch?). Kept in PlayerPrefs backup.");
+                        SVNLogBridge.LogLine("<color=" + SVNColors.Warning + ">[Paths]</color> WC anchor '" + anchor +
+                            "' was not persisted to ProjectSettings. " +
+                            "Kept in PlayerPrefs backup.");
                     }
                 }
+
+                return true;
             }
             catch (Exception ex)
             {
+                _loadFailed = true;
                 SVNLogBridge.LogLine(
-                    $"<color=#991B1B>[Paths]</color> Failed to save to ProjectSettings: {ex.Message}");
-                SetCacheAndStamp(key, incrementGeneration: true);
+                    $"<color={SVNColors.Error}>[Paths]</color> Failed to save to ProjectSettings: {ex.Message}");
+                return false;
             }
         }
 
@@ -148,20 +193,21 @@ namespace SVN.Core
                 {
                     if (GetCacheGenerationLocked(key) != _cacheGeneration)
                     {
-                        SVNLogBridge.LogLine("<color=#FFAA00>[Paths]</color> Settings changed " +
+                        SVNLogBridge.LogLine("<color=" + SVNColors.Warning + ">[Paths]</color> Settings changed " +
                             "during the operation; stale settings were not saved.");
                         return false;
                     }
                 }
             }
 
-            SaveFor(workingDir);
-            return true;
+            return SaveForCore(workingDir);
         }
 
         private void NormalizeSettingsFields()
         {
-            RepoRootUrl = (RepoRootUrl ?? string.Empty).Trim().TrimEnd('/');
+            RepoRootUrl = TrimUrl(RepoRootUrl);
+            AdditionalBranchPatterns = NormalizePatternList(AdditionalBranchPatterns);
+            AdditionalTagPatterns = NormalizePatternList(AdditionalTagPatterns);
             LayoutRoot = NormalizeLayoutPath(LayoutRoot, string.Empty);
             TrunkPath = Def(TrunkPath, "trunk");
             BranchesPath = Def(BranchesPath, "branches");
@@ -173,6 +219,40 @@ namespace SVN.Core
         private static string NormalizeAnchorValue(string value)
         {
             return (value ?? string.Empty).Trim().Replace('\\', '/').Trim('/');
+        }
+
+        private static string TrimUrl(string url)
+        {
+            string result = (url ?? string.Empty).Trim();
+
+            while (result.EndsWith("/", StringComparison.Ordinal) &&
+                   !result.EndsWith("://", StringComparison.Ordinal))
+            {
+                result = result.Substring(0, result.Length - 1);
+            }
+
+            return result;
+        }
+
+        private static string NormalizePatternList(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return string.Empty;
+
+            var result = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (string part in value.Split(
+                         new[] { ';', '\r', '\n' },
+                         StringSplitOptions.RemoveEmptyEntries))
+            {
+                string pattern = part.Trim().Replace('\\', '/').Trim('/');
+
+                if (pattern.Length > 0 && seen.Add(pattern))
+                    result.Add(pattern);
+            }
+
+            return string.Join("; ", result);
         }
 
         private static bool TryAddAnchorSaveWarning(string key)
@@ -250,8 +330,12 @@ namespace SVN.Core
             TrunkPath = other.TrunkPath;
             BranchesPath = other.BranchesPath;
             TagsPath = other.TagsPath;
+            AdditionalBranchPatterns = other.AdditionalBranchPatterns;
+            AdditionalTagPatterns = other.AdditionalTagPatterns;
             WcAnchorLocalPath = other.WcAnchorLocalPath;
             MergeSourcePath = other.MergeSourcePath;
+            _loadedFromProject = other._loadedFromProject;
+            _loadFailed = other._loadFailed;
         }
 
         private static void PersistAnchorBackup(string key, string anchor)
@@ -282,7 +366,7 @@ namespace SVN.Core
             {
                 if (TryAddAnchorSaveWarning("prefs|" + key))
                 {
-                    SVNLogBridge.LogLine("<color=#FFAA00>[Paths]</color> Failed to save WC anchor " +
+                    SVNLogBridge.LogLine("<color=" + SVNColors.Warning + ">[Paths]</color> Failed to save WC anchor " +
                         "backup to PlayerPrefs: " + ex.Message);
                 }
             }
@@ -292,7 +376,9 @@ namespace SVN.Core
         {
             if (p == null) return;
 
-            RepoRootUrl = (p.repoRootUrl ?? string.Empty).Trim().TrimEnd('/');
+            RepoRootUrl = TrimUrl(p.repoRootUrl);
+            AdditionalBranchPatterns = NormalizePatternList(p.additionalBranchPatterns);
+            AdditionalTagPatterns = NormalizePatternList(p.additionalTagPatterns);
             AutoDetectRepoRoot = p.autoDetectRepoRoot;
             LayoutRoot = NormalizeLayoutPath(p.layoutRoot, string.Empty);
             TrunkPath = Def(p.trunkPath, "trunk");
@@ -306,7 +392,9 @@ namespace SVN.Core
         {
             if (p == null) return;
 
-            p.repoRootUrl = (RepoRootUrl ?? string.Empty).Trim().TrimEnd('/');
+            p.repoRootUrl = TrimUrl(RepoRootUrl);
+            p.additionalBranchPatterns = NormalizePatternList(AdditionalBranchPatterns);
+            p.additionalTagPatterns = NormalizePatternList(AdditionalTagPatterns);
             p.autoDetectRepoRoot = AutoDetectRepoRoot;
             p.layoutRoot = LayoutRootNorm;
             p.trunkPath = Def(TrunkPath, "trunk");
@@ -382,7 +470,12 @@ namespace SVN.Core
 
             try
             {
-                List<SVNProject> projects = ProjectSettings.LoadProjects();
+                if (!ProjectSettings.TryLoadProjects(
+                        out List<SVNProject> projects, out string loadError))
+                {
+                    loadFailed = true;
+                    return false;
+                }
 
                 project = projects?.Find(p => !string.IsNullOrEmpty(p.workingDir) && string.Equals(
                         Norm(p.workingDir), normalizedWorkingDir, PathComparison));
@@ -428,6 +521,14 @@ namespace SVN.Core
                 return settings;
             }
 
+            if (settings._loadFailed)
+            {
+                // Corrupted/unreadable projects.json: keep the object
+                // usable for this call, but never cache defaults over
+                // the real settings.
+                return settings;
+            }
+
             if (autoDetected)
                 settings.TrySaveForIfCurrent(workingDir);
             else
@@ -450,10 +551,14 @@ namespace SVN.Core
             SvnPathSettings settings = new SvnPathSettings();
             bool found = TryFindProject(key, out SVNProject project, out bool loadFailed);
 
+            settings._loadedFromProject = found && project != null;
+            settings._loadFailed = loadFailed;
+
             if (found && project != null)
                 settings.ReadFrom(project);
 
-            ApplySavedAnchorFallback(settings, key);
+            if (!loadFailed)
+                ApplySavedAnchorFallback(settings, key);
 
             if (loadFailed)
             {
@@ -587,8 +692,8 @@ namespace SVN.Core
 
         private string ValidatedAnchorKey(string workingDir)
         {
-            return Norm(workingDir) + "|" + NormalizeAnchorValue(WcAnchorLocalPath) + "|" + LayoutRootNorm + "|" +
-                   TrunkRepoPath + "|" + BranchesRepoPath + "|" + TagsRepoPath + "|" + (RepoRootUrl ?? string.Empty);
+            return Norm(workingDir) + "|" + NormalizeAnchorValue(WcAnchorLocalPath) + "|" +
+                   SvnLayoutResolver.GetLayoutSignature(this) + "|" + TrimUrl(RepoRootUrl);
         }
 
         /// <summary>
@@ -628,7 +733,7 @@ namespace SVN.Core
 
                 if (changed)
                 {
-                    SVNLogBridge.LogLine("<color=green>[Paths]</color> WC anchor auto-set: '" +
+                    SVNLogBridge.LogLine("<color=" + SVNColors.Success + ">[Paths]</color> WC anchor auto-set: '" +
                         anchor + "' (" + opFull.Replace('\\', '/') + ")");
                 }
             }
@@ -675,7 +780,7 @@ namespace SVN.Core
 
                 if (settings.AutoDetectRepoRoot && !string.IsNullOrWhiteSpace(info.RepoRoot))
                 {
-                    settings.RepoRootUrl = info.RepoRoot.Trim().TrimEnd('/');
+                    settings.RepoRootUrl = TrimUrl(info.RepoRoot);
                 }
 
                 if (info.RepoPath.Length > 0)
@@ -708,7 +813,7 @@ namespace SVN.Core
                     }
                 }
 
-                SVNLogBridge.LogLine("<color=green>[Paths]</color> Auto-detected: Repo root='" +
+                SVNLogBridge.LogLine("<color=" + SVNColors.Success + ">[Paths]</color> Auto-detected: Repo root='" +
                     settings.RepoRootUrl + "', WC anchor='" + settings.WcAnchorLocalPath + "', Trunk='" +
                     settings.TrunkPath + "', Branches='" + settings.BranchesPath + "', Tags='" +
                     settings.TagsPath + "'");
@@ -721,7 +826,7 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                SVNLogBridge.LogLine("<color=#FFAA00>[Paths]</color> Auto-detect failed: " + ex.Message);
+                SVNLogBridge.LogLine("<color=" + SVNColors.Warning + ">[Paths]</color> Auto-detect failed: " + ex.Message);
                 return false;
             }
         }
@@ -837,7 +942,7 @@ namespace SVN.Core
 
             if (changed && TrySaveForIfCurrent(workingDir) && anchorChanged)
             {
-                SVNLogBridge.LogLine("<color=green>[Paths]</color> WC anchor auto-set: '" +
+                SVNLogBridge.LogLine("<color=" + SVNColors.Success + ">[Paths]</color> WC anchor auto-set: '" +
                     chosen.Anchor + "' (" + chosen.Dir.Replace('\\', '/') + ")");
             }
 
@@ -851,7 +956,7 @@ namespace SVN.Core
                 return false;
             }
 
-            string repoRoot = info.RepoRoot.Trim().TrimEnd('/');
+            string repoRoot = TrimUrl(info.RepoRoot);
 
             if (string.Equals(RepoRootUrl ?? string.Empty, repoRoot, StringComparison.Ordinal))
             {
@@ -879,20 +984,23 @@ namespace SVN.Core
             if (result.Count > 0)
                 return result;
 
-            foreach (string parent in LocalLayoutPaths(Def(BranchesPath, "branches")))
-            {
-                await AddChildCandidatesAsync(result, seen, rootFull, parent, 1, rootInfo, token)
-                    .ConfigureAwait(false);
-            }
+            // Branch roots from every configured pattern, not only
+            // branches/<name>: branches/feature/<name>, hotfixes/<name>,
+            // shelves/<team>/<name>, exact roots, ...
+            await AddPatternCandidatesAsync(
+                    result, seen, rootFull,
+                    SvnLayoutResolver.GetEffectiveBranchPatterns(this),
+                    1, rootInfo, token)
+                .ConfigureAwait(false);
 
             if (result.Count > 0)
                 return result;
 
-            foreach (string parent in LocalLayoutPaths(Def(TagsPath, "tags")))
-            {
-                await AddChildCandidatesAsync(result, seen, rootFull, parent, 2, rootInfo, token)
-                    .ConfigureAwait(false);
-            }
+            await AddPatternCandidatesAsync(
+                    result, seen, rootFull,
+                    SvnLayoutResolver.GetEffectiveTagPatterns(this),
+                    2, rootInfo, token)
+                .ConfigureAwait(false);
 
             return result;
         }
@@ -910,36 +1018,112 @@ namespace SVN.Core
             yield return leaf;
         }
 
-        private async Task AddChildCandidatesAsync(List<AutoAnchorCandidate> result, HashSet<string> seen,
-            string rootFull, string parentAnchor, int priority, SvnWcInfo rootInfo, CancellationToken token)
+        private async Task AddPatternCandidatesAsync(
+            List<AutoAnchorCandidate> result,
+            HashSet<string> seen,
+            string rootFull,
+            List<string> repoPatterns,
+            int priority,
+            SvnWcInfo rootInfo,
+            CancellationToken token)
         {
-            string parentDir = CombineUnderWorkingDir(rootFull, parentAnchor);
-            if (parentDir == null || !Directory.Exists(parentDir))
-                return;
-
-            string[] children;
-            try
+            foreach (string repoPattern in repoPatterns)
             {
-                children = Directory.GetDirectories(parentDir);
-            }
-            catch
-            {
-                return;
-            }
+                string relative = SvnLayoutResolver.GetLayoutRelativePath(repoPattern, this);
 
-            Array.Sort(children, StringComparer.OrdinalIgnoreCase);
-
-            foreach (string child in children)
-            {
-                string name = Path.GetFileName(child.TrimEnd('\\', '/'));
-                if (string.IsNullOrWhiteSpace(name) ||
-                    string.Equals(name, ".svn", StringComparison.OrdinalIgnoreCase))
+                // WorkingDir may be the repo root, the layout root, or a
+                // plain folder containing the checkout: try the local
+                // pattern with and without the layout prefix. svn info
+                // in TryAddAutoAnchorCandidateAsync decides.
+                foreach (string localPattern in LocalLayoutPaths(relative))
                 {
-                    continue;
+                    await ExpandLocalPatternAsync(
+                            result, seen, rootFull, localPattern,
+                            priority, rootInfo, token)
+                        .ConfigureAwait(false);
+                }
+            }
+        }
+
+        private async Task ExpandLocalPatternAsync(
+            List<AutoAnchorCandidate> result,
+            HashSet<string> seen,
+            string rootFull,
+            string localPattern,
+            int priority,
+            SvnWcInfo rootInfo,
+            CancellationToken token)
+        {
+            var current = new List<string> { string.Empty };
+
+            foreach (string segment in localPattern.Split('/'))
+            {
+                var next = new HashSet<string>(PathComparer);
+
+                if (segment != "*")
+                {
+                    foreach (string prefix in current)
+                    {
+                        next.Add(prefix.Length == 0
+                            ? segment
+                            : prefix + "/" + segment);
+                    }
+                }
+                else
+                {
+                    foreach (string prefix in current)
+                    {
+                        string parentDir = prefix.Length == 0
+                            ? rootFull
+                            : CombineUnderWorkingDir(rootFull, prefix);
+
+                        if (parentDir == null || !Directory.Exists(parentDir))
+                            continue;
+
+                        string[] children;
+
+                        try
+                        {
+                            children = Directory.GetDirectories(parentDir);
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+
+                        Array.Sort(children, StringComparer.OrdinalIgnoreCase);
+
+                        foreach (string child in children)
+                        {
+                            string name = Path.GetFileName(child.TrimEnd('\\', '/'));
+
+                            if (string.IsNullOrWhiteSpace(name) ||
+                                string.Equals(name, ".svn", StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+
+                            next.Add(prefix.Length == 0
+                                ? name
+                                : prefix + "/" + name);
+                        }
+                    }
                 }
 
-                await TryAddAutoAnchorCandidateAsync(result, seen, rootFull, parentAnchor + "/" + name,
-                    priority, rootInfo, token).ConfigureAwait(false);
+                current = next.ToList();
+
+                if (current.Count == 0 || current.Count > 512)
+                    return;
+            }
+
+            foreach (string anchor in current)
+            {
+                token.ThrowIfCancellationRequested();
+
+                await TryAddAutoAnchorCandidateAsync(
+                        result, seen, rootFull, anchor,
+                        priority, rootInfo, token)
+                    .ConfigureAwait(false);
             }
         }
 
@@ -972,43 +1156,11 @@ namespace SVN.Core
             if (info == null)
                 return false;
 
-            string repoPath = info.RepoPath;
-
-            if (repoPath.Length == 0)
+            // Trunk itself, or a path matched exactly by a configured
+            // branch/tag pattern. A subfolder of such a root and a
+            // path outside the configured layout are never roots.
+            if (!SvnLayoutResolver.IsOperationRoot(info.RepoPath, this))
                 return false;
-
-            if (string.Equals(repoPath, LayoutRootNorm, StringComparison.Ordinal) ||
-                string.Equals(repoPath, BranchesRepoPath, StringComparison.Ordinal) ||
-                string.Equals(repoPath, TagsRepoPath, StringComparison.Ordinal))
-            {
-                return false;
-            }
-
-            // Ancestor of trunk/branches/tags is a container, not a root.
-            if (IsRepoPathAncestor(repoPath, TrunkRepoPath) || IsRepoPathAncestor(repoPath, BranchesRepoPath) ||
-                IsRepoPathAncestor(repoPath, TagsRepoPath))
-            {
-                return false;
-            }
-
-            // A subfolder of trunk is not an operation root. Nested
-            // branch/tag roots remain allowed because their depth is
-            // layout-dependent.
-            if (IsRepoPathAncestor(TrunkRepoPath, repoPath))
-                return false;
-
-            string lastSegment = repoPath.Substring(repoPath.LastIndexOf('/') + 1);
-
-            string branchesLeaf = Def(BranchesPath, "branches").Split('/').Last();
-            string tagsLeaf = Def(TagsPath, "tags").Split('/').Last();
-
-            if (string.Equals(lastSegment, branchesLeaf, StringComparison.Ordinal) || string.Equals(
-                    lastSegment, tagsLeaf, StringComparison.Ordinal))
-            {
-                // e.g. ^/Project/branches with an unset layout root.
-                if (!string.Equals(repoPath, TrunkRepoPath, StringComparison.Ordinal))
-                    return false;
-            }
 
             if (rootInfo != null)
             {
@@ -1030,8 +1182,8 @@ namespace SVN.Core
 
         private static bool UrlsEqual(string a, string b)
         {
-            string left = (a ?? string.Empty).Trim().TrimEnd('/');
-            string right = (b ?? string.Empty).Trim().TrimEnd('/');
+            string left = TrimUrl(a);
+            string right = TrimUrl(b);
 
             if (Uri.TryCreate(left, UriKind.Absolute, out Uri leftUri) &&
                 Uri.TryCreate(right, UriKind.Absolute, out Uri rightUri))

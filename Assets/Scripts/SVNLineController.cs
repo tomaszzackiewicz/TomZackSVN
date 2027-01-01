@@ -38,10 +38,13 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
     private SVNStatus _svnStatus;
     private Image _rowBackground;
     private float _lastClickTime = -10f;
+    private string _lastClickPath;
     private const float DoubleClickThreshold = 0.3f;
     private CancellationTokenSource _destroyCts;
     private int _commitBusy;
+    private int _lockBusy;
     private bool _isApplyingToggle;
+    private TextMeshProUGUI _foldButtonText;
 
     private CanvasGroup _canvasGroup;
 
@@ -60,6 +63,16 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
     public void RequestSnapshotMenu(Vector2 screenPos)
     {
         if (_element == null || _element.IsFolder) return;
+
+        // FIX: subskrybenci eventu maja pierwszenstwo. Bezposrednie
+        // otwarcie panelu zostaje tylko jako fallback, gdy nikt
+        // nie podpial sie pod event.
+        if (OnSnapshotMenuRequested != null)
+        {
+            OnSnapshotMenuRequested.Invoke(this, screenPos);
+            return;
+        }
+
         FileSnapshotPanel.GetOrFind()?.OpenForElement(_element, screenPos);
     }
 
@@ -92,6 +105,14 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
         _canvasGroup = GetComponent<CanvasGroup>();
 
+        // FIX: nazwa pliku i rozmiar to czysty tekst. Bez tego nazwa
+        // z "<color=...>" byla interpretowana jako rich text TMP.
+        if (nameText != null) nameText.richText = false;
+        if (sizeText != null) sizeText.richText = false;
+
+        if (foldButton != null)
+            _foldButtonText = foldButton.GetComponentInChildren<TextMeshProUGUI>(true);
+
         AttachRightClickForwarder(gameObject);
         if (fullRowButton != null)
             AttachRightClickForwarder(fullRowButton.gameObject);
@@ -118,7 +139,11 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
     private void OnDisable()
     {
-        OnSnapshotMenuRequested = null;
+        // FIX: NIE czyscimy tu OnSnapshotMenuRequested.
+        // Wiersze sa poolowane: OnDisable leci przy kazdym ukryciu
+        // wiersza, a subskrybent podpina sie raz. Czyszczenie tutaj
+        // zabijalo menu snapshotow po pierwszym odswiezeniu listy.
+        // Eventy czyscimy dopiero w OnDestroy.
     }
 
     private void OnDestroy()
@@ -130,11 +155,18 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             _ = Task.Delay(1000).ContinueWith(_ => { try { cts.Dispose(); } catch { } });
 
         Interlocked.Exchange(ref _commitBusy, 0);
+        Interlocked.Exchange(ref _lockBusy, 0);
         RemoveAllButtonListeners();
+        _hoverHandlersCache?.Clear();
+
+        OnSnapshotMenuRequested = null;
+        OnHoverEnter = null;
+        OnHoverExit = null;
     }
 
     private void SafeFireAndForget(Func<Task> operation)
     {
+        if (operation == null) return;
         _ = FireAndForget(operation);
     }
 
@@ -146,10 +178,31 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
     public void Setup(SvnTreeElement element, SVNStatus manager)
     {
-        _element = element ?? throw new ArgumentNullException(nameof(element));
+        _element = element;
         _svnStatus = manager;
+        isCommitDelegate = element != null && element.IsCommitDelegate;
+
+        // FIX: double click nie moze przejsc na inny element po poolingu.
+        _lastClickTime = -10f;
+        _lastClickPath = null;
 
         ResetAllButtons();
+        ResetFilterVisibility();
+
+        if (_element == null)
+        {
+            ClearRowTexts();
+            if (selectionToggle != null)
+            {
+                selectionToggle.SetIsOnWithoutNotify(false);
+                selectionToggle.interactable = false;
+            }
+            if (foldButton != null) foldButton.interactable = false;
+            if (fullRowButton != null) fullRowButton.interactable = false;
+            ApplyRowBackground();
+            return;
+        }
+
         RenderIndent();
         RenderStatusAndName();
         SetupFoldButton();
@@ -161,16 +214,68 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
     private void ResetAllButtons()
     {
-        SetButtonActive(addBtn, false);
-        SetButtonActive(revertBtn, false);
-        SetButtonActive(lockBtn, false);
-        SetButtonActive(explorerBtn, false);
-        SetButtonActive(resolveBtn, false);
+        // FIX: przy poolingu kasujemy tez listenery z ActivateButton.
+        // Zamykały one stary element, wiec po ponownym pokazaniu
+        // przycisku akcja mogla poleciec na poprzednim pliku.
+        ResetActionButton(addBtn);
+        ResetActionButton(revertBtn);
+        ResetActionButton(explorerBtn);
+        ResetActionButton(resolveBtn);
+
+        // FIX: listenery wiersza tez kasujemy przed Setup, zeby przy
+        // elemencie null nie zostal stary fold / toggle / full row.
+        foldButton?.onClick.RemoveListener(_onFoldClickDelegate);
+        fullRowButton?.onClick.RemoveListener(_onFullRowClickDelegate);
+        fullRowButton?.onClick.RemoveListener(_onFoldClickDelegate);
+        selectionToggle?.onValueChanged.RemoveListener(_onToggleChangedDelegate);
+
+        if (lockBtn != null)
+        {
+            lockBtn.gameObject.SetActive(false);
+            lockBtn.interactable = true;
+            lockBtn.onClick.RemoveListener(_onLockClickDelegate);
+        }
+
         if (commitBtn != null)
         {
             commitBtn.gameObject.SetActive(false);
+            commitBtn.interactable = true;
             commitBtn.onClick.RemoveListener(_onCommitClickDelegate);
         }
+    }
+
+    private static void ResetActionButton(Button btn)
+    {
+        if (btn == null) return;
+        btn.gameObject.SetActive(false);
+        btn.interactable = true;
+        btn.onClick.RemoveAllListeners();
+    }
+
+    private void ResetFilterVisibility()
+    {
+        // FIX: wiersz po filtrze mogl zostac z alpha 0 / ignoreLayout
+        // i po poolingu nowy element byl niewidoczny.
+        if (_layoutElement != null)
+            _layoutElement.ignoreLayout = false;
+
+        if (_canvasGroup != null)
+        {
+            _canvasGroup.alpha = 1f;
+            _canvasGroup.blocksRaycasts = true;
+        }
+    }
+
+    private void ClearRowTexts()
+    {
+        if (indentText != null) indentText.text = string.Empty;
+        if (statusText != null) statusText.text = string.Empty;
+        if (nameText != null)
+        {
+            nameText.text = string.Empty;
+            nameText.alpha = 1f;
+        }
+        if (sizeText != null) sizeText.text = string.Empty;
     }
 
     private void RenderIndent()
@@ -216,6 +321,12 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             _element.IsProtectionRemovalPending ? $" <color={SVNColors.Warning}><b>[P-]</b></color>" :
             _element.IsProtected ? $" <color={SVNColors.Warning}><b>[P]</b></color>" : "";
 
+        // FIX: status locka widoczny także dla plików D/!, przy których
+        // przycisk locka był wcześniej ukrywany.
+        string lockTag =
+            _element.LockedByMe ? $" <color={SVNColors.StatusLockedByMe}><b>[K]</b></color>" :
+            _element.LockedByOther ? $" <color={SVNColors.StatusLockedByOther}><b>[O]</b></color>" : "";
+
         if (nameText != null)
         {
             nameText.fontStyle = FontStyles.Normal;
@@ -230,13 +341,13 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
             if (statusText != null)
             {
-                statusText.text = $"{typeMark}{statusMark}{protTag}";
+                statusText.text = $"{typeMark}{statusMark}{protTag}{lockTag}";
                 statusText.color = Color.white;
             }
 
             if (nameText != null)
             {
-                nameText.text = _element.Name;
+                nameText.text = _element.Name ?? string.Empty;
                 nameText.color = SVNColors.DirNameColor;
                 nameText.fontStyle = FontStyles.Bold;
             }
@@ -249,18 +360,18 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             if (statusText != null)
             {
                 string typeMark = $"<color={SVNColors.FileHex}>[FILE]</color>";
-                statusText.text = $"{typeMark}{statusMark}{protTag}";
+                statusText.text = $"{typeMark}{statusMark}{protTag}{lockTag}";
                 statusText.color = Color.white;
             }
 
             if (nameText != null)
             {
-                nameText.text = _element.Name;
+                nameText.text = _element.Name ?? string.Empty;
                 nameText.color = SVNColors.FileNameColor;
             }
 
             if (sizeText != null)
-                sizeText.text = _element.IsCommitDelegate ? "" : _element.Size;
+                sizeText.text = _element.IsCommitDelegate ? "" : (_element.Size ?? "");
         }
     }
 
@@ -273,15 +384,18 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
         if (_element.IsFolder)
         {
+            foldButton.interactable = true;
             cg.alpha = 1f;
             cg.interactable = true;
             cg.blocksRaycasts = true;
 
-            var btnText = foldButton.GetComponentInChildren<TextMeshProUGUI>();
-            if (btnText != null)
+            if (_foldButtonText == null)
+                _foldButtonText = foldButton.GetComponentInChildren<TextMeshProUGUI>(true);
+
+            if (_foldButtonText != null)
             {
-                btnText.text = "▼";
-                btnText.rectTransform.localRotation = Quaternion.Euler(0, 0, _element.IsExpanded ? 0f : 90f);
+                _foldButtonText.text = "▼";
+                _foldButtonText.rectTransform.localRotation = Quaternion.Euler(0, 0, _element.IsExpanded ? 0f : 90f);
             }
 
             foldButton.onClick.RemoveListener(_onFoldClickDelegate);
@@ -289,9 +403,11 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         }
         else
         {
+            foldButton.interactable = false;
             cg.alpha = 0f;
             cg.interactable = false;
             cg.blocksRaycasts = false;
+            foldButton.onClick.RemoveListener(_onFoldClickDelegate);
         }
     }
 
@@ -301,7 +417,9 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
         selectionToggle.onValueChanged.RemoveListener(_onToggleChangedDelegate);
 
-        bool canCheck = _element.IsCheckable || _element.Status == "?";
+        // FIX: samo "?" nie wystarcza. Plik ? lockowany przez innego
+        // ma IsCheckable=false i toggle ma byc nieaktywny.
+        bool canCheck = _element.IsCheckable;
         selectionToggle.interactable = canCheck;
 
         if (!canCheck && _element.IsChecked)
@@ -323,10 +441,11 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         _isApplyingToggle = true;
         try
         {
-            _element.IsChecked = val;
+            bool actual = val && _element.IsCheckable;
+            _element.IsChecked = actual;
 
             if (nameText != null)
-                nameText.alpha = val ? 1f : 0.6f;
+                nameText.alpha = actual ? 1f : 0.6f;
 
             if (_svnStatus == null) return;
 
@@ -341,9 +460,10 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             }
 
             string myPath = NormalizePath(_element.FullPath);
-            var counterpart = all.FirstOrDefault(e => e != null && NormalizePath(e.FullPath) == myPath);
+            var counterpart = all.FirstOrDefault(e => e != null &&
+                string.Equals(NormalizePath(e.FullPath), myPath, StringComparison.OrdinalIgnoreCase));
             if (counterpart != null && !ReferenceEquals(counterpart, _element))
-                counterpart.IsChecked = val;
+                counterpart.IsChecked = val && counterpart.IsCheckable;
 
             if (_element.IsFolder)
                 SetDescendantsChecked(all, myPath, val);
@@ -366,8 +486,13 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         {
             if (e == null) continue;
             string p = NormalizePath(e.FullPath);
-            if (p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                e.IsChecked = val;
+            if (!p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            // FIX: zaznaczenie folderu nie moze zaznaczyc konfliktow,
+            // obstructed, lockow innych ani folderu C/~. Folder DIR
+            // ma IsCheckable=true, wiec wyglad drzewa dziala dalej.
+            e.IsChecked = val && e.IsCheckable;
         }
     }
 
@@ -386,7 +511,10 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             SvnTreeElement parent = null;
             foreach (var e in all)
             {
-                if (e != null && e.FullPath == parentPath)
+                // FIX: FullPath moze miec backslashe, parentPath jest
+                // juz znormalizowane. Bez normalizacji rodzic sie
+                // nie znajdowal i checkbox folderu nie aktualizowal sie.
+                if (e != null && string.Equals(NormalizePath(e.FullPath), parentPath, StringComparison.OrdinalIgnoreCase))
                 {
                     parent = e;
                     break;
@@ -395,18 +523,36 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
             if (parent == null) break;
 
+            // FIX: rodzic z wlasna zmiana zostaje zaznaczony, inaczej
+            // odznaczenie jednego dziecka wyrzucalo z commita np.
+            // zmiane wlasciwosci folderu M albo sam folder A/?/D.
+            bool parentHasOwnChange = parent.Status == "M" || parent.Status == "A" || parent.Status == "?" ||
+                                      parent.Status == "D" || parent.Status == "R" || parent.Status == "!";
+            if (parentHasOwnChange && parent.IsCheckable)
+            {
+                parent.IsChecked = true;
+                currentPath = parentPath;
+                continue;
+            }
+
             string prefix = parentPath + "/";
             int checkedCount = 0;
             int totalCheckableDescendants = 0;
 
             foreach (var e in all)
             {
-                if (e == null) continue;
+                if (e == null || string.IsNullOrEmpty(e.FullPath)) continue;
 
-                if (e.FullPath.Length > prefix.Length &&
-                    e.FullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                string descendantPath = NormalizePath(e.FullPath);
+                if (descendantPath.Length > prefix.Length &&
+                    descendantPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (e.IsCheckable || e.Status == "?")
+                    // FIX: puste foldery DIR i niezaznaczalne dzieci
+                    // nie moga blokowac zaznaczenia rodzica.
+                    bool countable = e.IsCheckable &&
+                        (!e.IsFolder || e.Status == "M" || e.Status == "A" || e.Status == "?" ||
+                         e.Status == "D" || e.Status == "R" || e.Status == "!");
+                    if (countable)
                     {
                         totalCheckableDescendants++;
                         if (e.IsChecked)
@@ -417,6 +563,8 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
             if (totalCheckableDescendants > 0)
                 parent.IsChecked = checkedCount == totalCheckableDescendants;
+            else if (!parentHasOwnChange)
+                parent.IsChecked = false;
 
             currentPath = parentPath;
         }
@@ -425,7 +573,23 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
     private static string NormalizePath(string p)
     {
         if (string.IsNullOrWhiteSpace(p)) return "";
+
+        // FIX: wiekszosc sciezek z SVNStatus jest juz znormalizowana.
+        // Bez tego kazdy toggle alokowal string dla kazdego elementu
+        // na kazdym poziomie rodzica.
+        if (p.IndexOf('\\') < 0 &&
+            p[0] != '/' && p[p.Length - 1] != '/' &&
+            !char.IsWhiteSpace(p[0]) && !char.IsWhiteSpace(p[p.Length - 1]))
+            return p;
+
         return p.Replace('\\', '/').Trim().Trim('/');
+    }
+
+    private static string GetParentPath(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return string.Empty;
+        int slash = path.LastIndexOf('/');
+        return slash > 0 ? path.Substring(0, slash) : string.Empty;
     }
 
     private void SetupFullRowButton()
@@ -438,7 +602,7 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         bool isRootMeta = IsRootElement(_element.FullPath);
         bool isFolder = _element.IsFolder;
         bool isFile = !isFolder;
-        bool hasStatus = !string.IsNullOrEmpty(_element.Status) && _element.Status != " " && _element.Status != "?";
+        bool hasStatus = !string.IsNullOrEmpty(_element.Status) && _element.Status != " " && _element.Status != "?" && _element.Status != "DIR";
         bool canDiff = !isRootMeta && isFile && hasStatus;
 
         if (isRootMeta)
@@ -480,7 +644,8 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
     private void SetupActionButtons()
     {
-        string status = _element.Status;
+        string status = _element.Status ?? string.Empty;
+        var element = _element;
         bool isUnversioned = status == "?";
         bool isMissingOrDeleted = status == "!" || status == "D";
         bool hasChanges = !string.IsNullOrEmpty(status) && status != " ";
@@ -491,12 +656,15 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             {
                 ActivateButton(explorerBtn, () =>
                 {
-                    SVNManager.Instance?.GetModule<SVNExternal>()?.OpenInExplorerAndSelect(_element.FullPath);
+                    SVNManager.Instance?.GetModule<SVNExternal>()?.OpenInExplorerAndSelect(element.FullPath);
                 }, "Open location in Windows Explorer.");
             }
 
             if (isUnversioned && addBtn != null)
-                ActivateButton(addBtn, () => SVNManager.Instance?.GetModule<SVNAdd>()?.AddSingleItem(_element), "Add this unversioned folder to SVN control.");
+                ActivateButton(addBtn, () => SVNManager.Instance?.GetModule<SVNAdd>()?.AddSingleItem(element), "Add this unversioned folder to SVN control.");
+
+            if (status.IndexOf('C') >= 0 && resolveBtn != null)
+                ActivateButton(resolveBtn, () => SVNManager.Instance?.PanelHandler?.Button_OpenResolve(), "This folder has conflicts. Click to open Resolve panel.");
 
             return;
         }
@@ -507,16 +675,16 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             {
                 ActivateButton(explorerBtn, () =>
                 {
-                    SVNManager.Instance?.GetModule<SVNExternal>()?.OpenInExplorerAndSelect(_element.FullPath);
+                    SVNManager.Instance?.GetModule<SVNExternal>()?.OpenInExplorerAndSelect(element.FullPath);
                 }, "Open location in Windows Explorer.");
             }
             return;
         }
 
         if (isUnversioned && addBtn != null)
-            ActivateButton(addBtn, () => SVNManager.Instance?.GetModule<SVNAdd>()?.AddSingleItem(_element), "Add this unversioned file to SVN control.");
+            ActivateButton(addBtn, () => SVNManager.Instance?.GetModule<SVNAdd>()?.AddSingleItem(element), "Add this unversioned file to SVN control.");
 
-        if (status == "C" && resolveBtn != null)
+        if (status.IndexOf('C') >= 0 && resolveBtn != null)
             ActivateButton(resolveBtn, () => SVNManager.Instance?.PanelHandler?.Button_OpenResolve(), "This file has conflicts. Click to open Resolve panel.");
 
         if (!isUnversioned && status != "!" && status != "C" && commitBtn != null)
@@ -524,13 +692,20 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             commitBtn.gameObject.SetActive(true);
             commitBtn.onClick.RemoveListener(_onCommitClickDelegate);
             commitBtn.onClick.AddListener(_onCommitClickDelegate);
-            BindHover(commitBtn, "Commit only this file.");
+
+            // FIX: ten sam guard co w OnCommitClickAsync, tylko
+            // pokazany od razu na przycisku. Zablokowany commit jest
+            // wyszarzony i tooltip mowi dlaczego, zamiast konczyc
+            // sie bledem E160037 z serwera.
+            bool canCommit = !TryGetSingleCommitBlockReason(element, out string blockReason);
+            commitBtn.interactable = canCommit;
+            BindHover(commitBtn, canCommit ? "Commit only this file." : blockReason);
         }
 
         SetupLockButton(status, isUnversioned, isMissingOrDeleted);
 
         if (!isUnversioned && revertBtn != null)
-            ActivateButton(revertBtn, () => SVNManager.Instance?.GetModule<SVNRevert>()?.RevertSingleItem(_element), "Discard local changes and restore to repository version.");
+            ActivateButton(revertBtn, () => SVNManager.Instance?.GetModule<SVNRevert>()?.RevertSingleItem(element), "Discard local changes and restore to repository version.");
 
         if (explorerBtn != null)
         {
@@ -538,7 +713,7 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             {
                 var ext = SVNManager.Instance?.GetModule<SVNExternal>();
                 if (isMissingOrDeleted) ext?.OpenInExplorer();
-                else ext?.OpenInExplorerAndSelect(_element.FullPath);
+                else ext?.OpenInExplorerAndSelect(element.FullPath);
             }, "Open file location in Windows Explorer.");
         }
     }
@@ -557,7 +732,14 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
     {
         if (lockBtn == null) return;
 
-        bool canLock = !isUnversioned && status != "A" && !isMissingOrDeleted;
+        bool hasServerLock = _element.LockedByMe || _element.LockedByOther;
+
+        // FIX: pliku D/! nie da się zalockować, ale jeśli ma lock na
+        // serwerze, przycisk musi być widoczny. Własny lock trzeba
+        // odblokować przed commitem usunięcia, a cudzy ma być widoczny
+        // jako [O].
+        bool canLock = !isUnversioned && status != "A"
+                       && (!isMissingOrDeleted || hasServerLock);
         if (!canLock)
         {
             lockBtn.gameObject.SetActive(false);
@@ -574,7 +756,7 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
     private void UpdateLockButtonVisuals()
     {
-        if (lockBtnText == null || lockBtn == null) return;
+        if (lockBtnText == null || lockBtn == null || _element == null) return;
 
         if (_element.LockedByOther)
         {
@@ -586,7 +768,9 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         {
             lockBtnText.text = $"<color={SVNColors.StatusLockedByMe}>K</color>";
             lockBtn.interactable = true;
-            BindHover(lockBtn, "Click to unlock.");
+            BindHover(lockBtn, _element.Status == "D" || _element.Status == "!"
+                ? "Click to unlock. Deleted file must be unlocked before committing the deletion."
+                : "Click to unlock.");
         }
         else
         {
@@ -599,11 +783,128 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         }
     }
 
+    // FIX: guard commita pojedynczego pliku. Wczesniej commit z wiersza
+    // szedl prosto do svn commit, bez sprawdzen z SVNCommitGuard:
+    // cudzy lock, wlasny lock na pliku D, konflikt i needs-lock bez
+    // locka konczyly sie bledem serwera (m.in. E160037).
+    private bool TryGetSingleCommitBlockReason(SvnTreeElement element, out string reason, bool checkAncestors = false)
+    {
+        reason = null;
+
+        if (element == null || element.IsFolder)
+        {
+            reason = "Nothing to commit.";
+            return true;
+        }
+
+        string status = (element.Status ?? string.Empty).Trim();
+
+        if (status.Length == 0 || status == "DIR")
+        {
+            reason = "No local changes to commit.";
+            return true;
+        }
+
+        if (status.IndexOf('?') >= 0)
+        {
+            reason = "Unversioned file. Add it to SVN first.";
+            return true;
+        }
+
+        if (status.IndexOf('!') >= 0)
+        {
+            reason = "Missing file. Restore it or schedule deletion first.";
+            return true;
+        }
+
+        if (status.IndexOf('C') >= 0)
+        {
+            reason = "Conflicted file. Resolve conflicts first.";
+            return true;
+        }
+
+        if (status.IndexOf('~') >= 0)
+        {
+            reason = "Obstructed file. Fix it first.";
+            return true;
+        }
+
+        if (status.IndexOf('I') >= 0)
+        {
+            reason = "Ignored file cannot be committed.";
+            return true;
+        }
+
+        if (element.LockedByOther)
+        {
+            reason = "Locked by another user. Use the Lock Panel to steal or wait for unlock.";
+            return true;
+        }
+
+        if (element.LockedByMe && status.IndexOf('D') >= 0)
+        {
+            reason = "Unlock this deleted file first (K button), then commit the deletion.";
+            return true;
+        }
+
+        bool needsLockForCommit =
+            element.IsProtected
+            && !element.LockedByMe
+            && (status.IndexOf('M') >= 0 || status.IndexOf('R') >= 0);
+
+        if (needsLockForCommit)
+        {
+            reason = "Protected file (svn:needs-lock). Lock it first (U button), then commit.";
+            return true;
+        }
+
+        // FIX: plik A pod folderem ?/A i plik D pod folderem D nie
+        // commitują się osobno. Sprawdzane tylko przy kliknięciu,
+        // nie przy renderze każdego wiersza.
+        if (checkAncestors &&
+            (status.IndexOf('A') >= 0 || status.IndexOf('D') >= 0) &&
+            _svnStatus != null)
+        {
+            var all = _svnStatus.GetCurrentData();
+            if (all != null)
+            {
+                string parentPath = GetParentPath(NormalizePath(element.FullPath));
+                while (!string.IsNullOrEmpty(parentPath))
+                {
+                    var parent = all.FirstOrDefault(e => e != null &&
+                        string.Equals(NormalizePath(e.FullPath), parentPath, StringComparison.OrdinalIgnoreCase));
+
+                    if (parent != null &&
+                        (parent.Status == "?" || parent.Status == "A" || parent.Status == "D"))
+                    {
+                        reason = "Parent folder is not committed yet. Use Commit Selected for the whole folder.";
+                        return true;
+                    }
+
+                    parentPath = GetParentPath(parentPath);
+                }
+            }
+        }
+
+        return false;
+    }
+
     private async Task OnCommitClickAsync()
     {
         var cts = _destroyCts;
         if (cts == null || cts.IsCancellationRequested) return;
         var token = cts.Token;
+
+        // FIX: lapie element raz. Wiersz jest poolowany, wiec _element
+        // moze sie zmienic w trakcie await i commit/log poszedlby
+        // na innym pliku niz klikniety.
+        var element = _element;
+
+        if (TryGetSingleCommitBlockReason(element, out string blockReason, checkAncestors: true))
+        {
+            SVNLogBridge.LogLine($"<color={SVNColors.Warning}>Commit blocked:</color> {blockReason}");
+            return;
+        }
 
         if (Interlocked.Exchange(ref _commitBusy, 1) == 1) return;
 
@@ -613,7 +914,7 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             var manager = SVNManager.Instance;
             if (manager == null) return;
 
-            string safeName = (_element.Name ?? "file").Replace("\"", "'");
+            string safeName = (element.Name ?? "file").Replace("\"", "'");
             var sb = new StringBuilder(safeName.Length);
             foreach (char c in $"Commit {safeName}")
                 if (!char.IsControl(c)) sb.Append(c);
@@ -624,7 +925,7 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             await File.WriteAllTextAsync(msgFile, message, new UTF8Encoding(false), token);
 
             string result = await SvnRunner.RunAsync(
-                BuildSingleCommitCommand(msgFile),
+                BuildSingleCommitCommand(element, msgFile),
                 manager.WorkingDir,
                 false,
                 token);
@@ -633,7 +934,7 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
             if (result != null && result.Contains("Committed revision"))
             {
-                SVNLogBridge.LogLine($"<color={SVNColors.Success}>Committed:</color> {_element.Name}");
+                SVNLogBridge.LogLine($"<color={SVNColors.Success}>Committed:</color> {element.Name}");
 
                 SVNStatus.ClearLockCache();
                 manager.DiskChangesDetected = true;
@@ -658,10 +959,12 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         }
     }
 
-    private string BuildSingleCommitCommand(string msgFilePath)
+    private static string BuildSingleCommitCommand(SvnTreeElement element, string msgFilePath)
     {
-        string escapedPath = _element.FullPath.Replace("\"", "\\\"");
-        return $"commit -F \"{msgFilePath}\" \"{escapedPath}\"";
+        string escapedPath = (element?.FullPath ?? string.Empty).Replace("\"", "\\\"");
+        // FIX: "--" chroni sciezke zaczynajaca sie od "-" przed
+        // potraktowaniem jej jako opcji svn.
+        return $"commit -F \"{msgFilePath}\" -- \"{escapedPath}\"";
     }
 
     private async Task OnLockClickAsync()
@@ -669,23 +972,30 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         var cts = _destroyCts;
         if (cts == null || cts.IsCancellationRequested) return;
 
+        var element = _element;
         var lockModule = SVNManager.Instance?.GetModule<SVNLock>();
-        if (lockModule == null) return;
+        if (lockModule == null || element == null) return;
+
+        // FIX: podwojny klik nie moze zrobic lock+unlock.
+        if (Interlocked.Exchange(ref _lockBusy, 1) == 1) return;
 
         if (lockBtnText != null)
-        {
             lockBtnText.text = "…";
+        if (lockBtn != null)
             lockBtn.interactable = false;
-        }
 
         try
         {
-            await lockModule.ToggleLockSingleItem(_element);
+            await lockModule.ToggleLockSingleItem(element);
         }
         catch (OperationCanceledException) { }
         finally
         {
-            if (this != null)
+            Interlocked.Exchange(ref _lockBusy, 0);
+
+            // FIX: jak wiersz zostal w miedzyczasie przepiety na inny
+            // element (pooling), nie ruszamy jego przycisku.
+            if (this != null && ReferenceEquals(_element, element))
             {
                 if (lockBtn != null)
                     lockBtn.interactable = true;
@@ -696,16 +1006,29 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
     private void OnFullRowClick()
     {
+        if (_element == null || string.IsNullOrEmpty(_element.FullPath)) return;
+
+        string path = _element.FullPath;
         float elapsed = Time.time - _lastClickTime;
         var diffModule = SVNManager.Instance?.GetModule<SVNDiff>();
         if (diffModule == null) return;
 
-        if (elapsed <= DoubleClickThreshold)
-            SafeFireAndForget(() => diffModule.ShowDiff(_element.FullPath));
+        // FIX: double click tylko na tej samej sciezce i tylko raz.
+        // Wczesniej trzeci klik tez lapal sie jako double, a po
+        // poolingu klik innego pliku mogl otworzyc external diff.
+        if (elapsed <= DoubleClickThreshold &&
+            string.Equals(_lastClickPath, path, StringComparison.OrdinalIgnoreCase))
+        {
+            _lastClickTime = -10f;
+            _lastClickPath = null;
+            SafeFireAndForget(() => diffModule.ShowDiff(path));
+        }
         else
-            SafeFireAndForget(() => diffModule.ShowPreviewInUnity(_element.FullPath));
-
-        _lastClickTime = Time.time;
+        {
+            _lastClickTime = Time.time;
+            _lastClickPath = path;
+            SafeFireAndForget(() => diffModule.ShowPreviewInUnity(path));
+        }
     }
 
     private void OnFoldClick()
@@ -716,27 +1039,39 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
 
     private void BindHover(Button btn, string tooltipText)
     {
-        if (btn == null || !_hoverHandlersCache.TryGetValue(btn, out var handler)) return;
-        handler.TooltipText = tooltipText;
+        if (btn == null) return;
+
+        if (_hoverHandlersCache != null
+            && _hoverHandlersCache.TryGetValue(btn, out var handler)
+            && handler != null)
+        {
+            handler.TooltipText = tooltipText;
+            return;
+        }
+
+        BindHoverStatic(btn, tooltipText);
     }
 
     private static void BindHoverStatic(Button btn, string tooltipText)
     {
         if (btn == null) return;
         var handler = btn.GetComponent<SVNHoverHandler>();
-        if (handler != null)
-            handler.TooltipText = tooltipText;
+        if (handler == null)
+            handler = btn.gameObject.AddComponent<SVNHoverHandler>();
+        handler.TooltipText = tooltipText;
     }
 
     private void ApplyRowBackground()
     {
-        if (_rowBackground != null)
-            _rowBackground.color = SVNColors.GetRowBackgroundColor(_element.Status);
+        if (_rowBackground == null) return;
+        _rowBackground.color = _element == null
+            ? Color.white
+            : SVNColors.GetRowBackgroundColor(_element.Status);
     }
 
     public void ApplyFilter(string filterText)
     {
-        if (_layoutElement == null) return;
+        if (_layoutElement == null || _element == null) return;
 
         if (string.IsNullOrWhiteSpace(filterText))
         {
@@ -748,13 +1083,21 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         }
 
         string f = filterText.Trim();
+
+        // FIX: Name / FullPath / Status moga byc null (np. wiersz
+        // jeszcze bez statusu). Wczesniej filtr wywalal sie na
+        // NullReferenceException i cala lista przestawala sie filtrowac.
         bool matches =
-            _element.Name.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0 ||
-            _element.FullPath.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0 ||
-            _element.Status.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0;
+            (_element.Name ?? string.Empty).IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0 ||
+            (_element.FullPath ?? string.Empty).IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0 ||
+            (_element.Status ?? string.Empty).IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0;
 
         if (matches)
         {
+            // FIX: wiersz ukryty wczesniej przez SetActive(false)
+            // (brak CanvasGroup) musi wrocic, inaczej pasujacy
+            // element zostawal niewidoczny.
+            if (!gameObject.activeSelf) gameObject.SetActive(true);
             _layoutElement.ignoreLayout = false;
             if (_canvasGroup != null) { _canvasGroup.alpha = 1f; _canvasGroup.blocksRaycasts = true; }
         }
@@ -791,5 +1134,9 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         fullRowButton?.onClick.RemoveListener(_onFoldClickDelegate);
         commitBtn?.onClick.RemoveListener(_onCommitClickDelegate);
         lockBtn?.onClick.RemoveListener(_onLockClickDelegate);
+        addBtn?.onClick.RemoveAllListeners();
+        revertBtn?.onClick.RemoveAllListeners();
+        explorerBtn?.onClick.RemoveAllListeners();
+        resolveBtn?.onClick.RemoveAllListeners();
     }
 }

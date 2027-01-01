@@ -31,6 +31,8 @@ namespace SVN.Core
         public string tagsPath = "tags";
         public string wcAnchorLocalPath = string.Empty;
         public string mergeSourcePath = string.Empty;
+        public string additionalBranchPatterns = "";
+        public string additionalTagPatterns = "";
 
         [SerializeField]
         private string lastOpenedString = string.Empty;
