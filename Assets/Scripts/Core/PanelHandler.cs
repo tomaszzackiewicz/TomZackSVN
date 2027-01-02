@@ -1,10 +1,13 @@
 using System;
-using System.Collections;
 using UnityEngine;
 using UnityEngine.UI;
 
 namespace SVN.Core
 {
+    // FIX: Awake ma wykonac sie przed Awake/OnEnable paneli,
+    // zeby zamkniecie paneli w Awake zapobieglo ich inicjalizacji
+    // na starcie, nawet jesli ktos wlaczy je w hierarchii sceny.
+    [DefaultExecutionOrder(-1000)]
     public class PanelHandler : MonoBehaviour
     {
         [SerializeField] private GameObject helpPanel = null;
@@ -29,7 +32,6 @@ namespace SVN.Core
 
         private SVNUI svnUI;
         private SVNManager svnManager;
-        private Coroutine _prepareRevGraphCoroutine;
         private bool _isDestroyed;
 
         private SVNUI GetUi() => svnUI != null ? svnUI : (svnUI = SVNUI.Instance);
@@ -40,22 +42,19 @@ namespace SVN.Core
             _isDestroyed = false;
             svnUI = SVNUI.Instance;
             svnManager = SVNManager.Instance;
+
+            // FIX: bylo w Start, czyli po Awake/OnEnable wszystkich
+            // paneli aktywnych w scenie. Teraz panele zamykaja sie
+            // zanim ich komponenty zdaza sie zainicjalizowac.
+            // SVNUI/SVNManager moga jeszcze nie istniec, dlatego
+            // metody Close musza dzialac na samych referencjach
+            // serializowanych i getterach z null-checkiem.
+            ResetAllPanels();
         }
 
         private void OnEnable()
         {
             _isDestroyed = false;
-        }
-
-        private void OnDisable()
-        {
-            StopPrepareRevGraphCoroutine();
-        }
-
-        private void OnDestroy()
-        {
-            _isDestroyed = true;
-            StopPrepareRevGraphCoroutine();
         }
 
         private void Start()
@@ -66,50 +65,15 @@ namespace SVN.Core
             svnUI = SVNUI.Instance;
             svnManager = SVNManager.Instance;
 
-            ResetAllPanels();
-
-            if (isActiveAndEnabled && revGraphPanel != null)
-            {
-                StopPrepareRevGraphCoroutine();
-                _prepareRevGraphCoroutine = StartCoroutine(PrepareRevGraphOnStart());
-            }
+            // FIX: usuniety PrepareRevGraphOnStart. Wlaczal panel
+            // grafu po dwoch klatkach i wymuszal layout wszystkich
+            // canvasow tylko po to, zeby zaraz go wylaczyc.
+            // Button_OpenRevGraph przebudowuje layout przy otwarciu.
         }
 
-        private void StopPrepareRevGraphCoroutine()
+        private void OnDestroy()
         {
-            if (_prepareRevGraphCoroutine == null)
-                return;
-
-            try { StopCoroutine(_prepareRevGraphCoroutine); }
-            catch { }
-            finally { _prepareRevGraphCoroutine = null; }
-        }
-
-        private IEnumerator PrepareRevGraphOnStart()
-        {
-            yield return null;
-            if (_isDestroyed || SVNLogBridge.IsShuttingDown || revGraphPanel == null)
-            {
-                _prepareRevGraphCoroutine = null;
-                yield break;
-            }
-
-            yield return null;
-            if (_isDestroyed || SVNLogBridge.IsShuttingDown || revGraphPanel == null)
-            {
-                _prepareRevGraphCoroutine = null;
-                yield break;
-            }
-
-            bool wasActive = revGraphPanel.activeSelf;
-            SetPanelActive(revGraphPanel, true);
-
-            ForceRebuildLayout(revGraphPanel);
-
-            if (!_isDestroyed && !SVNLogBridge.IsShuttingDown && revGraphPanel != null)
-                SetPanelActive(revGraphPanel, wasActive);
-
-            _prepareRevGraphCoroutine = null;
+            _isDestroyed = true;
         }
 
         private void ResetAllPanels()
@@ -146,7 +110,8 @@ namespace SVN.Core
             if (panel == null)
                 return;
 
-            Canvas.ForceUpdateCanvases();
+            // FIX: bez Canvas.ForceUpdateCanvases(), ktore wymuszalo
+            // layout kazdego canvasa w scenie. Wystarczy sam panel.
             RectTransform rt = panel.GetComponent<RectTransform>();
             if (rt != null)
                 LayoutRebuilder.ForceRebuildLayoutImmediate(rt);
@@ -287,9 +252,12 @@ namespace SVN.Core
         {
             SetPanelActive(commitPanel, false);
 
-            // Zwykłe czyszczenie .text na wątku głównym bez kolejkowania przez Task/dispatcher.
+            // FIX: czyscimy tylko, gdy jest co czyscic. Wczesniej
+            // kazde otwarcie dowolnego panelu przypisywalo pusty
+            // tekst do TMP i brudzilo layout.
             SVNUI ui = GetUi();
-            if (ui != null && ui.CommitConsoleContent != null)
+            if (ui != null && ui.CommitConsoleContent != null &&
+                ui.CommitConsoleContent.text.Length > 0)
                 ui.CommitConsoleContent.text = string.Empty;
         }
 

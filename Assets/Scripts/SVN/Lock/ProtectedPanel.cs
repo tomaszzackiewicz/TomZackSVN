@@ -44,6 +44,25 @@ public class ProtectedPanel : MonoBehaviour
     private int _repoRefreshGeneration;
     private int _rowActionInFlight;
     private int _destroyed;
+    private int _rebuildGeneration;
+
+    // FIX: refresh w locie nie jest anulowany przez kolejny event.
+    // Kolejne prosby lacza sie w jeden pending refresh po zakonczeniu biezacego.
+    private readonly object _refreshStateLock = new object();
+    private bool _refreshInFlight;
+    private bool _refreshPending;
+    private bool _pendingForceRebuild;
+    private bool _pendingEnsureFreshLockCache;
+
+    // FIX: debounce eventow repozytorium (z maksymalnym czasem oczekiwania).
+    private readonly object _scheduleLock = new object();
+    private DateTime _repoRefreshPendingSinceUtc = DateTime.MinValue;
+    private const int RepoRefreshDebounceMs = 350;
+    private const int RepoRefreshMaxWaitMs = 2000;
+
+    // FIX: wiersze budowane partiami, z budzetem czasu na klatke.
+    private const int RowsPerChunk = 16;
+    private const float RebuildFrameBudgetSeconds = 0.004f;
     private string _displayedRoot;
     private int _snapshotCount;
 
@@ -167,7 +186,7 @@ public class ProtectedPanel : MonoBehaviour
             UpdateMetaLabels();
         }
 
-        _ = RefreshProtectedAsync(ensureFreshLockCache: true);
+        _ = RefreshProtectedAsync(ensureFreshLockCache: cachedSnapshot == null);
     }
 
     private void OnDisable()
@@ -178,6 +197,9 @@ public class ProtectedPanel : MonoBehaviour
             refreshButton.onClick.RemoveListener(Button_Refresh);
 
         CancelRefresh();
+        Interlocked.Increment(ref _rebuildGeneration);
+        Interlocked.Increment(ref _repoRefreshGeneration);
+        lock (_scheduleLock) _repoRefreshPendingSinceUtc = DateTime.MinValue;
     }
 
     private void OnDestroy()
@@ -248,10 +270,37 @@ public class ProtectedPanel : MonoBehaviour
     private void ScheduleRefreshCoalesced()
     {
         int gen = Interlocked.Increment(ref _repoRefreshGeneration);
+
+        int delayMs;
+        lock (_scheduleLock)
+        {
+            DateTime now = DateTime.UtcNow;
+            if (_repoRefreshPendingSinceUtc == DateTime.MinValue)
+                _repoRefreshPendingSinceUtc = now;
+
+            double waitedMs = (now - _repoRefreshPendingSinceUtc).TotalMilliseconds;
+            delayMs = waitedMs >= RepoRefreshMaxWaitMs ? 0 : RepoRefreshDebounceMs;
+            if (delayMs == 0)
+                _repoRefreshPendingSinceUtc = DateTime.MinValue;
+        }
+
+        _ = DebouncedRefreshAsync(gen, delayMs);
+    }
+
+    private async Task DebouncedRefreshAsync(int gen, int delayMs)
+    {
+        if (delayMs > 0)
+        {
+            try { await Task.Delay(delayMs).ConfigureAwait(false); }
+            catch { return; }
+        }
+
         EnqueueOnMainThread(() =>
         {
             if (gen != Volatile.Read(ref _repoRefreshGeneration)) return;
             if (!IsAlive() || !isActiveAndEnabled) return;
+
+            lock (_scheduleLock) _repoRefreshPendingSinceUtc = DateTime.MinValue;
             EnsureManagerSubscription();
             _ = RefreshProtectedAsync();
         });
@@ -262,6 +311,8 @@ public class ProtectedPanel : MonoBehaviour
     public void Button_Refresh()
     {
         if (_isDuplicate) return;
+        Interlocked.Increment(ref _repoRefreshGeneration);
+        lock (_scheduleLock) _repoRefreshPendingSinceUtc = DateTime.MinValue;
         EnsureManagerSubscription();
         _ = RefreshProtectedAsync(forceRebuild: true, ensureFreshLockCache: true);
     }
@@ -279,6 +330,52 @@ public class ProtectedPanel : MonoBehaviour
     }
 
     private async Task RefreshProtectedAsync(bool forceRebuild = false, bool ensureFreshLockCache = false)
+    {
+        lock (_refreshStateLock)
+        {
+            if (_refreshInFlight)
+            {
+                _refreshPending = true;
+                _pendingForceRebuild |= forceRebuild;
+                _pendingEnsureFreshLockCache |= ensureFreshLockCache;
+                return;
+            }
+            _refreshInFlight = true;
+        }
+
+        bool currentForceRebuild = forceRebuild;
+        bool currentEnsureFresh = ensureFreshLockCache;
+
+        while (true)
+        {
+            try
+            {
+                await RefreshProtectedCoreAsync(currentForceRebuild, currentEnsureFresh)
+                    .ConfigureAwait(true);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[ProtectedPanel] Refresh wrapper failed: {ex.Message}");
+            }
+
+            lock (_refreshStateLock)
+            {
+                if (!_refreshPending)
+                {
+                    _refreshInFlight = false;
+                    return;
+                }
+
+                currentForceRebuild = _pendingForceRebuild;
+                currentEnsureFresh = _pendingEnsureFreshLockCache;
+                _refreshPending = false;
+                _pendingForceRebuild = false;
+                _pendingEnsureFreshLockCache = false;
+            }
+        }
+    }
+
+    private async Task RefreshProtectedCoreAsync(bool forceRebuild = false, bool ensureFreshLockCache = false)
     {
         if (!IsAlive() || !isActiveAndEnabled || _isDuplicate) return;
 
@@ -328,7 +425,9 @@ public class ProtectedPanel : MonoBehaviour
                 {
                     try
                     {
-                        await RefreshLockCacheWithTimeoutAsync(lockModule, TimeSpan.FromSeconds(30), token)
+                        // Bez timeoutu: czekamy do konca albo do anulowania
+                        // (zmiana projektu / zamkniecie panelu).
+                        await lockModule.RefreshLockCacheAsync(true, token)
                             .ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) { throw; }
@@ -339,7 +438,7 @@ public class ProtectedPanel : MonoBehaviour
             }
 
             List<SVNFileProtection.ProtectionInfo> snapshot =
-                await FetchSnapshotWithTimeoutAsync(protection, TimeSpan.FromSeconds(60), token)
+                await protection.GetProtectionSnapshotAsync(token)
                     .ConfigureAwait(false);
 
             token.ThrowIfCancellationRequested();
@@ -401,23 +500,6 @@ public class ProtectedPanel : MonoBehaviour
         {
             // cancelled
         }
-        catch (TimeoutException)
-        {
-            EnqueueOnMainThread(() =>
-            {
-                if (!IsAlive() || !isActiveAndEnabled) return;
-                if (myRefreshGeneration != Volatile.Read(ref _refreshGeneration)) return;
-                if (myGeneration != Volatile.Read(ref _projectGeneration)) return;
-
-                if (_rowObjects.Count == 0)
-                    ShowPlaceholder("Refresh timed out — click Refresh to retry.", isError: true);
-                else
-                {
-                    HidePlaceholder();
-                    UpdateMetaLabels("refresh timed out — showing cache");
-                }
-            });
-        }
         catch (Exception ex)
         {
             Debug.LogWarning($"[ProtectedPanel] Refresh failed: {ex.Message}");
@@ -449,6 +531,12 @@ public class ProtectedPanel : MonoBehaviour
 
     private void CancelRefresh()
     {
+        lock (_refreshStateLock)
+        {
+            _refreshPending = false;
+            _pendingForceRebuild = false;
+            _pendingEnsureFreshLockCache = false;
+        }
         Interlocked.Increment(ref _refreshGeneration);
         SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _refreshCts, null));
     }
@@ -459,117 +547,159 @@ public class ProtectedPanel : MonoBehaviour
         try { cts.Dispose(); } catch { }
     }
 
-    private static async Task RefreshLockCacheWithTimeoutAsync(
-        SVNLock lockModule, TimeSpan timeout, CancellationToken outerToken)
-    {
-        using var timeoutCts = new CancellationTokenSource(timeout);
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(outerToken, timeoutCts.Token);
-        try
-        {
-            await lockModule.RefreshLockCacheAsync(true, linkedCts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !outerToken.IsCancellationRequested)
-        {
-            // snapshot pokaze starszy stan lockow, meta i tak sie odswiezy
-        }
-    }
-
-    private static async Task<List<SVNFileProtection.ProtectionInfo>> FetchSnapshotWithTimeoutAsync(
-        SVNFileProtection protection,
-        TimeSpan timeout,
-        CancellationToken outerToken)
-    {
-        using var timeoutCts = new CancellationTokenSource(timeout);
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(outerToken, timeoutCts.Token);
-
-        try
-        {
-            return await protection.GetProtectionSnapshotAsync(linkedCts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !outerToken.IsCancellationRequested)
-        {
-            throw new TimeoutException();
-        }
-    }
-
     // ================= BUILD =================
 
     private void RebuildRows(List<SVNFileProtection.ProtectionInfo> snapshot)
     {
-        snapshot = snapshot ?? new List<SVNFileProtection.ProtectionInfo>();
-        _snapshotCount = snapshot.Count;
-        _displayedRoot = CurrentNormalizedRoot;
+        int gen = Interlocked.Increment(ref _rebuildGeneration);
+        _ = RebuildRowsAsync(snapshot, gen);
+    }
 
-        if (rowsContainer == null || rowPrefab == null)
-        {
-            Debug.LogError("[ProtectedPanel] rowsContainer / rowPrefab NOT ASSIGNED. Assign in Inspector.");
-            ShowPlaceholder("Row prefab/container not assigned.", isError: true);
-            return;
-        }
-
-        int built = 0;
-        bool containerWasActive = rowsContainer.gameObject.activeSelf;
-        if (containerWasActive) rowsContainer.gameObject.SetActive(false);
-
+    // FIX: wiersze budowane partiami (RowsPerChunk + budzet czasu na klatke),
+    // zamiast Instantiate/SetActive/Setup dla wszystkich w jednej klatce.
+    // Nowszy RebuildRows albo ClearRows uniewaznia biezace budowanie przez gen.
+    private async Task RebuildRowsAsync(
+        List<SVNFileProtection.ProtectionInfo> snapshot, int gen)
+    {
         try
         {
-            for (int i = 0; i < snapshot.Count; i++)
+            var items = new List<SVNFileProtection.ProtectionInfo>();
+            if (snapshot != null)
             {
-                var info = snapshot[i];
-                if (info == null) continue;
-
-                GameObject rowObject = i < _rowObjects.Count ? _rowObjects[i] : null;
-                if (rowObject == null)
-                {
-                    try { rowObject = Instantiate(rowPrefab, rowsContainer); }
-                    catch (Exception ex) { Debug.LogError($"[ProtectedPanel] Instantiate: {ex.Message}"); continue; }
-                    if (rowObject == null) continue;
-
-                    if (i < _rowObjects.Count)
-                    {
-                        _rowObjects[i] = rowObject;
-                        _rowControllers[i] = null;
-                    }
-                    else
-                    {
-                        _rowObjects.Add(rowObject);
-                        _rowControllers.Add(null);
-                    }
-                }
-
-                if (!rowObject.activeSelf)
-                    rowObject.SetActive(true);
-                rowObject.transform.SetSiblingIndex(i);
-
-                try
-                {
-                    SetupRow(rowObject, info, i);
-                    built++;
-                }
-                catch (Exception ex)
-                {
-                    Debug.LogError($"[ProtectedPanel] SetupRow failed: {ex.Message}");
-                }
+                foreach (var info in snapshot)
+                    if (info != null) items.Add(info);
             }
 
-            for (int i = _rowObjects.Count - 1; i >= snapshot.Count; i--)
+            _snapshotCount = items.Count;
+            _displayedRoot = CurrentNormalizedRoot;
+
+            if (rowsContainer == null || rowPrefab == null)
+            {
+                Debug.LogError("[ProtectedPanel] rowsContainer / rowPrefab NOT ASSIGNED. Assign in Inspector.");
+                ShowPlaceholder("Row prefab/container not assigned.", isError: true);
+                return;
+            }
+
+            // Nadmiarowe wiersze chowamy od razu, niszczymy partiami na koncu.
+            var excessToDestroy = new List<GameObject>();
+            for (int i = _rowObjects.Count - 1; i >= items.Count; i--)
             {
                 var go = _rowObjects[i];
                 _rowObjects.RemoveAt(i);
                 _rowControllers.RemoveAt(i);
                 if (go == null) continue;
-                go.SetActive(false);
-                if (Application.isPlaying) Destroy(go);
-                else DestroyImmediate(go);
+                if (go.activeSelf) go.SetActive(false);
+                excessToDestroy.Add(go);
             }
-        }
-        finally
-        {
-            if (containerWasActive && rowsContainer != null)
-                rowsContainer.gameObject.SetActive(true);
-        }
 
-        if (built > 0) HidePlaceholder();
+            int built = 0;
+            int builtInChunk = 0;
+            float chunkStartTime = Time.realtimeSinceStartup;
+
+            // Kontener wylaczamy tylko przy malej liczbie wierszy (jedna partia).
+            // Przy duzej liscie wiersze maja sie pojawiac stopniowo.
+            bool containerWasActive = rowsContainer.gameObject.activeSelf;
+            bool deactivateContainer = containerWasActive && items.Count <= RowsPerChunk;
+            if (deactivateContainer) rowsContainer.gameObject.SetActive(false);
+
+            bool completed = false;
+            try
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    if (gen != Volatile.Read(ref _rebuildGeneration) ||
+                        !IsAlive() || !isActiveAndEnabled)
+                        break;
+
+                    var info = items[i];
+
+                    GameObject rowObject = i < _rowObjects.Count ? _rowObjects[i] : null;
+                    if (rowObject == null)
+                    {
+                        try { rowObject = Instantiate(rowPrefab, rowsContainer); }
+                        catch (Exception ex)
+                        {
+                            Debug.LogError($"[ProtectedPanel] Instantiate: {ex.Message}");
+                            continue;
+                        }
+                        if (rowObject == null) continue;
+
+                        if (i < _rowObjects.Count)
+                        {
+                            _rowObjects[i] = rowObject;
+                            _rowControllers[i] = null;
+                        }
+                        else
+                        {
+                            _rowObjects.Add(rowObject);
+                            _rowControllers.Add(null);
+                        }
+                    }
+
+                    if (!rowObject.activeSelf)
+                        rowObject.SetActive(true);
+                    if (rowObject.transform.GetSiblingIndex() != i)
+                        rowObject.transform.SetSiblingIndex(i);
+
+                    try
+                    {
+                        SetupRow(rowObject, info, i);
+                        built++;
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogError($"[ProtectedPanel] SetupRow failed: {ex.Message}");
+                    }
+
+                    builtInChunk++;
+                    bool chunkFull = builtInChunk >= RowsPerChunk;
+                    bool budgetExceeded =
+                        Time.realtimeSinceStartup - chunkStartTime > RebuildFrameBudgetSeconds;
+
+                    if ((chunkFull || budgetExceeded) && i + 1 < items.Count)
+                    {
+                        if (built > 0) HidePlaceholder();
+                        await Task.Yield();
+                        builtInChunk = 0;
+                        chunkStartTime = Time.realtimeSinceStartup;
+                    }
+                }
+
+                completed = gen == Volatile.Read(ref _rebuildGeneration);
+
+                // Nadmiar niszczymy zawsze, takze po przerwaniu budowania,
+                // bo te obiekty nie sa juz na liscie _rowObjects.
+                int destroyedInChunk = 0;
+                foreach (var go in excessToDestroy)
+                {
+                    if (!IsAlive()) break;
+                    if (go == null) continue;
+                    if (Application.isPlaying) Destroy(go);
+                    else DestroyImmediate(go);
+
+                    destroyedInChunk++;
+                    if (destroyedInChunk >= RowsPerChunk)
+                    {
+                        await Task.Yield();
+                        destroyedInChunk = 0;
+                    }
+                }
+            }
+            finally
+            {
+                // Zawsze wlaczamy kontener z powrotem, takze gdy budowanie
+                // zostalo zastapione nowszym albo przerwane przez ClearRows.
+                if (deactivateContainer && rowsContainer != null)
+                    rowsContainer.gameObject.SetActive(true);
+            }
+
+            if (built > 0 && completed)
+                HidePlaceholder();
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning($"[ProtectedPanel] RebuildRows failed: {ex.Message}");
+        }
     }
 
     private void SetupRow(GameObject rowObject, SVNFileProtection.ProtectionInfo info, int index)
@@ -624,18 +754,38 @@ public class ProtectedPanel : MonoBehaviour
 
     private void ClearRows()
     {
-        for (int i = 0; i < _rowObjects.Count; i++)
-        {
-            var go = _rowObjects[i];
-            if (go == null) continue;
-            if (go.activeSelf) go.SetActive(false);
-            if (Application.isPlaying) Destroy(go);
-            else DestroyImmediate(go);
-        }
+        Interlocked.Increment(ref _rebuildGeneration);
+        var toDestroy = new List<GameObject>(_rowObjects);
         _rowObjects.Clear();
         _rowControllers.Clear();
         _snapshotCount = 0;
         _displayedRoot = null;
+
+        foreach (var go in toDestroy)
+            if (go != null && go.activeSelf) go.SetActive(false);
+
+        // FIX: Destroy wszystkich wierszy w jednej akcji potrafil
+        // przekroczyc budzet klatki przy dluzszej liscie.
+        _ = DestroyRowsChunkedAsync(toDestroy);
+    }
+
+    private async Task DestroyRowsChunkedAsync(List<GameObject> rows)
+    {
+        int destroyedInChunk = 0;
+        foreach (var go in rows)
+        {
+            if (Volatile.Read(ref _destroyed) == 1) return;
+            if (go == null) continue;
+            if (Application.isPlaying) Destroy(go);
+            else DestroyImmediate(go);
+
+            destroyedInChunk++;
+            if (destroyedInChunk >= RowsPerChunk)
+            {
+                await Task.Yield();
+                destroyedInChunk = 0;
+            }
+        }
     }
 
     // ================= HANDLERY WIERSZY =================
@@ -970,12 +1120,9 @@ public class ProtectedPanel : MonoBehaviour
     private void EnqueueOnMainThread(Action action)
     {
         if (action == null || !IsAlive()) return;
-        if (UnityMainThreadDispatcher.IsMainThread)
-        {
-            try { action(); }
-            catch (Exception ex) { Debug.LogWarning($"[ProtectedPanel] Main-thread action: {ex.Message}"); }
-            return;
-        }
+
+        // FIX: bez synchronicznego wykonania na main threadzie,
+        // akcja ma isc przez budzet dispatchera jak kazda inna.
         UnityMainThreadDispatcher.Enqueue(() =>
         {
             if (!IsAlive()) return;

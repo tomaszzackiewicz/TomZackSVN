@@ -24,12 +24,15 @@ namespace SVN.Core
         private static bool _processingState = false;
         private static readonly object _processingLock = new();
         private static readonly SemaphoreSlim _infoFetchLock = new SemaphoreSlim(1, 1);
+        private static CancellationTokenSource _warmUpCts;
 
         private static readonly Dictionary<string, (string output, DateTime time)> _infoCache = new();
         private static readonly TimeSpan InfoCacheDuration = TimeSpan.FromSeconds(2);
         private static readonly object _infoCacheLock = new();
+        private static int _warmUpStarted;
 
-        public static string SshOptions { get; set; } = "-o ServerAliveInterval=15 -o ServerAliveCountMax=10 -o IPQoS=throughput -o ConnectionAttempts=3";
+        //public static string SshOptions { get; set; } = "-o ServerAliveInterval=15 -o ServerAliveCountMax=10 -o IPQoS=throughput -o ConnectionAttempts=3";
+        public static string SshOptions { get; set; } = "-o ServerAliveInterval=15 -o ServerAliveCountMax=10";
 
         public static string KeyPath
         {
@@ -95,7 +98,26 @@ namespace SVN.Core
 
         private static string BuildSshEnvironmentString(string keyPath)
         {
-            const string baseCmd = "ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o LogLevel=QUIET";
+            const string baseCmd =
+                "ssh -o IdentitiesOnly=yes" +
+                " -o StrictHostKeyChecking=accept-new" +
+                " -o BatchMode=yes" +
+                " -o LogLevel=QUIET" +
+                " -o PreferredAuthentications=publickey" +
+                " -o PubkeyAuthentication=yes" +
+                " -o PasswordAuthentication=no" +
+                " -o ChallengeResponseAuthentication=no" +
+                " -o HostbasedAuthentication=no" +
+                " -o GSSAPIAuthentication=no" +
+                " -o CanonicalizeHostname=no" +
+                " -o UpdateHostKeys=no" +
+                " -o ClearAllForwardings=yes" +
+                " -o ForwardAgent=no" +
+                " -o RequestTTY=no" +
+                " -o AddressFamily=inet" +
+                " -o ConnectTimeout=10" +
+                " -o ConnectionAttempts=1" +
+                " -o IPQoS=none";
             var sb = new StringBuilder(baseCmd);
 
             if (!string.IsNullOrWhiteSpace(keyPath))
@@ -123,6 +145,80 @@ namespace SVN.Core
             }
 
             return sb.ToString();
+        }
+
+        public static void WarmUpProcessInBackground()
+        {
+            if (Interlocked.Exchange(ref _warmUpStarted, 1) == 1)
+                return;
+            if (SVNLogBridge.IsShuttingDown)
+                return;
+
+            // FIX: KeyPath czytamy na watku wywolujacym (Awake, main thread).
+            // Getter przy pustym _keyPath czyta SVNPrefs, a z watku puli
+            // czeka na dispatcher, co kosztowalo 100 ms w LoadProjectCore
+            // i wydluzalo warmup. Tu prefsy ida bezposrednio.
+            try { _ = KeyPath; } catch { }
+
+            var cts = new CancellationTokenSource();
+            _warmUpCts = cts;
+
+            _ = Task.Run(async () =>
+            {
+                var watch = Stopwatch.StartNew();
+                try
+                {
+                    var statusArgs = SplitArguments("status --ignore-externals");
+                    _ = BuildSafeArguments(statusArgs);
+                    _ = IsWriteCommand(statusArgs);
+                    _ = BuildSshEnvironmentString(_keyPath);
+
+                    cts.Token.ThrowIfCancellationRequested();
+
+                    await _svnLock.EnterReadAsync(cts.Token).ConfigureAwait(false);
+                    _svnLock.ExitRead();
+
+                    cts.Token.ThrowIfCancellationRequested();
+
+                    // FIX: token zamiast CancellationToken.None. Pierwsza
+                    // prawdziwa operacja kasuje warmup i zabija ten proces,
+                    // zeby status nie konkurowal z svn --version o CPU
+                    // i zimny start binarek.
+                    await ExecuteRawProcessAsync(
+                        new List<string> { "--version", "--quiet" },
+                        Path.GetTempPath(),
+                        null,
+                        null,
+                        cts.Token).ConfigureAwait(false);
+
+                    Interlocked.CompareExchange(ref _warmUpCts, null, cts);
+
+                    if (!SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogWarning(
+                            $"[PERF] SvnRunner warmup total={watch.ElapsedMilliseconds} ms");
+                }
+                catch (OperationCanceledException)
+                {
+                    if (!SVNLogBridge.IsShuttingDown)
+                        SVNLogBridge.LogWarning(
+                            $"[PERF] SvnRunner warmup cancelled by real op total={watch.ElapsedMilliseconds} ms");
+                }
+                catch
+                {
+                    // Rozgrzewka jest opcjonalna, blad nie moze niczego wywalic.
+                }
+            });
+        }
+
+        private static void CancelWarmUpProcess()
+        {
+            var cts = Interlocked.Exchange(ref _warmUpCts, null);
+            if (cts == null)
+                return;
+
+            // Bez Dispose: ExecuteRawProcessAsync moze jeszcze rejestrowac
+            // sie na tokenie, a cts i tak zbierze GC po zakonczeniu warmupu.
+            try { cts.Cancel(); } catch { }
         }
 
         private static void InvokeProcessingStateChanged(bool state)
@@ -367,6 +463,9 @@ namespace SVN.Core
         private static async Task<(string output, string error, int exitCode)> ExecuteSvnProcessAsync(
     List<string> argList, string workingDir, bool retryOnLock, Action<string> stdoutCb, Action<string> stderrCb, bool throwOnError, string logPrefix, CancellationToken token)
         {
+            // FIX: prawdziwa operacja ma pierwszenstwo przed rozgrzewka.
+            CancelWarmUpProcess();
+
             string safeArgs = BuildSafeArguments(argList);
             if (!SVNLogBridge.IsShuttingDown)
                 SVNLogBridge.LogToOutput($"[SVN QUEUE]{(!string.IsNullOrEmpty(logPrefix) ? " " + logPrefix : "")} Waiting: svn {safeArgs}");
@@ -1540,8 +1639,11 @@ namespace SVN.Core
         }
 
         public static async Task<(int exitCode, string error)> RunToFileAsync(
-            IEnumerable<string> args, string workingDir, string destFilePath, CancellationToken token = default)
+    IEnumerable<string> args, string workingDir, string destFilePath, CancellationToken token = default)
         {
+            // FIX: prawdziwa operacja ma pierwszenstwo przed rozgrzewka.
+            CancelWarmUpProcess();
+
             if (string.IsNullOrWhiteSpace(destFilePath))
                 throw new ArgumentException("Destination file path cannot be null or empty.", nameof(destFilePath));
 
@@ -1784,6 +1886,10 @@ namespace SVN.Core
         public static void ResetStaticState()
         {
             Interlocked.Exchange(ref _shutdownNowDone, 0);
+            Interlocked.Exchange(ref _warmUpStarted, 0);
+
+            try { _warmUpCts?.Cancel(); } catch { }
+            _warmUpCts = null;
 
             lock (_infoCacheLock)
             {

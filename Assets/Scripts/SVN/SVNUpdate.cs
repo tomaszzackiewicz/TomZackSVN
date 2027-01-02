@@ -29,6 +29,11 @@ namespace SVN.Core
         private Task _runningTask;
         private Guid _sessionId = Guid.Empty;
         private int _disposed;
+        private long _probeCacheHead;
+        private long _probeCacheLocal;
+        private string _probeCacheTargetPath;
+        private DateTime _probeCacheUtc = DateTime.MinValue;
+        private const double ProbeCacheSeconds = 30.0;
 
         // ===================================================================
         //  Konfiguracja — pasek postępu
@@ -256,10 +261,6 @@ namespace SVN.Core
             catch (ObjectDisposedException) { }
         }
 
-        // ===================================================================
-        //  Core update (retry loop + sync + report)
-        // ===================================================================
-
         private async Task ExecuteUpdateCoreAsync(string targetPath, string targetRevision, Guid session)
         {
             if (Volatile.Read(ref _disposed) == 1 || SVNLogBridge.IsShuttingDown) return;
@@ -284,8 +285,17 @@ namespace SVN.Core
 
             SVNBar svnBar = null;
             var stopwatch = Stopwatch.StartNew();
+            var wall = Stopwatch.StartNew();
+            var phase = Stopwatch.StartNew();
+            void LogPhase(string name)
+            {
+                SVNLogBridge.LogWarning($"[PERF] Update phase {name}={phase.ElapsedMilliseconds} ms");
+                phase.Restart();
+            }
+
             var oldSnapshot = manager.CurrentSnapshot;
             string oldRevision = oldSnapshot?.Revision ?? "Unknown";
+            string infoAfterText = null;
             bool svnCommandCompleted = false;
 
             var svnErrors = new List<string>();
@@ -307,13 +317,7 @@ namespace SVN.Core
                     waitCount++;
                 }
 
-                // === FIX (puste drzewo po commit→update): ClearTreeAndCache robi
-                // atomowo na main-thread to, co wcześniej robiły 2-3 osobne akcje:
-                // czyści dane, widok ORAZ unieważnia fingerprint w SVNStatus.
-                // Bez unieważnienia fingerprintu kolejny RefreshModifiedInternal
-                // widział "dane bez zmian" i pomijał re-render — drzewo zostawało
-                // puste do restartu aplikacji.
-                statusModule?.ClearTreeAndCache();
+                LogPhase("waitStatus");
 
                 if (string.IsNullOrWhiteSpace(targetPath) || !Directory.Exists(targetPath))
                 {
@@ -324,37 +328,21 @@ namespace SVN.Core
                 bool isRevisionTarget = !string.IsNullOrEmpty(targetRevision);
                 string commandLabel = isRevisionTarget ? $"update to revision {targetRevision}" : "update";
 
-                // Pre-update rewizja WC (marker interrupted ma priorytet)
                 string markerReason = manager.GetUpdateInterruptedReason(targetPath);
                 string markerPreRev = manager.GetUpdateInterruptedPreRev(targetPath);
+                bool hasInterruptedMarker = !string.IsNullOrEmpty(markerReason);
+                bool oldRevisionFromMarker =
+                    hasInterruptedMarker &&
+                    !string.IsNullOrEmpty(markerPreRev) &&
+                    markerPreRev != "Unknown";
 
-                if (!string.IsNullOrEmpty(markerReason) && !string.IsNullOrEmpty(markerPreRev) && markerPreRev != "Unknown")
+                if (oldRevisionFromMarker)
                 {
                     oldRevision = markerPreRev;
                     SVNLogBridge.LogToOutput(
-                        $"<color=yellow>[SVN] Interrupted marker detected — using pre-update revision " +
+                        $"<color=yellow>[SVN] Interrupted marker detected - using pre-update revision " +
                         $"r{markerPreRev} from marker.</color>");
                 }
-                else
-                {
-                    try
-                    {
-                        string infoBefore = await SvnRunner.GetInfoAsync(targetPath, token).ConfigureAwait(false);
-                        token.ThrowIfCancellationRequested();
-                        string probedRev = ParseRevisionFromInfo(infoBefore);
-                        if (!string.IsNullOrEmpty(probedRev) && probedRev != "Unknown")
-                            oldRevision = probedRev;
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex)
-                    {
-                        SVNLogBridge.LogToOutput(
-                            $"<color=yellow>[SVN] Could not determine current revision: {ex.Message}</color>");
-                    }
-                }
-
-                if (manager.CurrentSnapshot != null && !string.IsNullOrEmpty(oldRevision) && oldRevision != "Unknown")
-                    manager.CurrentSnapshot.Revision = oldRevision;
 
                 manager.MarkUpdateRunning();
 
@@ -362,58 +350,94 @@ namespace SVN.Core
                 string projectName = manager.CurrentProject?.projectName ?? Path.GetFileName(targetPath);
                 svnBar?.BeginUpdate(projectName);
 
-                manager.OperationInfo = NewOperationInfo(UpdatingMsg($"Running SVN {commandLabel}..."));
+                manager.OperationInfo = NewOperationInfo(
+                    UpdatingMsg($"Checking remote changes before {commandLabel}..."));
 
-                await manager.CancelBackgroundTasksAsync().ConfigureAwait(false);
-
-                SVNLogBridge.LogToOutput("<b>[SVN]</b> Waiting for free SVN command queue...");
-                await SvnRunner.WaitForSemaphoreFreeAsync(token).ConfigureAwait(false);
+                var estimation = await RunEstimationAsync(targetPath, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (session != _sessionId) throw new OperationCanceledException(token);
-                SVNLogBridge.LogToOutput("<b>[SVN]</b> Queue free - proceeding with update.");
 
-                if (preUpdateCleanup)
+                var outOfDatePaths = estimation.OutOfDatePaths;
+                bool estimationOk = estimation.Ok;
+                bool estimationBlocker = estimation.Blocker;
+                long estimationHeadRevision = estimation.HeadRevision;
+                totalUpdates = estimation.TotalUpdates;
+                LogPhase("estimation");
+
+                if (!oldRevisionFromMarker)
+                {
+                    if (estimationOk && estimation.LocalRevision > 0)
+                    {
+                        oldRevision = estimation.LocalRevision.ToString(CultureInfo.InvariantCulture);
+                    }
+                    else if (estimationOk && totalUpdates == 0 && estimationHeadRevision > 0 &&
+                             oldRevision == estimationHeadRevision.ToString(CultureInfo.InvariantCulture))
+                    {
+                        // Czyste WC: XML nie ma wpisow, snapshot juz na head, nic nie wchodzi.
+                    }
+                    else
+                    {
+                        try
+                        {
+                            string infoBefore = await SvnRunner.GetInfoAsync(targetPath, token).ConfigureAwait(false);
+                            token.ThrowIfCancellationRequested();
+                            string probedRev = ParseRevisionFromInfo(infoBefore);
+                            if (!string.IsNullOrEmpty(probedRev) && probedRev != "Unknown")
+                                oldRevision = probedRev;
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception ex)
+                        {
+                            SVNLogBridge.LogToOutput(
+                                $"<color=yellow>[SVN] Could not determine current revision: {ex.Message}</color>");
+                        }
+                    }
+                }
+
+                if (manager.CurrentSnapshot != null && !string.IsNullOrEmpty(oldRevision) && oldRevision != "Unknown")
+                    manager.CurrentSnapshot.Revision = oldRevision;
+
+                LogPhase("infoBefore");
+
+                bool skipUpdateCommand =
+                    !isRevisionTarget &&
+                    !hasInterruptedMarker &&
+                    estimationOk &&
+                    !estimationBlocker &&
+                    totalUpdates == 0 &&
+                    estimationHeadRevision > 0 &&
+                    oldRevision != "Unknown" &&
+                    estimationHeadRevision.ToString(CultureInfo.InvariantCulture) == oldRevision;
+
+                if (!skipUpdateCommand)
+                    await manager.CancelBackgroundTasksAsync().ConfigureAwait(false);
+                LogPhase("cancelBg");
+
+                if (!skipUpdateCommand)
+                {
+                    SVNLogBridge.LogToOutput("<b>[SVN]</b> Waiting for free SVN command queue...");
+                    await SvnRunner.WaitForSemaphoreFreeAsync(token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    if (session != _sessionId) throw new OperationCanceledException(token);
+                    SVNLogBridge.LogToOutput("<b>[SVN]</b> Queue free - proceeding with update.");
+                }
+                LogPhase("waitSemaphore");
+
+                if (!skipUpdateCommand)
+                {
+                    statusModule?.ClearTreeAndCache();
+                    manager.OperationInfo = NewOperationInfo(UpdatingMsg($"Running SVN {commandLabel}..."));
+                }
+                LogPhase("clearTree");
+
+                if (preUpdateCleanup && !skipUpdateCommand)
                 {
                     SVNLogBridge.LogToOutput("<b>[SVN]</b> Pre-update cleanup...");
                     await SVNClean.CleanupAsync(targetPath, token).ConfigureAwait(false);
                     SVNLogBridge.LogToOutput("<b>[SVN]</b> Cleanup completed.");
                 }
+                LogPhase("cleanup");
 
-                // Estymacja x/y
-                var outOfDatePaths = new List<string>();
-                if (progressEstimation)
-                {
-                    try
-                    {
-                        string statusOutput = await SvnRunner.RunAsync("status -u", targetPath, token: token).ConfigureAwait(false);
-                        token.ThrowIfCancellationRequested();
-                        if (!string.IsNullOrWhiteSpace(statusOutput))
-                        {
-                            using var reader = new StringReader(statusOutput);
-                            string line;
-                            while ((line = reader.ReadLine()) != null)
-                            {
-                                if (line.Length > 8 && line[8] == '*')
-                                {
-                                    totalUpdates++;
-                                    string rest = line.Substring(9).TrimStart();
-                                    Match revMatch = RemoteRevPrefixRegex.Match(rest);
-                                    if (revMatch.Success) rest = rest.Substring(revMatch.Length).TrimStart();
-                                    string cleanPath = SvnRunner.SanitizeSvnPath(rest.TrimEnd());
-                                    if (cleanPath.Length > 0) outOfDatePaths.Add(cleanPath);
-                                }
-                            }
-                        }
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex)
-                    {
-                        SVNLogBridge.LogToOutput(
-                            $"<color=yellow>[SVN] Progress estimation unavailable: {ex.Message}</color>");
-                    }
-                }
-
-                // Wagi bajtowe
                 Dictionary<string, long> incomingSizes = null;
                 long totalBytes = 0;
                 if (fetchByteWeights && outOfDatePaths.Count > 0)
@@ -456,6 +480,12 @@ namespace SVN.Core
                         totalBytes = 0;
                     }
                 }
+                LogPhase("byteWeights");
+
+                SVNLogBridge.LogWarning(
+                    $"[PERF] Update estimation source={estimation.Source}, total={totalUpdates}, " +
+                    $"head={estimationHeadRevision}, local={estimation.LocalRevision}, oldRev={oldRevision}, " +
+                    $"blocker={estimationBlocker}, skipCommand={skipUpdateCommand}");
 
                 var cmdBuilder = new StringBuilder("update");
                 if (forceUpdate) cmdBuilder.Append(" --force");
@@ -463,86 +493,109 @@ namespace SVN.Core
                 if (isRevisionTarget) cmdBuilder.Append($" -r {targetRevision}");
                 string svnCommand = cmdBuilder.ToString();
 
-                // === Pętla update (z retry) ===
                 string result = null;
                 int attempts = Math.Max(1, maxUpdateAttempts);
 
-                for (int attempt = 1; attempt <= attempts; attempt++)
+                if (skipUpdateCommand)
                 {
-                    if (session != _sessionId) throw new OperationCanceledException(token);
-
-                    uCount = gCount = aCount = dCount = cCount = rCount = 0;
-                    processed = 0;
-                    svnErrors.Clear();
-                    seenErrors.Clear();
-                    deletedPaths.Clear();
-
                     _progress?.Clear();
-                    _progress = new SvnUpdateProgressUI(svnUI?.OutputText);
-                    _progress.SetTotal(totalUpdates, totalBytes, incomingSizes);
-
-                    if (attempt > 1)
-                        SVNLogBridge.LogToOutput(
-                            $"<color=yellow><b>[SVN]</b> Update attempt {attempt}/{attempts}...</color>");
-
-                    SVNLogBridge.LogToOutput($"<color=blue><b>[SVN]</b> Running {commandLabel}...</color>");
-
-                    result = await SvnRunner.RunLiveAsync(
-                        svnCommand,
-                        targetPath,
-                        (line) => OnSvnLiveLine(line, token, session,
-                            ref uCount, ref gCount, ref aCount, ref dCount, ref cCount, ref rCount,
-                            ref processed, totalUpdates, svnErrors, seenErrors, deletedPaths),
-                        token).ConfigureAwait(false);
-
-                    token.ThrowIfCancellationRequested();
-                    if (session != _sessionId) throw new OperationCanceledException(token);
-                    if (result == "Canceled") break;
-
-                    if (svnErrors.Count > 0)
+                    _progress = null;
+                    result = "UpToDate";
+                    svnCommandCompleted = true;
+                    SVNLogBridge.LogToOutput("<b>[SVN]</b> Already up to date - skipping update command.");
+                }
+                else
+                {
+                    for (int attempt = 1; attempt <= attempts; attempt++)
                     {
-                        bool retryable = svnErrors.Any(IsRetryableSvnError);
-                        if (retryable && attempt < attempts)
-                        {
+                        if (session != _sessionId) throw new OperationCanceledException(token);
+
+                        uCount = gCount = aCount = dCount = cCount = rCount = 0;
+                        processed = 0;
+                        svnErrors.Clear();
+                        seenErrors.Clear();
+                        deletedPaths.Clear();
+
+                        _progress?.Clear();
+                        _progress = new SvnUpdateProgressUI(svnUI?.OutputText);
+                        _progress.SetTotal(totalUpdates, totalBytes, incomingSizes);
+
+                        if (attempt > 1)
                             SVNLogBridge.LogToOutput(
-                                "<color=yellow><b>[SVN]</b> Update blocked by locked/busy files — cleanup + retry. " +
-                                "Close the editor/UE if open.</color>");
-                            try { await SVNClean.CleanupAsync(targetPath, token).ConfigureAwait(false); }
-                            catch (OperationCanceledException) { throw; }
-                            catch { }
-                            await Task.Delay(500, token).ConfigureAwait(false);
-                            continue;
+                                $"<color=yellow><b>[SVN]</b> Update attempt {attempt}/{attempts}...</color>");
+
+                        SVNLogBridge.LogToOutput($"<color=blue><b>[SVN]</b> Running {commandLabel}...</color>");
+
+                        result = await SvnRunner.RunLiveAsync(
+                            svnCommand,
+                            targetPath,
+                            (line) => OnSvnLiveLine(line, token, session,
+                                ref uCount, ref gCount, ref aCount, ref dCount, ref cCount, ref rCount,
+                                ref processed, totalUpdates, svnErrors, seenErrors, deletedPaths),
+                            token).ConfigureAwait(false);
+
+                        token.ThrowIfCancellationRequested();
+                        if (session != _sessionId) throw new OperationCanceledException(token);
+                        if (result == "Canceled") break;
+
+                        if (svnErrors.Count > 0)
+                        {
+                            bool retryable = svnErrors.Any(IsRetryableSvnError);
+                            if (retryable && attempt < attempts)
+                            {
+                                SVNLogBridge.LogToOutput(
+                                    "<color=yellow><b>[SVN]</b> Update blocked by locked/busy files - cleanup + retry. " +
+                                    "Close the editor/UE if open.</color>");
+                                try { await SVNClean.CleanupAsync(targetPath, token).ConfigureAwait(false); }
+                                catch (OperationCanceledException) { throw; }
+                                catch { }
+                                await Task.Delay(500, token).ConfigureAwait(false);
+                                continue;
+                            }
+
+                            svnCommandCompleted = false;
+                            string first = svnErrors[0];
+                            string extra = svnErrors.Count > 1 ? $" (+{svnErrors.Count - 1} more)" : "";
+                            throw new Exception($"SVN update failed: {first}{extra}");
                         }
 
-                        svnCommandCompleted = false;
-                        string first = svnErrors[0];
-                        string extra = svnErrors.Count > 1 ? $" (+{svnErrors.Count - 1} more)" : "";
-                        throw new Exception($"SVN update failed: {first}{extra}");
+                        svnCommandCompleted = true;
+                        break;
                     }
-
-                    svnCommandCompleted = true;
-                    break;
                 }
 
                 _progress?.Finish();
+                LogPhase("updateCmd");
+
+                if (!skipUpdateCommand && svnCommandCompleted)
+                    manager.GetModule<SVNLock>()?.InvalidateRemoteStatus();
 
                 if (session != _sessionId || result == "Canceled")
                     throw new OperationCanceledException(token);
 
                 string newRevision = targetRevision ?? "Unknown";
-                try
+                if (skipUpdateCommand)
                 {
-                    string infoAfter = await SvnRunner.GetInfoAsync(targetPath, token).ConfigureAwait(false);
-                    token.ThrowIfCancellationRequested();
-                    newRevision = ParseRevisionFromInfo(infoAfter);
+                    newRevision = oldRevision;
+                    infoAfterText = null;
                 }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex)
+                else
                 {
-                    SVNLogBridge.LogToOutput(
-                        $"<color=yellow>[SVN] Could not determine resulting revision: {ex.Message}</color>");
-                    if (newRevision == "Unknown") newRevision = targetRevision ?? "Unknown";
+                    try
+                    {
+                        infoAfterText = await SvnRunner.GetInfoAsync(targetPath, token).ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                        newRevision = ParseRevisionFromInfo(infoAfterText);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex)
+                    {
+                        SVNLogBridge.LogToOutput(
+                            $"<color=yellow>[SVN] Could not determine resulting revision: {ex.Message}</color>");
+                        if (newRevision == "Unknown") newRevision = targetRevision ?? "Unknown";
+                    }
                 }
+                LogPhase("infoAfter");
 
                 stopwatch.Stop();
                 manager.LastUpdateSucceeded = true;
@@ -553,13 +606,15 @@ namespace SVN.Core
                     Duration = stopwatch.Elapsed.TotalSeconds,
                     Repo = manager.RepositoryUrl
                 });
-                SVNStatus.ClearLockCache();
-                manager.DiskChangesDetected = true;
+                if (!skipUpdateCommand)
+                {
+                    SVNStatus.ClearLockCache();
+                    manager.DiskChangesDetected = true;
+                }
                 manager.ClearUpdateInterrupted();
 
-                // Post-update sync
                 SvnSyncReport sync = null;
-                if (syncAfterUpdate)
+                if (syncAfterUpdate && !skipUpdateCommand)
                 {
                     SVNLogBridge.LogToOutput("<b>[SVN]</b> Post-update sync...");
 
@@ -574,6 +629,7 @@ namespace SVN.Core
                             $"<color=yellow>[SVN] Post-update sync failed: {sex.Message}</color>");
                     }
                 }
+                LogPhase("sync");
 
                 try
                 {
@@ -581,19 +637,31 @@ namespace SVN.Core
                         stopwatch.Elapsed.TotalSeconds, uCount, aCount, dCount, gCount, rCount, cCount, sync);
 
                     if (!manager.WasUpdateCanceled && statusModule != null)
-                        await statusModule.RefreshModifiedInternal().ConfigureAwait(false);
+                    {
+                        if (skipUpdateCommand)
+                            statusModule.RefreshVisibleUIOnly();
+                        else
+                            await statusModule.RefreshModifiedInternal().ConfigureAwait(false);
+                    }
+
+                    LogPhase("report+statusRefresh");
 
                     if (!manager.WasUpdateCanceled && svnBar != null)
                     {
                         var snap = manager.CurrentSnapshot ?? new SVNProjectInfoSnapshot();
                         snap.Revision = newRevision;
 
-                        string newAuthor = await GetAuthorForRevision(manager.WorkingDir, newRevision, token).ConfigureAwait(false);
+                        string newAuthor = ParseLastChangedAuthor(infoAfterText);
+                        if (string.IsNullOrEmpty(newAuthor) && newRevision != oldRevision)
+                            newAuthor = await GetAuthorForRevision(manager.WorkingDir, newRevision, token).ConfigureAwait(false);
                         if (!string.IsNullOrEmpty(newAuthor)) snap.Author = newAuthor;
+
+                        LogPhase("author");
 
                         snap.IsValid = true;
                         manager.CurrentSnapshot = snap;
                         await svnBar.EndUpdate(snap).ConfigureAwait(false);
+                        LogPhase("endUpdate");
                     }
                 }
                 catch (OperationCanceledException) { throw; }
@@ -638,7 +706,7 @@ namespace SVN.Core
                         note.AppendLine("<color=#FFAA00><b>       UPDATE COMPLETED (post-step cancelled)</b></color>");
                         note.AppendLine("<color=#FFAA00><b>=========================================</b></color>");
                         note.AppendLine("  SVN update finished successfully.");
-                        note.AppendLine("  Post-processing (refresh/report) was cancelled — press Refresh.");
+                        note.AppendLine("  Post-processing (refresh/report) was cancelled - press Refresh.");
                         note.AppendLine("<color=#FFAA00><b>=========================================</b></color>");
                         SVNLogBridge.LogLine(note.ToString(), false);
                     }
@@ -713,11 +781,14 @@ namespace SVN.Core
             }
             finally
             {
+                SVNLogBridge.LogWarning(
+                    $"[PERF] Update wall={wall.ElapsedMilliseconds} ms, svnCompleted={svnCommandCompleted}");
+
                 try
                 {
                     if (svnBar != null && svnBar.CurrentState == BarState.Updating)
                     {
-                        if (svnCommandCompleted) await svnBar.EndUpdate(oldSnapshot).ConfigureAwait(false);
+                        if (svnCommandCompleted) await svnBar.EndUpdate(manager.CurrentSnapshot ?? oldSnapshot).ConfigureAwait(false);
                         else svnBar.EndUpdateFailed(oldSnapshot);
                     }
                 }
@@ -735,6 +806,13 @@ namespace SVN.Core
                 if (ReferenceEquals(_runningTask, Task.CompletedTask) || _runningTask?.IsCompleted == true)
                     _runningTask = null;
             }
+        }
+
+        private static string ParseLastChangedAuthor(string infoOutput)
+        {
+            if (string.IsNullOrWhiteSpace(infoOutput)) return string.Empty;
+            Match m = Regex.Match(infoOutput, @"^Last Changed Author:\s*(.+)$", RegexOptions.Multiline);
+            return m.Success ? m.Groups[1].Value.Trim() : string.Empty;
         }
 
         // ===================================================================
@@ -2997,6 +3075,360 @@ namespace SVN.Core
                 if (!SVNLogBridge.IsShuttingDown)
                     SVNLogBridge.LogWarning($"[Update] Status bar refresh failed: {ex.Message}");
             }
+        }
+
+        private sealed class EstimationResult
+        {
+            public bool Ok;
+            public bool Blocker;
+            public long HeadRevision;
+            public long LocalRevision;
+            public int TotalUpdates;
+            public List<string> OutOfDatePaths = new List<string>();
+            public string Source = "none";
+        }
+
+        private async Task<EstimationResult> RunEstimationAsync(string targetPath, CancellationToken token)
+        {
+            var result = new EstimationResult();
+            if (!progressEstimation)
+            {
+                result.Source = "disabled";
+                return result;
+            }
+
+            var lockModule = svnManager?.GetModule<SVNLock>();
+
+            try
+            {
+                SVNLock.RemoteStatusSnapshot snapshot = null;
+                if (lockModule != null)
+                {
+                    snapshot = await lockModule
+                        .JoinActiveRemoteStatusAsync(targetPath, token)
+                        .ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+
+                    if (snapshot != null && TryParseEstimationXml(snapshot.Xml, targetPath, result))
+                    {
+                        double ageMs = (DateTime.UtcNow - snapshot.FetchedUtc).TotalMilliseconds;
+                        result.Source = $"{snapshot.Source} age={ageMs:F0}ms";
+                        return result;
+                    }
+                }
+
+                var probeResult = await TryHeadProbeEstimationAsync(targetPath, token)
+                    .ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (probeResult != null)
+                    return probeResult;
+
+                string xml;
+                if (lockModule != null)
+                {
+                    snapshot = await lockModule
+                        .FetchRemoteStatusAsync(targetPath, token, "update-estimation")
+                        .ConfigureAwait(false);
+                    xml = snapshot?.Xml;
+                }
+                else
+                {
+                    xml = await SvnRunner.RunAsync("status --xml -u", targetPath, token: token)
+                        .ConfigureAwait(false);
+                }
+
+                token.ThrowIfCancellationRequested();
+
+                if (string.IsNullOrWhiteSpace(xml))
+                {
+                    result.Source = "fetch-failed";
+                    return result;
+                }
+
+                if (TryParseEstimationXml(xml, targetPath, result))
+                {
+                    result.Source = lockModule != null
+                        ? "update-estimation"
+                        : "own-status-xml-u (no SVNLock module)";
+                    return result;
+                }
+
+                result.Source = "parse-failed";
+                return result;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                result.Ok = false;
+                result.Source = "error";
+                SVNLogBridge.LogToOutput(
+                    $"<color=yellow>[SVN] Progress estimation unavailable: {ex.Message}</color>");
+                return result;
+            }
+        }
+
+        private async Task<EstimationResult> TryHeadProbeEstimationAsync(
+    string targetPath, CancellationToken token)
+        {
+            string repoUrl = svnManager?.RepositoryUrl;
+            if (string.IsNullOrWhiteSpace(repoUrl))
+                return null;
+
+            var sw = Stopwatch.StartNew();
+            long localRevision = 0;
+            bool blocker = false;
+
+            try
+            {
+                string localXml = await SvnRunner.RunAsync(
+                    "status --xml --non-interactive", targetPath, token: token)
+                    .ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+
+                var local = new EstimationResult();
+                if (TryParseEstimationXml(localXml, targetPath, local))
+                {
+                    localRevision = local.LocalRevision;
+                    blocker = local.Blocker;
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { }
+
+            long localMs = sw.ElapsedMilliseconds;
+
+            if (blocker)
+            {
+                _probeCacheHead = 0;
+                SVNLogBridge.LogWarning(
+                    $"[PERF] Update head-probe skipped blocker=True, local={localMs} ms");
+                return null;
+            }
+
+            if (localRevision <= 0)
+                long.TryParse(svnManager?.CurrentSnapshot?.Revision, out localRevision);
+            if (localRevision <= 0)
+                return null;
+
+            double cacheAgeMs = (DateTime.UtcNow - _probeCacheUtc).TotalMilliseconds;
+            if (_probeCacheHead > 0 &&
+                _probeCacheHead == localRevision &&
+                _probeCacheLocal == localRevision &&
+                string.Equals(_probeCacheTargetPath, targetPath,
+                    StringComparison.OrdinalIgnoreCase) &&
+                cacheAgeMs <= ProbeCacheSeconds * 1000.0)
+            {
+                SVNLogBridge.LogWarning(
+                    $"[PERF] Update head-probe cache-hit local={localMs} ms, " +
+                    $"age={cacheAgeMs:F0} ms, head={_probeCacheHead}, localRev={localRevision}");
+
+                return new EstimationResult
+                {
+                    Ok = true,
+                    Blocker = false,
+                    HeadRevision = _probeCacheHead,
+                    LocalRevision = localRevision,
+                    TotalUpdates = 0,
+                    Source = $"head-probe-cache age={cacheAgeMs:F0}ms"
+                };
+            }
+
+            sw.Restart();
+            long headRevision = 0;
+            try
+            {
+                string infoXml = await SvnRunner.RunAsync(
+                    $"info --xml -r HEAD --non-interactive \"{repoUrl.Trim()}\"",
+                    targetPath, token: token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                headRevision = ParseHeadRevisionFromInfoXml(infoXml);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                _probeCacheHead = 0;
+                SVNLogBridge.LogWarning(
+                    $"[PERF] Update head-probe failed probe={sw.ElapsedMilliseconds} ms, error={ex.Message}");
+                return null;
+            }
+
+            long probeMs = sw.ElapsedMilliseconds;
+            bool hit = headRevision > 0 && headRevision == localRevision;
+            SVNLogBridge.LogWarning(
+                $"[PERF] Update head-probe local={localMs} ms, probe={probeMs} ms, " +
+                $"head={headRevision}, localRev={localRevision}, hit={hit}");
+
+            if (!hit)
+            {
+                _probeCacheHead = 0;
+                return null;
+            }
+
+            _probeCacheHead = headRevision;
+            _probeCacheLocal = localRevision;
+            _probeCacheTargetPath = targetPath;
+            _probeCacheUtc = DateTime.UtcNow;
+
+            return new EstimationResult
+            {
+                Ok = true,
+                Blocker = false,
+                HeadRevision = headRevision,
+                LocalRevision = localRevision,
+                TotalUpdates = 0,
+                Source = "head-probe"
+            };
+        }
+
+        private static long ParseHeadRevisionFromInfoXml(string xml)
+        {
+            if (string.IsNullOrWhiteSpace(xml))
+                return 0;
+
+            try
+            {
+                int start = xml.IndexOf('<');
+                int end = xml.LastIndexOf('>');
+                if (start < 0 || end <= start)
+                    return 0;
+
+                var doc = new XmlDocument { XmlResolver = null };
+                doc.LoadXml(xml.Substring(start, end - start + 1));
+
+                XmlNode entry = doc.SelectSingleNode("//entry");
+                string revText = entry?.Attributes?["revision"]?.Value;
+                if (!string.IsNullOrEmpty(revText) &&
+                    long.TryParse(revText, NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out long revision))
+                    return revision;
+            }
+            catch { }
+
+            return 0;
+        }
+
+        private static bool TryParseEstimationXml(string xml, string targetPath, EstimationResult result)
+        {
+            result.Ok = false;
+            result.Blocker = false;
+            result.HeadRevision = 0;
+            result.LocalRevision = 0;
+            result.TotalUpdates = 0;
+            result.OutOfDatePaths.Clear();
+
+            if (string.IsNullOrWhiteSpace(xml))
+                return false;
+
+            try
+            {
+                int start = xml.IndexOf('<');
+                int end = xml.LastIndexOf('>');
+                if (start < 0 || end <= start)
+                    return false;
+
+                var doc = new XmlDocument { XmlResolver = null };
+                doc.LoadXml(xml.Substring(start, end - start + 1));
+
+                XmlNode against = doc.SelectSingleNode("//against");
+                string revText = against?.Attributes?["revision"]?.Value;
+                if (!string.IsNullOrEmpty(revText))
+                    long.TryParse(revText, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                        out result.HeadRevision);
+
+                XmlNodeList targets = doc.SelectNodes("//target");
+                if (targets != null && targets.Count > 1)
+                    result.Blocker = true;
+
+                long rootRevision = 0;
+                long maxWcRevision = 0;
+
+                var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                XmlNodeList entries = doc.SelectNodes("//entry");
+                if (entries != null)
+                {
+                    foreach (XmlNode entry in entries)
+                    {
+                        XmlNode wc = entry.SelectSingleNode("wc-status");
+                        XmlNode repos = entry.SelectSingleNode("repos-status");
+
+                        string wcItem = wc?.Attributes?["item"]?.Value ?? "";
+                        string wcProps = wc?.Attributes?["props"]?.Value ?? "";
+                        string treeConflicted = wc?.Attributes?["tree-conflicted"]?.Value ?? "";
+                        string switched = wc?.Attributes?["switched"]?.Value ?? "";
+                        string reposItem = repos?.Attributes?["item"]?.Value ?? "";
+                        string reposProps = repos?.Attributes?["props"]?.Value ?? "";
+
+                        string entryPath = entry.Attributes?["path"]?.Value ?? "";
+                        string relPath = NormalizeEstimationPath(entryPath, targetPath);
+
+                        string wcRevisionText = wc?.Attributes?["revision"]?.Value;
+                        if (!string.IsNullOrEmpty(wcRevisionText) &&
+                            long.TryParse(wcRevisionText, NumberStyles.Integer,
+                                CultureInfo.InvariantCulture, out long wcRevision) &&
+                            wcRevision > 0)
+                        {
+                            if (relPath.Length == 0)
+                                rootRevision = wcRevision;
+                            if (wcRevision > maxWcRevision)
+                                maxWcRevision = wcRevision;
+                        }
+
+                        if (ItemIs(wcItem, "missing") || ItemIs(wcItem, "obstructed") ||
+                            ItemIs(wcItem, "conflicted") || ItemIs(wcItem, "external") ||
+                            ItemIs(wcItem, "incomplete") || ItemIs(wcProps, "conflicted") ||
+                            ItemIs(treeConflicted, "true") || ItemIs(switched, "true"))
+                        {
+                            result.Blocker = true;
+                        }
+
+                        bool outOfDate =
+                            (!string.IsNullOrEmpty(reposItem) && !ItemIs(reposItem, "none")) ||
+                            (!string.IsNullOrEmpty(reposProps) && !ItemIs(reposProps, "none"));
+
+                        if (!outOfDate)
+                            continue;
+
+                        result.TotalUpdates++;
+                        if (relPath.Length > 0 && seenPaths.Add(relPath))
+                            result.OutOfDatePaths.Add(relPath);
+                    }
+                }
+
+                result.LocalRevision = rootRevision > 0 ? rootRevision : maxWcRevision;
+                result.Ok = true;
+                return true;
+            }
+            catch
+            {
+                result.Ok = false;
+                return false;
+            }
+        }
+
+        private static bool ItemIs(string value, string expected)
+            => string.Equals(value, expected, StringComparison.OrdinalIgnoreCase);
+
+        private static string NormalizeEstimationPath(string entryPath, string targetPath)
+        {
+            if (string.IsNullOrWhiteSpace(entryPath))
+                return string.Empty;
+
+            string path = entryPath.Trim().Replace('\\', '/');
+            if (path == ".")
+                return string.Empty;
+
+            try
+            {
+                if (Path.IsPathRooted(path) && !string.IsNullOrWhiteSpace(targetPath))
+                    path = Path.GetRelativePath(targetPath, path).Replace('\\', '/');
+            }
+            catch
+            {
+                return string.Empty;
+            }
+
+            path = SvnRunner.SanitizeSvnPath(path.TrimStart('/'));
+            return path == "." ? string.Empty : path;
         }
     }
 }

@@ -836,7 +836,30 @@ namespace SVN.Core
             token.ThrowIfCancellationRequested();
 
             string rootFull = FullDirectoryPath(workingDir);
-            SvnWcInfo rootInfo = await TryReadWcInfoAsync(rootFull, token).ConfigureAwait(false);
+
+            // Root info and saved-anchor info are independent reads.
+            // Sequentially they cost two svn info calls (~104 ms);
+            // in parallel the validation costs about one.
+            Task<SvnWcInfo> rootInfoTask = TryReadWcInfoAsync(rootFull, token);
+
+            string saved = NormalizeSavedAnchor(rootFull, WcAnchorLocalPath);
+            string savedDir = null;
+            Task<SvnWcInfo> savedInfoTask = null;
+
+            if (!string.IsNullOrEmpty(saved))
+            {
+                savedDir = CombineUnderWorkingDir(rootFull, saved);
+                if (savedDir != null && Directory.Exists(savedDir))
+                    savedInfoTask = TryReadWcInfoAsync(savedDir, token);
+            }
+
+            SvnWcInfo[] infos = await Task.WhenAll(
+                    rootInfoTask,
+                    savedInfoTask ?? Task.FromResult<SvnWcInfo>(null))
+                .ConfigureAwait(false);
+
+            SvnWcInfo rootInfo = infos[0];
+            SvnWcInfo savedInfo = infos[1];
 
             bool changed = false;
 
@@ -847,29 +870,22 @@ namespace SVN.Core
             //    A local "trunk" folder switched to branches/Asuka is usable.
             //    This also works when WorkingDir itself is not a WC but
             //    contains a separate trunk/branch checkout.
-            string saved = NormalizeSavedAnchor(rootFull, WcAnchorLocalPath);
-            if (!string.IsNullOrEmpty(saved))
+            if (savedInfoTask != null)
             {
-                string savedDir = CombineUnderWorkingDir(rootFull, saved);
-                if (savedDir != null && Directory.Exists(savedDir))
+                if (IsUsableOperationRoot(savedInfo, rootInfo))
                 {
-                    SvnWcInfo savedInfo = await TryReadWcInfoAsync(savedDir, token).ConfigureAwait(false);
+                    changed |= UpdateRepoRootFrom(savedInfo);
 
-                    if (IsUsableOperationRoot(savedInfo, rootInfo))
+                    if (!string.Equals(WcAnchorLocalPath, saved, StringComparison.Ordinal))
                     {
-                        changed |= UpdateRepoRootFrom(savedInfo);
-
-                        if (!string.Equals(WcAnchorLocalPath, saved, StringComparison.Ordinal))
-                        {
-                            WcAnchorLocalPath = saved;
-                            changed = true;
-                        }
-
-                        if (changed)
-                            TrySaveForIfCurrent(workingDir);
-
-                        return savedDir.Replace('\\', '/');
+                        WcAnchorLocalPath = saved;
+                        changed = true;
                     }
+
+                    if (changed)
+                        TrySaveForIfCurrent(workingDir);
+
+                    return savedDir.Replace('\\', '/');
                 }
                 // Empty/stale/container anchor: fall through and auto-repair.
             }

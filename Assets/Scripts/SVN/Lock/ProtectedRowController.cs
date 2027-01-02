@@ -56,11 +56,19 @@ public class ProtectedRowController : MonoBehaviour
 
     private bool _buttonsWired;
     private int _actionInFlight;
+
+    // FIX: etykiety przyciskow rozwiazywane raz, nie GetComponentInChildren
+    // przy kazdym Render.
+    private TMP_Text _resolvedLockButtonLabel;
+    private TMP_Text _resolvedUnprotectButtonLabel;
+    private TMP_Text _resolvedRevertButtonLabel;
+    private bool _buttonLabelsResolved;
     private bool _isDestroyed;
 
     private void Awake()
     {
         EnsureHandlers();
+        ResolveButtonLabels();
 
         _hoverCache = new Dictionary<Button, SVNHoverHandler>();
         foreach (var btn in GetComponentsInChildren<Button>(true))
@@ -70,6 +78,21 @@ public class ProtectedRowController : MonoBehaviour
             if (hover == null) hover = btn.gameObject.AddComponent<SVNHoverHandler>();
             _hoverCache[btn] = hover;
         }
+    }
+
+    private void ResolveButtonLabels()
+    {
+        if (_buttonLabelsResolved) return;
+        _resolvedLockButtonLabel = lockButtonLabel != null
+            ? lockButtonLabel
+            : lockButton?.GetComponentInChildren<TMP_Text>(true);
+        _resolvedUnprotectButtonLabel = unprotectButtonLabel != null
+            ? unprotectButtonLabel
+            : unprotectButton?.GetComponentInChildren<TMP_Text>(true);
+        _resolvedRevertButtonLabel = revertButtonLabel != null
+            ? revertButtonLabel
+            : revertButton?.GetComponentInChildren<TMP_Text>(true);
+        _buttonLabelsResolved = true;
     }
 
     private void EnsureHandlers()
@@ -192,7 +215,8 @@ public class ProtectedRowController : MonoBehaviour
 
         string safeOwner = EscapeForTMP(_info.LockOwner);
 
-        var lockText = lockButtonLabel != null ? lockButtonLabel : lockButton?.GetComponentInChildren<TMP_Text>(true);
+        ResolveButtonLabels();
+        var lockText = _resolvedLockButtonLabel;
         if (lockButton != null)
         {
             if (!protectedFile)
@@ -222,7 +246,7 @@ public class ProtectedRowController : MonoBehaviour
             }
         }
 
-        var unprotectText = unprotectButtonLabel != null ? unprotectButtonLabel : unprotectButton?.GetComponentInChildren<TMP_Text>(true);
+        var unprotectText = _resolvedUnprotectButtonLabel;
         if (unprotectButton != null)
         {
             bool foreignLock = hasLock && !_info.LockIsMine;
@@ -251,7 +275,7 @@ public class ProtectedRowController : MonoBehaviour
             }
         }
 
-        var revertText = revertButtonLabel != null ? revertButtonLabel : revertButton?.GetComponentInChildren<TMP_Text>(true);
+        var revertText = _resolvedRevertButtonLabel;
         if (revertButton != null)
         {
             bool revertActive = pendingAdd || pendingRem;
@@ -272,6 +296,10 @@ public class ProtectedRowController : MonoBehaviour
 
         if (rowBackground != null)
             rowBackground.color = hasLock ? lockedColor : baseColor;
+
+        // Rebuild w trakcie akcji nie moze odblokowac przyciskow.
+        if (Volatile.Read(ref _actionInFlight) == 1)
+            DisableActionButtons();
     }
 
     private bool TryEnterAction() => Interlocked.CompareExchange(ref _actionInFlight, 1, 0) == 0;
@@ -309,7 +337,12 @@ public class ProtectedRowController : MonoBehaviour
         {
             ExitAction();
             if (IsAlive())
+            {
+                // FIX: przyciski wracaja takze po nieudanej akcji, bez
+                // czekania na rebuild z panelu.
+                Render();
                 ActionCompleted?.Invoke();
+            }
         }
     }
 
@@ -330,7 +363,12 @@ public class ProtectedRowController : MonoBehaviour
         {
             ExitAction();
             if (IsAlive())
+            {
+                // FIX: przyciski wracaja takze po nieudanej akcji, bez
+                // czekania na rebuild z panelu.
+                Render();
                 ActionCompleted?.Invoke();
+            }
         }
     }
 
@@ -351,7 +389,12 @@ public class ProtectedRowController : MonoBehaviour
         {
             ExitAction();
             if (IsAlive())
+            {
+                // FIX: przyciski wracaja takze po nieudanej akcji, bez
+                // czekania na rebuild z panelu.
+                Render();
                 ActionCompleted?.Invoke();
+            }
         }
     }
 

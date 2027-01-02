@@ -350,8 +350,6 @@ namespace SVN.Core
                 _pendingDeleteTagWorkingDir = null;
             }
 
-            // Duplicate event for the same working copy while a refresh is
-            // running or just finished: keep cache and UI as they are.
             if (ShouldSkipDuplicateProjectChange(workingDir))
                 return;
 
@@ -370,6 +368,16 @@ namespace SVN.Core
 
             InvalidateRepoRootCache();
 
+            bool panelVisible =
+                IsDropdownVisible(svnUI?.BranchesDropdown) ||
+                IsDropdownVisible(svnUI?.TagsDropdown);
+
+            if (!panelVisible)
+            {
+                SVNLogBridge.LogToFile("[PERF] BranchTag panel hidden, lists deferred to open", "PERF");
+                return;
+            }
+
             PostToMainThread(() =>
             {
                 if (IsInactive()) return;
@@ -378,6 +386,21 @@ namespace SVN.Core
             });
 
             _ = RefreshOnProjectLoadedAsync(refreshCts);
+        }
+
+        private static bool IsDropdownVisible(TMP_Dropdown dropdown)
+        {
+            if (dropdown == null || !dropdown.gameObject.activeInHierarchy)
+                return false;
+
+            // Panel chowany przez CanvasGroup ma activeInHierarchy=true.
+            foreach (CanvasGroup group in dropdown.GetComponentsInParent<CanvasGroup>(true))
+            {
+                if (group != null && group.alpha < 0.01f)
+                    return false;
+            }
+
+            return true;
         }
 
         private bool ShouldSkipDuplicateProjectChange(string workingDir)
@@ -406,8 +429,6 @@ namespace SVN.Core
         {
             try
             {
-                CancellationToken token = refreshCts.Token;
-                await Task.Delay(500, token).ConfigureAwait(false);
                 if (IsInactive() || !IsCurrentRefresh(refreshCts)) return;
                 await RequestRefreshAsync(RefreshMode.Auto, rerunIfActive: true).ConfigureAwait(false);
             }
@@ -521,6 +542,7 @@ namespace SVN.Core
         {
             if (SVNLogBridge.IsShuttingDown) return Array.Empty<string>();
 
+            var watch = Stopwatch.StartNew();
             string output;
             try
             {
@@ -529,17 +551,126 @@ namespace SVN.Core
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) when (IsSvnPathNotFoundError(ex) && Directory.Exists(workingDir))
             {
+                watch.Stop();
+                SVNLogBridge.LogToFile(
+                    $"[PERF] BranchTag list {(isBranches ? "branches" : "tags")} path-not-found {watch.ElapsedMilliseconds} ms", "PERF");
                 return Array.Empty<string>();
             }
+            watch.Stop();
 
-            if (string.IsNullOrWhiteSpace(output)) return Array.Empty<string>();
+            if (string.IsNullOrWhiteSpace(output))
+            {
+                SVNLogBridge.LogToFile(
+                    $"[PERF] BranchTag list {(isBranches ? "branches" : "tags")} empty {watch.ElapsedMilliseconds} ms", "PERF");
+                return Array.Empty<string>();
+            }
 
             XDocument document;
             try { document = ParseXmlSafe(output); }
             catch (Exception ex) { throw new InvalidDataException("SVN list returned invalid XML.", ex); }
 
-            return document.Root?
-                .Descendants("entry")
+            string[] entries = ParseListEntries(document.Root?.Element("list"), isBranches);
+            SVNLogBridge.LogToFile(
+                $"[PERF] BranchTag list {(isBranches ? "branches" : "tags")} ok {watch.ElapsedMilliseconds} ms, entries={entries.Length}", "PERF");
+            return entries;
+        }
+
+        private static async Task<(string[] branches, string[] tags)> GetRepoListsAsync(
+    string branchesUrl, string tagsUrl, string workingDir, CancellationToken token)
+        {
+            if (SVNLogBridge.IsShuttingDown)
+                return (Array.Empty<string>(), Array.Empty<string>());
+
+            // Two separate invocations run in parallel in SvnRunner.
+            // One invocation with two targets is sequential inside svn
+            // and takes twice as long.
+            Task<string[]> branchesTask = GetRepoListAsync(branchesUrl, workingDir, true, token);
+            Task<string[]> tagsTask = GetRepoListAsync(tagsUrl, workingDir, false, token);
+            await Task.WhenAll(branchesTask, tagsTask).ConfigureAwait(false);
+            return (await branchesTask.ConfigureAwait(false),
+                    await tagsTask.ConfigureAwait(false));
+        }
+
+        private static string GetListCachePath(string signature)
+        {
+            string dir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "SVNClient", "BranchTagCache");
+
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(
+                    System.Text.Encoding.UTF8.GetBytes(signature ?? string.Empty));
+                string name = BitConverter.ToString(hash).Replace("-", "") + ".txt";
+                return System.IO.Path.Combine(dir, name);
+            }
+        }
+
+        private static bool TryLoadListCache(
+    string signature, out string[] branches, out string[] tags, out double ageMinutes)
+        {
+            branches = Array.Empty<string>();
+            tags = Array.Empty<string>();
+            ageMinutes = double.MaxValue;
+
+            try
+            {
+                string path = GetListCachePath(signature);
+                if (!System.IO.File.Exists(path)) return false;
+
+                ageMinutes = (DateTime.UtcNow - System.IO.File.GetLastWriteTimeUtc(path)).TotalMinutes;
+                if (ageMinutes < 0) ageMinutes = 0;
+
+                var branchList = new List<string>();
+                var tagList = new List<string>();
+                List<string> current = null;
+
+                foreach (string line in System.IO.File.ReadAllLines(path))
+                {
+                    if (line == "[branches]") { current = branchList; continue; }
+                    if (line == "[tags]") { current = tagList; continue; }
+                    if (current != null && !string.IsNullOrWhiteSpace(line))
+                        current.Add(line.Trim());
+                }
+
+                branches = branchList.ToArray();
+                tags = tagList.ToArray();
+                return true;
+            }
+            catch
+            {
+                branches = Array.Empty<string>();
+                tags = Array.Empty<string>();
+                ageMinutes = double.MaxValue;
+                return false;
+            }
+        }
+
+        private static void SaveListCache(string signature, string[] branches, string[] tags)
+        {
+            try
+            {
+                string path = GetListCachePath(signature);
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
+
+                var lines = new List<string> { "[branches]" };
+                if (branches != null) lines.AddRange(branches);
+                lines.Add("[tags]");
+                if (tags != null) lines.AddRange(tags);
+
+                System.IO.File.WriteAllLines(path, lines);
+            }
+            catch
+            {
+                // Cache is best effort only.
+            }
+        }
+
+        private static string[] ParseListEntries(XElement list, bool isBranches)
+        {
+            if (list == null) return Array.Empty<string>();
+
+            return list.Elements("entry")
                 .Where(e => string.Equals((string)e.Attribute("kind"), "dir", StringComparison.OrdinalIgnoreCase))
                 .Select(e => e.Element("name")?.Value?.TrimEnd('/'))
                 .Where(n => !string.IsNullOrEmpty(n))
@@ -547,7 +678,7 @@ namespace SVN.Core
                 .Distinct(StringComparer.Ordinal)
                 .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(n => n, StringComparer.Ordinal)
-                .ToArray() ?? Array.Empty<string>();
+                .ToArray();
         }
 
         public Task RefreshIfEmpty() => Task.Run(RefreshIfEmptyCore);
@@ -820,6 +951,16 @@ namespace SVN.Core
 
             CancellationToken token = newCts.Token;
             string workingDir = GetWorkingDirSnapshot();
+            var totalWatch = Stopwatch.StartNew();
+
+            SVNLogBridge.LogToFile(
+                $"[PERF] BranchTag refresh start mode={mode}, panelVisible=" +
+                $"{IsDropdownVisible(svnUI?.BranchesDropdown) || IsDropdownVisible(svnUI?.TagsDropdown)}",
+                "PERF");
+
+            bool hasListCache = false;
+            string[] cachedBranches = null;
+            string[] cachedTags = null;
 
             try
             {
@@ -846,7 +987,6 @@ namespace SVN.Core
                     return;
                 }
 
-                // === POPRAWKA: bierzemy ścieżki z Path Settings (tak samo jak Switch) ===
                 SvnPathSettings pathSettings = GetPathSettings(workingDir);
 
                 string branchesRelative = pathSettings?.BranchesRepoPath?.Trim().Trim('/') ?? "branches";
@@ -874,6 +1014,87 @@ namespace SVN.Core
                     return;
                 }
 
+                hasListCache = TryLoadListCache(
+                    refreshSignature, out cachedBranches, out cachedTags, out double cacheAgeMinutes);
+
+                if (hasListCache)
+                {
+                    SVNLogBridge.LogToFile(
+                        $"[PERF] BranchTag list cache hit branches={cachedBranches.Length}, " +
+                        $"tags={cachedTags.Length}, age={cacheAgeMinutes:F1} min, mode={mode}", "PERF");
+
+                    // FIX: prog swiezosci 240 min, nie 10. Przy 10 min
+                    // kazdy restart po przerwie placil 3 s za te same listy.
+                    if (mode == RefreshMode.Auto && cacheAgeMinutes < 240)
+                    {
+                        string currentUrl = svnManager?.RepositoryUrl;
+                        string currentBranch = GetCurrentBranchSelection(currentUrl, repoRoot);
+                        string currentTag = GetCurrentTagSelection(currentUrl, repoRoot);
+                        string sourceRelativePath = GetRelativePathFromUrl(currentUrl, repoRoot);
+
+                        lock (_entryCacheLock)
+                        {
+                            if (!IsCurrentRefresh(newCts) || !IsSameWorkingCopy(workingDir)) return;
+                            _knownBranchEntries.Clear();
+                            foreach (string b in cachedBranches) _knownBranchEntries.Add(b);
+                            _knownTagEntries.Clear();
+                            foreach (string t in cachedTags) _knownTagEntries.Add(t);
+                            _hasLoadedBranchEntries = true;
+                            _hasLoadedTagEntries = true;
+                        }
+
+                        string[] branchesSnapshot = cachedBranches;
+                        string[] tagsSnapshot = cachedTags;
+                        PostToMainThread(() =>
+                        {
+                            if (!IsCurrentRefresh(newCts)) return;
+                            UpdateDropdown(svnUI?.BranchesDropdown, branchesSnapshot, "No branches", true, currentBranch);
+                            UpdateDropdown(svnUI?.TagsDropdown, tagsSnapshot, "No tags", false, currentTag);
+
+                            if (svnUI?.BranchSourcePathInput != null && !string.IsNullOrWhiteSpace(sourceRelativePath))
+                                svnUI.BranchSourcePathInput.SetTextWithoutNotify(sourceRelativePath);
+                        });
+
+                        lock (_refreshStateLock)
+                        {
+                            _lastRefreshSignature = refreshSignature;
+                            _lastRefreshCompletedUtc = DateTime.UtcNow;
+                            _lastBranches = cachedBranches;
+                            _lastTags = cachedTags;
+                            _lastCurrentBranch = currentBranch;
+                            _lastCurrentTag = currentTag;
+                            _lastSourceRelativePath = sourceRelativePath;
+                        }
+
+                        totalWatch.Stop();
+                        SVNLogBridge.LogToFile(
+                            $"[PERF] BranchTag refresh total={totalWatch.ElapsedMilliseconds} ms, " +
+                            $"source=cache-fresh, age={cacheAgeMinutes:F1} min, server=skipped", "PERF");
+                        LogSuccess("[Refresh Complete] UI synchronized (cache).");
+                        return;
+                    }
+
+                    string cachedCurrentBranch = null;
+                    string cachedCurrentTag = null;
+                    lock (_refreshStateLock)
+                    {
+                        if (string.Equals(_lastRefreshSignature, refreshSignature, StringComparison.Ordinal))
+                        {
+                            cachedCurrentBranch = _lastCurrentBranch;
+                            cachedCurrentTag = _lastCurrentTag;
+                        }
+                    }
+
+                    string[] staleBranches = cachedBranches;
+                    string[] staleTags = cachedTags;
+                    PostToMainThread(() =>
+                    {
+                        if (!IsCurrentRefresh(newCts)) return;
+                        UpdateDropdown(svnUI?.BranchesDropdown, staleBranches, "No branches", true, cachedCurrentBranch);
+                        UpdateDropdown(svnUI?.TagsDropdown, staleTags, "No tags", false, cachedCurrentTag);
+                    });
+                }
+
                 LogInfo("[Refresh] Syncing lists with server...");
                 if (!string.Equals(previousSignature, refreshSignature, StringComparison.Ordinal))
                     LogInfo($"[Refresh] Branches path: {branchesRelative} | Tags path: {tagsRelative}");
@@ -881,23 +1102,25 @@ namespace SVN.Core
                 string branchesUrl = BuildRepositoryUrl(repoRoot, branchesRelative);
                 string tagsUrl = BuildRepositoryUrl(repoRoot, tagsRelative);
 
-                Task<string[]> branchesTask = GetRepoListAsync(branchesUrl, workingDir, true, token);
-                Task<string[]> tagsTask = GetRepoListAsync(tagsUrl, workingDir, false, token);
-                await Task.WhenAll(branchesTask, tagsTask).ConfigureAwait(false);
+                var listsWatch = Stopwatch.StartNew();
+                Task<(string[] branches, string[] tags)> listsTask =
+                    GetRepoListsAsync(branchesUrl, tagsUrl, workingDir, token);
+                Task<string> currentUrlTask = SvnRunner.GetRepoUrlAsync(workingDir, token);
+                ObserveExceptions(currentUrlTask);
+
+                (string[] branches, string[] tags) = await listsTask.ConfigureAwait(false);
+                listsWatch.Stop();
 
                 token.ThrowIfCancellationRequested();
                 if (!IsCurrentRefresh(newCts) || !IsSameWorkingCopy(workingDir)) return;
 
-                string currentUrl = null;
-                try { currentUrl = await SvnRunner.GetRepoUrlAsync(workingDir, token).ConfigureAwait(false); }
+                string currentUrl2 = null;
+                try { currentUrl2 = await currentUrlTask.ConfigureAwait(false); }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { LogWarning($"[Refresh] Could not determine current URL: {ex.Message}"); }
 
                 token.ThrowIfCancellationRequested();
                 if (!IsCurrentRefresh(newCts) || !IsSameWorkingCopy(workingDir)) return;
-
-                string[] branches = await branchesTask.ConfigureAwait(false);
-                string[] tags = await tagsTask.ConfigureAwait(false);
 
                 lock (_entryCacheLock)
                 {
@@ -910,19 +1133,21 @@ namespace SVN.Core
                     _hasLoadedTagEntries = true;
                 }
 
-                string currentBranch = GetCurrentBranchSelection(currentUrl, repoRoot);
-                string currentTag = GetCurrentTagSelection(currentUrl, repoRoot);
-                string sourceRelativePath = GetRelativePathFromUrl(currentUrl, repoRoot);
+                SaveListCache(refreshSignature, branches, tags);
+
+                string currentBranch2 = GetCurrentBranchSelection(currentUrl2, repoRoot);
+                string currentTag2 = GetCurrentTagSelection(currentUrl2, repoRoot);
+                string sourceRelativePath2 = GetRelativePathFromUrl(currentUrl2, repoRoot);
 
                 PostToMainThread(() =>
                 {
                     if (!IsCurrentRefresh(newCts)) return;
 
-                    UpdateDropdown(svnUI?.BranchesDropdown, branches, "No branches", true, currentBranch);
-                    UpdateDropdown(svnUI?.TagsDropdown, tags, "No tags", false, currentTag);
+                    UpdateDropdown(svnUI?.BranchesDropdown, branches, "No branches", true, currentBranch2);
+                    UpdateDropdown(svnUI?.TagsDropdown, tags, "No tags", false, currentTag2);
 
-                    if (svnUI?.BranchSourcePathInput != null && !string.IsNullOrWhiteSpace(sourceRelativePath))
-                        svnUI.BranchSourcePathInput.SetTextWithoutNotify(sourceRelativePath);
+                    if (svnUI?.BranchSourcePathInput != null && !string.IsNullOrWhiteSpace(sourceRelativePath2))
+                        svnUI.BranchSourcePathInput.SetTextWithoutNotify(sourceRelativePath2);
                 });
 
                 if (IsCurrentRefresh(newCts))
@@ -933,11 +1158,16 @@ namespace SVN.Core
                         _lastRefreshCompletedUtc = DateTime.UtcNow;
                         _lastBranches = branches;
                         _lastTags = tags;
-                        _lastCurrentBranch = currentBranch;
-                        _lastCurrentTag = currentTag;
-                        _lastSourceRelativePath = sourceRelativePath;
+                        _lastCurrentBranch = currentBranch2;
+                        _lastCurrentTag = currentTag2;
+                        _lastSourceRelativePath = sourceRelativePath2;
                     }
 
+                    totalWatch.Stop();
+                    SVNLogBridge.LogToFile(
+                        $"[PERF] BranchTag refresh total={totalWatch.ElapsedMilliseconds} ms, " +
+                        $"lists={listsWatch.ElapsedMilliseconds} ms, mode={mode}, " +
+                        $"branches={branches.Length}, tags={tags.Length}", "PERF");
                     LogSuccess("[Refresh Complete] UI synchronized.");
                 }
             }
@@ -957,7 +1187,6 @@ namespace SVN.Core
                     _hasLoadedTagEntries = false;
                 }
 
-                // A failed refresh must not block the next retry.
                 lock (_refreshStateLock)
                     _lastRefreshCompletedUtc = DateTime.MinValue;
 
@@ -970,8 +1199,17 @@ namespace SVN.Core
                 PostToMainThread(() =>
                 {
                     if (!IsCurrentRefresh(newCts)) return;
-                    UpdateDropdown(svnUI?.BranchesDropdown, Array.Empty<string>(), "Error", false);
-                    UpdateDropdown(svnUI?.TagsDropdown, Array.Empty<string>(), "Error", false);
+
+                    if (hasListCache)
+                    {
+                        UpdateDropdown(svnUI?.BranchesDropdown, cachedBranches, "No branches", true);
+                        UpdateDropdown(svnUI?.TagsDropdown, cachedTags, "No tags", false);
+                    }
+                    else
+                    {
+                        UpdateDropdown(svnUI?.BranchesDropdown, Array.Empty<string>(), "Error", false);
+                        UpdateDropdown(svnUI?.TagsDropdown, Array.Empty<string>(), "Error", false);
+                    }
                 });
             }
         }

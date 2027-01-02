@@ -189,22 +189,23 @@ namespace SVN.Core
             safeResult.Files ??= new List<MergeFileInfo>();
             safeResult.SkippedPaths ??= new List<string>();
 
-            UnityMainThreadDispatcher.Enqueue(() =>
+            Action<MergeFileResult> handler = OnDryRunCompleted;
+            if (handler == null)
+                return;
+
+            // FIX: kazdy subskrybent osobna akcja dispatchera, zeby budzet
+            // klatki mogl ich rozdzielic. Izolacja bledow jak wczesniej.
+            foreach (Delegate subscriber in handler.GetInvocationList())
             {
-                if (IsDisposed)
-                    return;
-
-                Action<MergeFileResult> handler = OnDryRunCompleted;
-                if (handler == null)
-                    return;
-
-                // Isolate subscribers: one throwing handler must not
-                // break the dispatcher or starve the others.
-                foreach (Delegate subscriber in handler.GetInvocationList())
+                var target = (Action<MergeFileResult>)subscriber;
+                UnityMainThreadDispatcher.Enqueue(() =>
                 {
+                    if (IsDisposed)
+                        return;
+
                     try
                     {
-                        ((Action<MergeFileResult>)subscriber)(safeResult);
+                        target(safeResult);
                     }
                     catch (Exception ex)
                     {
@@ -216,8 +217,8 @@ namespace SVN.Core
                         {
                         }
                     }
-                }
-            });
+                });
+            }
         }
 
         internal void OnProjectChangedHandler(SVNProject project)
@@ -253,40 +254,54 @@ namespace SVN.Core
                     "cancellation requested. Wait for cleanup before " +
                     "running merge operations in the new project.");
             }
-            else
-            {
-                // Snapshot jest per working copy (.svn/merge_snapshot.json).
-                // Przy zmianie projektu czyscimy tylko pamiec, nie kasujemy
-                // pliku z poprzedniego WC.
-                _snapshotManager?.ClearRollbackSnapshot(deleteDisk: false);
-                _snapshotLoadedWcRoot = null;
-                _cachedWcRoot = null;
-                _mergeOperationDir = null;
-                _obstructionsJustDeleted = false;
-                _hadLocalChangesBeforeMerge = false;
-                _mergeCommandStarted = false;
-            }
-
-            _cachedRepoRoot = null;
-            _cachedRepoRootWorkingDir = null;
-
-            ClearDiscoveryInstanceCache();
-
-            lock (_sshCacheLock)
-            {
-                _cachedSshConfigOption = null;
-                _lastCachedKeyPath = null;
-            }
-
-            SvnPathSettings.InvalidateCache();
-            SvnMergeDiscovery.ResetStatsLog();
-
-            if (operationActive)
-                return;
 
             string workingDir = project?.workingDir ?? svnManager?.WorkingDir;
-            if (!string.IsNullOrWhiteSpace(workingDir))
-                _ = EnsureAutoAnchorAfterProjectChangeAsync(workingDir, generation);
+
+            // FIX: czyszczenie cache i auto-anchor robia IO na dysku.
+            // W handlerze kosztowaly okolo 6 ms klatki, wiec ida w tlo.
+            // Synchronicznie zostaje tylko generacja i anulowanie powyzej.
+            _ = Task.Run(() =>
+            {
+                if (IsDisposed ||
+                    generation != Volatile.Read(ref _projectChangeGeneration))
+                {
+                    return;
+                }
+
+                if (!operationActive)
+                {
+                    // Snapshot jest per working copy (.svn/merge_snapshot.json).
+                    // Przy zmianie projektu czyscimy tylko pamiec, nie kasujemy
+                    // pliku z poprzedniego WC.
+                    _snapshotManager?.ClearRollbackSnapshot(deleteDisk: false);
+                    _snapshotLoadedWcRoot = null;
+                    _cachedWcRoot = null;
+                    _mergeOperationDir = null;
+                    _obstructionsJustDeleted = false;
+                    _hadLocalChangesBeforeMerge = false;
+                    _mergeCommandStarted = false;
+                }
+
+                _cachedRepoRoot = null;
+                _cachedRepoRootWorkingDir = null;
+
+                ClearDiscoveryInstanceCache();
+
+                lock (_sshCacheLock)
+                {
+                    _cachedSshConfigOption = null;
+                    _lastCachedKeyPath = null;
+                }
+
+                SvnPathSettings.InvalidateCache();
+                SvnMergeDiscovery.ResetStatsLog();
+
+                if (operationActive)
+                    return;
+
+                if (!string.IsNullOrWhiteSpace(workingDir))
+                    _ = EnsureAutoAnchorAfterProjectChangeAsync(workingDir, generation);
+            });
         }
 
         private void ClearDiscoveryInstanceCache()

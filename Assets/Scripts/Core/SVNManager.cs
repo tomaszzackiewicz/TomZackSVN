@@ -56,6 +56,7 @@ namespace SVN.Core
         private int _focusRefreshRunning;
         public SVNOperationInfo OperationInfo;
         private bool _isApplyingSnapshot;
+        private int _locksRefreshRunning = 0;
         public SVNLockCache LockCache = new SVNLockCache();
         private FileSystemWatcher _folderWatcher;
         private FileSystemWatcher _subscribedWatcher;
@@ -245,12 +246,49 @@ namespace SVN.Core
         {
             if (!IsAliveAndActive) return;
 
-            UnityMainThreadDispatcher.Enqueue(() =>
+            UnityMainThreadDispatcher.Enqueue(InvokeRepositoryStateChangedSubscribers);
+        }
+
+        private void InvokeRepositoryStateChangedSubscribers()
+        {
+            if (!IsAliveAndActive) return;
+
+            var handlers = OnRepositoryStateChanged?.GetInvocationList();
+            if (handlers == null) return;
+
+            // FIX: kazdy subskrybent w osobnej akcji dispatchera.
+            // Suma handlerow w jednej akcji kosztowala okolo 17 ms.
+            foreach (var handler in handlers)
             {
-                if (!IsAliveAndActive) return;
-                try { OnRepositoryStateChanged?.Invoke(); }
-                catch (Exception ex) { LogErrorSafe($"[SVNManager] OnRepositoryStateChanged handler: {ex.Message}"); }
-            });
+                var captured = (Action)handler;
+                UnityMainThreadDispatcher.Enqueue(() =>
+                    InvokeRepositoryStateChangedHandler(captured));
+            }
+        }
+
+        private void InvokeRepositoryStateChangedHandler(Action handler)
+        {
+            if (!IsAliveAndActive) return;
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                handler.Invoke();
+            }
+            catch (Exception ex)
+            {
+                LogErrorSafe($"[SVNManager] OnRepositoryStateChanged handler: {ex.Message}");
+            }
+            watch.Stop();
+
+            if (watch.ElapsedMilliseconds > 4)
+            {
+                string name = (handler.Method.DeclaringType?.Name + "." + handler.Method.Name)
+                    .Replace('<', '[').Replace('>', ']');
+                LogLineSafe(
+                    $"<color=#FFAA00>[SVNManager]</color> OnRepositoryStateChanged " +
+                    $"{name} {watch.ElapsedMilliseconds} ms");
+            }
         }
 
         public string WorkingDir
@@ -294,16 +332,56 @@ namespace SVN.Core
 
                 if (Volatile.Read(ref _isDestroyed) == 1) return;
 
+                bool processingSnapshot = value;
                 UnityMainThreadDispatcher.Enqueue(() =>
-                {
-                    if (Volatile.Read(ref _isDestroyed) == 1 || this == null) return;
-                    OnProcessingStateChanged?.Invoke(_isProcessing);
-                });
+                    InvokeProcessingStateChangedSubscribers(processingSnapshot));
+            }
+        }
+
+        private void InvokeProcessingStateChangedSubscribers(bool isProcessing)
+        {
+            if (Volatile.Read(ref _isDestroyed) == 1 || this == null) return;
+
+            var handlers = OnProcessingStateChanged?.GetInvocationList();
+            if (handlers == null) return;
+
+            foreach (var handler in handlers)
+            {
+                var captured = (Action<bool>)handler;
+                UnityMainThreadDispatcher.Enqueue(() =>
+                    InvokeProcessingStateChangedHandler(captured, isProcessing));
+            }
+        }
+
+        private void InvokeProcessingStateChangedHandler(Action<bool> handler, bool isProcessing)
+        {
+            if (Volatile.Read(ref _isDestroyed) == 1 || this == null) return;
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                handler.Invoke(isProcessing);
+            }
+            catch (Exception ex)
+            {
+                LogErrorSafe($"[SVNManager] OnProcessingStateChanged handler: {ex.Message}");
+            }
+            watch.Stop();
+
+            if (watch.ElapsedMilliseconds > 4)
+            {
+                string name = (handler.Method.DeclaringType?.Name + "." + handler.Method.Name)
+                    .Replace('<', '[').Replace('>', ']');
+                LogLineSafe(
+                    $"<color=#FFAA00>[SVNManager]</color> OnProcessingStateChanged " +
+                    $"{name} {watch.ElapsedMilliseconds} ms");
             }
         }
 
         private void Awake()
         {
+            var totalWatch = System.Diagnostics.Stopwatch.StartNew();
+
             Application.runInBackground = true;
 
             if (Instance != null && Instance != this)
@@ -316,22 +394,33 @@ namespace SVN.Core
 
             _lifetimeCts = new CancellationTokenSource();
 
+            var loggerWatch = System.Diagnostics.Stopwatch.StartNew();
             SVNLogger.Initialize();
+            loggerWatch.Stop();
 
             if (svnUI == null)
             {
                 LogErrorOutputSafe("[SVN] CRITICAL: svnUI reference is not assigned in SVNManager Inspector!");
+                LogPerfSafe($"[STARTUP] SVNManager.Awake total={totalWatch.ElapsedMilliseconds} ms, " +
+                            $"logger={loggerWatch.ElapsedMilliseconds} ms, modules=skipped (svnUI null)");
                 return;
             }
 
             svnUI.SvnManager = this;
 
+            var modulesWatch = System.Diagnostics.Stopwatch.StartNew();
             InitializeAllModules();
+            modulesWatch.Stop();
 
             SvnRunner.OnProcessingStateChanged -= OnSvnProcessingChanged;
             SvnRunner.OnProcessingStateChanged += OnSvnProcessingChanged;
 
             _cachedPoller = GetComponent<SVNPollingService>();
+
+            totalWatch.Stop();
+            LogPerfSafe($"[STARTUP] SVNManager.Awake total={totalWatch.ElapsedMilliseconds} ms, " +
+                        $"logger={loggerWatch.ElapsedMilliseconds} ms, " +
+                        $"modules={modulesWatch.ElapsedMilliseconds} ms");
         }
 
         private void Update()
@@ -360,48 +449,72 @@ namespace SVN.Core
 
         private void InitializeAllModules()
         {
+            var initWatch = System.Diagnostics.Stopwatch.StartNew();
+
             _modules.Clear();
 
             try
             {
-                RegisterModule(new SVNAdd(svnUI, this));
-                RegisterModule(new SVNBranchTag(svnUI, this));
-                RegisterModule(new SVNCheckout(svnUI, this));
-                RegisterModule(new SVNClean(svnUI, this));
-                RegisterModule(new SVNCommit(svnUI, this));
-                RegisterModule(new SVNExternal(svnUI, this));
-                RegisterModule(new SVNLoad(svnUI, this));
-                RegisterModule(new SVNLock(svnUI, this));
-                RegisterModule(new SVNLog(svnUI, this));
-                RegisterModule(new SVNMerge(svnUI, this));
-                RegisterModule(new SVNMissing(svnUI, this));
-                RegisterModule(new SVNResolve(svnUI, this));
-                RegisterModule(new SVNRevert(svnUI, this));
-                RegisterModule(new SVNSettings(svnUI, this));
-                RegisterModule(new SVNShelve(svnUI, this));
-                RegisterModule(new SVNStatus(svnUI, this));
-                RegisterModule(new SVNTerminal(svnUI, this));
-                RegisterModule(new SVNUpdate(svnUI, this));
-                RegisterModule(new SVNDiff(svnUI, this));
-                RegisterModule(new SVNBlame(svnUI, this));
-                RegisterModule(new SVNRevGraph(svnUI, this));
-                RegisterModule(new SVNBar(svnUI, this));
-                RegisterModule(new SVNIgnore(svnUI, this));
-                RegisterModule(new SVNRepoBrowser(svnUI, this));
-                RegisterModule(new SVNRevision(svnUI, this));
-                RegisterModule(new SVNRepoRepair(svnUI, this));
-                RegisterModule(new SVNSnapshot(svnUI, this));
-                RegisterModule(new SVNFileProtection(svnUI, this));
-                RegisterModule(new SVNAutoLock(svnUI, this));
-                RegisterModule(new SVNProperties(svnUI, this));
-                RegisterModule(new SVNInfo(svnUI, this));
+                RegisterModuleTimed("SVNAdd", () => new SVNAdd(svnUI, this));
+                RegisterModuleTimed("SVNBranchTag", () => new SVNBranchTag(svnUI, this));
+                RegisterModuleTimed("SVNCheckout", () => new SVNCheckout(svnUI, this));
+                RegisterModuleTimed("SVNClean", () => new SVNClean(svnUI, this));
+                RegisterModuleTimed("SVNCommit", () => new SVNCommit(svnUI, this));
+                RegisterModuleTimed("SVNExternal", () => new SVNExternal(svnUI, this));
+                RegisterModuleTimed("SVNLoad", () => new SVNLoad(svnUI, this));
+                RegisterModuleTimed("SVNLock", () => new SVNLock(svnUI, this));
+                RegisterModuleTimed("SVNLog", () => new SVNLog(svnUI, this));
+                RegisterModuleTimed("SVNMerge", () => new SVNMerge(svnUI, this));
+                RegisterModuleTimed("SVNMissing", () => new SVNMissing(svnUI, this));
+                RegisterModuleTimed("SVNResolve", () => new SVNResolve(svnUI, this));
+                RegisterModuleTimed("SVNRevert", () => new SVNRevert(svnUI, this));
+                RegisterModuleTimed("SVNSettings", () => new SVNSettings(svnUI, this));
+                RegisterModuleTimed("SVNShelve", () => new SVNShelve(svnUI, this));
+                RegisterModuleTimed("SVNStatus", () => new SVNStatus(svnUI, this));
+                RegisterModuleTimed("SVNTerminal", () => new SVNTerminal(svnUI, this));
+                RegisterModuleTimed("SVNUpdate", () => new SVNUpdate(svnUI, this));
+                RegisterModuleTimed("SVNDiff", () => new SVNDiff(svnUI, this));
+                RegisterModuleTimed("SVNBlame", () => new SVNBlame(svnUI, this));
+                RegisterModuleTimed("SVNRevGraph", () => new SVNRevGraph(svnUI, this));
+                RegisterModuleTimed("SVNBar", () => new SVNBar(svnUI, this));
+                RegisterModuleTimed("SVNIgnore", () => new SVNIgnore(svnUI, this));
+                RegisterModuleTimed("SVNRepoBrowser", () => new SVNRepoBrowser(svnUI, this));
+                RegisterModuleTimed("SVNRevision", () => new SVNRevision(svnUI, this));
+                RegisterModuleTimed("SVNRepoRepair", () => new SVNRepoRepair(svnUI, this));
+                RegisterModuleTimed("SVNSnapshot", () => new SVNSnapshot(svnUI, this));
+                RegisterModuleTimed("SVNFileProtection", () => new SVNFileProtection(svnUI, this));
+                RegisterModuleTimed("SVNAutoLock", () => new SVNAutoLock(svnUI, this));
+                RegisterModuleTimed("SVNProperties", () => new SVNProperties(svnUI, this));
+                RegisterModuleTimed("SVNInfo", () => new SVNInfo(svnUI, this));
 
-                LogOutputSafe($"<color=green>[SVN] Successfully initialized {_modules.Count} modules manually.</color>");
+                initWatch.Stop();
+                LogPerfSafe($"[STARTUP] InitializeAllModules {_modules.Count} modules " +
+                            $"in {initWatch.ElapsedMilliseconds} ms");
+                LogOutputSafe($"<color=green>[SVN] Successfully initialized {_modules.Count} modules manually in {initWatch.ElapsedMilliseconds} ms.</color>");
             }
             catch (Exception e)
             {
+                initWatch.Stop();
+                LogPerfSafe($"[STARTUP] InitializeAllModules FAILED after {initWatch.ElapsedMilliseconds} ms, " +
+                            $"registered={_modules.Count}, error={e.Message}");
                 LogErrorOutputSafe($"[SVN] Manual initialization failed: {e.Message}");
             }
+        }
+
+        private void RegisterModuleTimed<T>(string name, Func<T> factory) where T : SVNBase
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            T module = factory();
+            RegisterModule(module);
+            watch.Stop();
+
+            if (watch.ElapsedMilliseconds >= 2)
+                LogPerfSafe($"[STARTUP] Module {name} ctor {watch.ElapsedMilliseconds} ms");
+        }
+
+        private static void LogPerfSafe(string msg)
+        {
+            try { SVNLogBridge.LogToFile(msg, "PERF"); } catch { }
         }
 
         private void RegisterModule<T>(T module) where T : SVNBase
@@ -445,6 +558,11 @@ namespace SVN.Core
         {
             if (!IsAliveAndActive) return;
 
+            // FIX: bylo StartDeferred z dwoma yield return null, wiec
+            // StartAsync ruszal dopiero w klatce 3, a Initialize po
+            // klatce 4. Pierwszy render mijal bezczynnie. Teraz praca
+            // w tle startuje w klatce 1, a UI i tak idzie przez
+            // dispatcher, ktory wykonuje akcje po Startach.
             _ = StartAsync().ContinueWith(t =>
             {
                 if (t.IsFaulted && !SVNLogBridge.IsShuttingDown)
@@ -456,10 +574,64 @@ namespace SVN.Core
         {
             if (!IsAliveAndActive || svnUI == null) return;
 
-            SetupInputListeners();
+            var totalWatch = System.Diagnostics.Stopwatch.StartNew();
+            long warmupMs = 0, projectsMs = 0, verifyWaitMs = 0;
+
+            UnityMainThreadDispatcher.Enqueue(() =>
+            {
+                if (!IsAliveAndActive) return;
+                SetupInputListeners();
+            });
 
             string lastPath = PlayerPrefs.GetString("SVN_LastOpenedProjectPath", string.Empty);
-            var projects = ProjectSettings.LoadProjects();
+            string pausedCheckoutPath = PlayerPrefs.GetString("SVN_CheckoutPaused_Path", string.Empty);
+
+            var warmupWatch = System.Diagnostics.Stopwatch.StartNew();
+
+            // FIX: odczyt SVNPrefs z puli czeka na klatke dispatchera,
+            // dwa sekwencyjne odczyty w InitializeActiveProject kosztowaly
+            // cache=31 ms. Tu jestesmy jeszcze na glownym watku, wiec
+            // warmup znanych kluczy kosztuje praktycznie zero, a pozniejsze
+            // odczyty z puli trafiaja w cache w pamieci.
+            var warmUpKeys = new List<string>
+    {
+        KEY_REPO_URL,
+        KEY_WORKING_DIR,
+        KEY_SSH_PATH,
+        KEY_TEXTEDITOR_TOOL,
+        KEY_RESOLVE_TOOL,
+        KEY_DIFF_TOOL,
+        KEY_BLAME_TOOL,
+        KEY_SSH_OPTIONS,
+        "SVN_CachedClientVersion",
+        "SVN_LastOpenedProjectPath",
+        "SVN_LastOpenedProjectId",
+        "SVN_CheckoutPaused_Path"
+    };
+
+            if (!string.IsNullOrEmpty(lastPath))
+            {
+                // Klucze dynamiczne cache repo i usera dla ostatniego
+                // projektu. Jesli format sciezki rozjedzie sie z WorkingDir,
+                // bedzie zwykly miss i odczyt przez dispatcher, bez bledu.
+                warmUpKeys.Add(CachedRepoUrlKey(lastPath.TrimEnd('/', '\\')));
+                warmUpKeys.Add(CachedUserNameKey(lastPath));
+            }
+
+            SVNPrefs.WarmUpStrings(warmUpKeys.ToArray());
+            warmupWatch.Stop();
+            warmupMs = warmupWatch.ElapsedMilliseconds;
+
+            // FIX: Verify z cache albo spawn --version nie musi czekac
+            // na LoadProjects, oba ida rownolegle na threadpoolu.
+            var projectsWatch = System.Diagnostics.Stopwatch.StartNew();
+            var projectsTask = Task.Run(() => ProjectSettings.LoadProjects());
+            var verifyTask = Task.Run(() => VerifySvnClientInstalledAsync());
+
+            var projects = await projectsTask.ConfigureAwait(false);
+            projectsWatch.Stop();
+            projectsMs = projectsWatch.ElapsedMilliseconds;
+            if (!IsAliveAndActive) return;
 
             var lastProject = projects.Find(p =>
                 !string.IsNullOrEmpty(p.workingDir) &&
@@ -468,7 +640,6 @@ namespace SVN.Core
                     lastPath.Replace("\\", "/").TrimEnd('/'),
                     StringComparison.OrdinalIgnoreCase));
 
-            string pausedCheckoutPath = PlayerPrefs.GetString("SVN_CheckoutPaused_Path", string.Empty);
             if (!string.IsNullOrEmpty(pausedCheckoutPath) &&
                 Directory.Exists(Path.Combine(pausedCheckoutPath, ".svn")))
             {
@@ -477,52 +648,77 @@ namespace SVN.Core
                     "Complete it in the Checkout → Resume panel.</color>");
             }
 
-            bool svnOk = await VerifySvnClientInstalledAsync().ConfigureAwait(false);
+            var verifyWaitWatch = System.Diagnostics.Stopwatch.StartNew();
+            bool svnOk = await verifyTask.ConfigureAwait(false);
+            verifyWaitWatch.Stop();
+            verifyWaitMs = verifyWaitWatch.ElapsedMilliseconds;
             if (!IsAliveAndActive) return;
+
+            LogPerfSafe($"[PERF] StartAsync preLoad total={totalWatch.ElapsedMilliseconds} ms, " +
+                        $"warmup={warmupMs} ms, projects={projectsMs} ms, verifyWait={verifyWaitMs} ms");
 
             if (svnOk && !string.IsNullOrEmpty(lastPath))
             {
+                var validateWatch = System.Diagnostics.Stopwatch.StartNew();
                 bool workingCopyAlive =
                     lastProject != null &&
                     !string.IsNullOrWhiteSpace(lastProject.workingDir) &&
                     Directory.Exists(lastProject.workingDir) &&
                     SVNAssetLocator.IsWorkingCopy(lastProject.workingDir);
+                validateWatch.Stop();
+                LogPerfSafe($"[PERF] StartAsync validate={validateWatch.ElapsedMilliseconds} ms, alive={workingCopyAlive}");
 
                 if (workingCopyAlive && await LoadProject(lastProject).ConfigureAwait(false))
                 {
-                    OnProjectChanged?.Invoke(lastProject);
-
-                    if (projectSelectionPanel != null)
-                        projectSelectionPanel.gameObject.SetActive(false);
+                    UnityMainThreadDispatcher.Enqueue(() =>
+                    {
+                        if (!IsAliveAndActive) return;
+                        InvokeProjectChangedSubscribers(lastProject);
+                        if (projectSelectionPanel != null)
+                            projectSelectionPanel.gameObject.SetActive(false);
+                    });
                 }
                 else
                 {
-                    GetModule<SVNBar>()?.ShowNoWorkingCopy(lastProject?.projectName);
+                    string missingName = lastProject?.projectName;
+                    UnityMainThreadDispatcher.Enqueue(() =>
+                    {
+                        if (!IsAliveAndActive) return;
+                        GetModule<SVNBar>()?.ShowNoWorkingCopy(missingName);
+                    });
                     LogOutputSafe(
                         $"<color=#8B0000>>[SVN] Working copy '{lastProject?.projectName ?? lastPath}' is missing on disk. Showing project selection.</color>");
 
-                    if (projectSelectionPanel != null)
+                    UnityMainThreadDispatcher.Enqueue(() =>
                     {
-                        projectSelectionPanel.gameObject.SetActive(true);
-                        projectSelectionPanel.RefreshList();
-                    }
+                        if (!IsAliveAndActive) return;
+                        if (projectSelectionPanel != null)
+                        {
+                            projectSelectionPanel.gameObject.SetActive(true);
+                            projectSelectionPanel.RefreshList();
+                        }
+                    });
                 }
             }
             else
             {
-                projectSelectionPanel?.gameObject.SetActive(true);
-                projectSelectionPanel?.RefreshList();
                 CurrentProject = null;
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    if (!IsAliveAndActive) return;
+                    projectSelectionPanel?.gameObject.SetActive(true);
+                    projectSelectionPanel?.RefreshList();
+                });
             }
         }
 
         public enum SettingsSource { None, Settings, Checkout, Load }
 
         public void SynchronizeConnectionSettings(
-            SettingsSource source,
-            string url = null,
-            string workingDirValue = null,
-            string key = null)
+    SettingsSource source,
+    string url = null,
+    string workingDirValue = null,
+    string key = null)
         {
             if (svnUI == null || Volatile.Read(ref _isDestroyed) == 1) return;
 
@@ -548,30 +744,25 @@ namespace SVN.Core
                 changed = true;
             }
 
-            static void SyncField(TMP_InputField field, string value)
-            {
-                if (field != null) field.SetTextWithoutNotify(value ?? string.Empty);
-            }
-
             if (source != SettingsSource.Settings)
             {
-                SyncField(svnUI.SettingsRepoUrlInput, RepositoryUrl);
-                SyncField(svnUI.SettingsWorkingDirInput, WorkingDir);
-                SyncField(svnUI.SettingsSshKeyPathInput, CurrentKey);
+                SyncInputField(svnUI.SettingsRepoUrlInput, RepositoryUrl);
+                SyncInputField(svnUI.SettingsWorkingDirInput, WorkingDir);
+                SyncInputField(svnUI.SettingsSshKeyPathInput, CurrentKey);
             }
 
             if (source != SettingsSource.Checkout)
             {
-                SyncField(svnUI.CheckoutRepoUrlInput, RepositoryUrl);
-                SyncField(svnUI.CheckoutDestFolderInput, WorkingDir);
-                SyncField(svnUI.CheckoutPrivateKeyInput, CurrentKey);
+                SyncInputField(svnUI.CheckoutRepoUrlInput, RepositoryUrl);
+                SyncInputField(svnUI.CheckoutDestFolderInput, WorkingDir);
+                SyncInputField(svnUI.CheckoutPrivateKeyInput, CurrentKey);
             }
 
             if (source != SettingsSource.Load)
             {
-                SyncField(svnUI.LoadRepoUrlInput, RepositoryUrl);
-                SyncField(svnUI.LoadDestFolderInput, WorkingDir);
-                SyncField(svnUI.LoadPrivateKeyInput, CurrentKey);
+                SyncInputField(svnUI.LoadRepoUrlInput, RepositoryUrl);
+                SyncInputField(svnUI.LoadDestFolderInput, WorkingDir);
+                SyncInputField(svnUI.LoadPrivateKeyInput, CurrentKey);
             }
 
             if (changed)
@@ -589,18 +780,46 @@ namespace SVN.Core
 
         public async Task<string> AutoDetectSvnUser()
         {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+
+            if (string.IsNullOrEmpty(WorkingDir))
+                return currentUserName = "Unknown";
+
+            try
+            {
+                string fromUrl = SVNAssetLocator.ExtractUserFromUrl(RepositoryUrl ?? string.Empty);
+                if (!string.IsNullOrEmpty(fromUrl))
+                {
+                    currentUserName = fromUrl;
+                    watch.Stop();
+                    LogPerfSafe($"[PERF] AutoDetectSvnUser source=url {watch.ElapsedMilliseconds} ms");
+                    return currentUserName;
+                }
+            }
+            catch { }
+
             currentUserName = "Detecting...";
-            if (string.IsNullOrEmpty(WorkingDir)) return currentUserName = "Unknown";
 
             if (!SVNAssetLocator.IsWorkingCopy(WorkingDir))
-                return currentUserName = Environment.UserName.ToLowerInvariant();
+            {
+                currentUserName = Environment.UserName.ToLowerInvariant();
+                watch.Stop();
+                LogPerfSafe($"[PERF] AutoDetectSvnUser source=env {watch.ElapsedMilliseconds} ms");
+                return currentUserName;
+            }
 
             try
             {
                 CancellationToken token = _lifetimeCts?.Token ?? CancellationToken.None;
                 string xmlOutput = await SvnRunner.RunAsync("info --xml", WorkingDir, false, token).ConfigureAwait(false);
                 string detected = SVNAssetLocator.ExtractUserFromUrl(xmlOutput);
-                if (!string.IsNullOrEmpty(detected)) return currentUserName = detected;
+                if (!string.IsNullOrEmpty(detected))
+                {
+                    currentUserName = detected;
+                    watch.Stop();
+                    LogPerfSafe($"[PERF] AutoDetectSvnUser source=info {watch.ElapsedMilliseconds} ms");
+                    return currentUserName;
+                }
 
                 string authOutput = await SvnRunner.RunAsync("auth", WorkingDir, false, token).ConfigureAwait(false);
                 using var reader = new StringReader(authOutput ?? string.Empty);
@@ -609,33 +828,41 @@ namespace SVN.Core
                 {
                     string trimmed = line.Trim();
                     if (trimmed.StartsWith("Username:", StringComparison.Ordinal))
-                        return currentUserName = trimmed.Substring("Username:".Length).Trim();
+                    {
+                        currentUserName = trimmed.Substring("Username:".Length).Trim();
+                        watch.Stop();
+                        LogPerfSafe($"[PERF] AutoDetectSvnUser source=auth {watch.ElapsedMilliseconds} ms");
+                        return currentUserName;
+                    }
                 }
             }
             catch { }
 
-            return currentUserName = Environment.UserName.ToLowerInvariant();
+            currentUserName = Environment.UserName.ToLowerInvariant();
+            watch.Stop();
+            LogPerfSafe($"[PERF] AutoDetectSvnUser source=env-fallback {watch.ElapsedMilliseconds} ms");
+            return currentUserName;
         }
 
         public Task<bool> LoadProject(SVNProject project)
         {
             if (project == null || !IsAliveAndActive) return Task.FromResult(false);
 
-            if (UnityMainThreadDispatcher.IsMainThread)
-                return LoadProjectCore(project);
-
-            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            UnityMainThreadDispatcher.Enqueue(async () =>
-            {
-                try { tcs.TrySetResult(await LoadProjectCore(project).ConfigureAwait(true)); }
-                catch (Exception ex) { tcs.TrySetException(ex); }
-            });
-            return tcs.Task;
+            return Task.Run(() => LoadProjectCore(project));
         }
 
         public async Task<bool> LoadProjectCore(SVNProject project)
         {
             if (project == null || !IsAliveAndActive) return false;
+
+            var totalWatch = System.Diagnostics.Stopwatch.StartNew();
+            long gateMs = 0, validateMs = 0, lockSettingsMs = 0, updateProjectMs = 0;
+            long postLockMs = 0, initializeMs = 0;
+            long enterWriteMs = 0, coreSettingsMs = 0, mergeMs = 0, diffMs = 0;
+            long resolveMs = 0, blameMs = 0, sshMs = 0, settersMs = 0;
+            long currentProjectMs = 0, normalizeWorkingDirMs = 0, workingDirSetterMs = 0;
+            long repoCompareMs = 0, repoSetterMs = 0, invalidateMs = 0;
+            long normalizeKeyMs = 0, currentKeySetterMs = 0, keyPathGetterMs = 0;
 
             CancellationToken lifetimeToken;
             try
@@ -652,19 +879,33 @@ namespace SVN.Core
             bool gateEntered = false;
             try
             {
+                var gateWatch = System.Diagnostics.Stopwatch.StartNew();
                 await _projectLoadGate.WaitAsync(lifetimeToken).ConfigureAwait(false);
+                gateWatch.Stop();
+                gateMs = gateWatch.ElapsedMilliseconds;
                 gateEntered = true;
 
                 if (!IsAliveAndActive || IsUpdateRunning) return false;
 
-                if (string.IsNullOrWhiteSpace(project.workingDir) ||
+                var validateWatch = System.Diagnostics.Stopwatch.StartNew();
+                bool workingCopyMissing =
+                    string.IsNullOrWhiteSpace(project.workingDir) ||
                     !Directory.Exists(project.workingDir) ||
-                    !SVNAssetLocator.IsWorkingCopy(project.workingDir))
+                    !SVNAssetLocator.IsWorkingCopy(project.workingDir);
+                validateWatch.Stop();
+                validateMs = validateWatch.ElapsedMilliseconds;
+
+                if (workingCopyMissing)
                 {
                     LogErrorOutputSafe(
                         $"[SVN] Cannot load project '{project.projectName ?? "?"}': working copy missing at '{project.workingDir}'. Restore it with Checkout.");
 
-                    GetModule<SVNBar>()?.ShowNoWorkingCopy(project.projectName);
+                    string missingName = project.projectName;
+                    UnityMainThreadDispatcher.Enqueue(() =>
+                    {
+                        if (!IsAliveAndActive) return;
+                        GetModule<SVNBar>()?.ShowNoWorkingCopy(missingName);
+                    });
 
                     UnityMainThreadDispatcher.Enqueue(() =>
                     {
@@ -691,46 +932,116 @@ namespace SVN.Core
                     return false;
                 }
 
+                var lockWatch = System.Diagnostics.Stopwatch.StartNew();
+                var segWatch = System.Diagnostics.Stopwatch.StartNew();
                 await _managerLock.EnterWriteAsync(lifetimeToken).ConfigureAwait(false);
+                enterWriteMs = segWatch.ElapsedMilliseconds;
                 try
                 {
+                    segWatch.Restart();
                     CurrentProject = project;
-                    WorkingDir = CleanPath(SVNAssetLocator.NormalizePath(project.workingDir));
+                    currentProjectMs = segWatch.ElapsedMilliseconds;
 
+                    segWatch.Restart();
+                    string normalizedWorkingDir = SVNAssetLocator.NormalizePath(project.workingDir);
+                    string cleanedWorkingDir = CleanPath(normalizedWorkingDir);
+                    normalizeWorkingDirMs = segWatch.ElapsedMilliseconds;
+
+                    segWatch.Restart();
+                    WorkingDir = cleanedWorkingDir;
+                    workingDirSetterMs = segWatch.ElapsedMilliseconds;
+
+                    segWatch.Restart();
                     string newRepoUrl = project.repoUrl ?? string.Empty;
-                    if (!string.Equals(
-                            (RepositoryUrl ?? string.Empty).TrimEnd('/'),
-                            newRepoUrl.TrimEnd('/'),
-                            StringComparison.OrdinalIgnoreCase))
+                    bool repoUrlChanged = !string.Equals(
+                        (RepositoryUrl ?? string.Empty).TrimEnd('/'),
+                        newRepoUrl.TrimEnd('/'),
+                        StringComparison.OrdinalIgnoreCase);
+                    repoCompareMs = segWatch.ElapsedMilliseconds;
+
+                    segWatch.Restart();
+                    RepositoryUrl = newRepoUrl;
+                    repoSetterMs = segWatch.ElapsedMilliseconds;
+
+                    if (repoUrlChanged)
                     {
-                        RepositoryUrl = newRepoUrl;
+                        segWatch.Restart();
                         GetModule<SVNRepoBrowser>()?.InvalidatePathCache();
-                    }
-                    else
-                    {
-                        RepositoryUrl = newRepoUrl;
+                        invalidateMs = segWatch.ElapsedMilliseconds;
                     }
 
-                    CurrentKey = SVNAssetLocator.NormalizePath(project.privateKeyPath);
+                    // FIX: bylo NormalizePath(project.privateKeyPath), a przy
+                    // pustym kluczu projektu getter SvnRunner.KeyPath, ktory
+                    // przy pierwszym odczycie kosztuje 100 ms. KEY_SSH_PATH
+                    // jest w warmupie StartAsync, wiec fallback przez prefsy
+                    // jest darmowy, tak jak fallbacki narzedzi ponizej.
+                    // Getter zostaje tylko, gdy prefsy tez sa puste.
+                    segWatch.Restart();
+                    string keyCandidate = GetSettingWithFallback(project.privateKeyPath, KEY_SSH_PATH);
+                    string normalizedKey = SVNAssetLocator.NormalizePath(keyCandidate);
+                    normalizeKeyMs = segWatch.ElapsedMilliseconds;
+
+                    segWatch.Restart();
+                    CurrentKey = normalizedKey;
+                    currentKeySetterMs = segWatch.ElapsedMilliseconds;
 
                     if (string.IsNullOrWhiteSpace(CurrentKey))
-                        CurrentKey = SvnRunner.KeyPath;
+                    {
+                        segWatch.Restart();
+                        string runnerKeyPath = SvnRunner.KeyPath;
+                        keyPathGetterMs = segWatch.ElapsedMilliseconds;
 
+                        segWatch.Restart();
+                        CurrentKey = runnerKeyPath;
+                        currentKeySetterMs += segWatch.ElapsedMilliseconds;
+                    }
+
+                    coreSettingsMs = currentProjectMs + normalizeWorkingDirMs + workingDirSetterMs
+                                     + repoCompareMs + repoSetterMs + invalidateMs
+                                     + normalizeKeyMs + currentKeySetterMs + keyPathGetterMs;
+
+                    segWatch.Restart();
                     MergeToolPath = GetSettingWithFallback(project.mergeToolPath, KEY_TEXTEDITOR_TOOL);
+                    mergeMs = segWatch.ElapsedMilliseconds;
+                    segWatch.Restart();
+
                     DiffToolPath = GetSettingWithFallback(project.diffToolPath, KEY_DIFF_TOOL);
+                    diffMs = segWatch.ElapsedMilliseconds;
+                    segWatch.Restart();
+
                     ResolveToolPath = GetSettingWithFallback(project.resolveToolPath, KEY_RESOLVE_TOOL);
+                    resolveMs = segWatch.ElapsedMilliseconds;
+                    segWatch.Restart();
+
                     BlameToolPath = GetSettingWithFallback(project.blameToolPath, KEY_BLAME_TOOL);
+                    blameMs = segWatch.ElapsedMilliseconds;
+                    segWatch.Restart();
+
                     SvnRunner.KeyPath = CurrentKey;
+                    settersMs = segWatch.ElapsedMilliseconds;
+                    segWatch.Restart();
+
                     SshOptions = GetSettingWithFallback(project.sshOptions, KEY_SSH_OPTIONS)
                                  ?? "-o ServerAliveInterval=15 -o ServerAliveCountMax=10 -o IPQoS=throughput";
-                    SvnRunner.SshOptions = SshOptions;
+                    sshMs = segWatch.ElapsedMilliseconds;
+                    segWatch.Restart();
 
+                    SvnRunner.SshOptions = SshOptions;
+                    settersMs += segWatch.ElapsedMilliseconds;
+
+                    var updateProjectWatch = System.Diagnostics.Stopwatch.StartNew();
                     ProjectSettings.UpdateProject(project.workingDir, p => p.lastOpened = DateTime.UtcNow);
+                    updateProjectWatch.Stop();
+                    updateProjectMs = updateProjectWatch.ElapsedMilliseconds;
                 }
                 finally
                 {
                     _managerLock.ExitWrite();
                 }
+                lockWatch.Stop();
+                lockSettingsMs = lockWatch.ElapsedMilliseconds;
+
+                var postLockWatch = System.Diagnostics.Stopwatch.StartNew();
 
                 string interruptedReason = GetUpdateInterruptedReason(WorkingDir);
                 UpdateInterruptedReason = interruptedReason;
@@ -745,42 +1056,50 @@ namespace SVN.Core
                     ApplyInterruptedRevisionCorrection();
                 }
 
-                var barModule = GetModule<SVNBar>();
-                barModule?.SetLoadingContent(project.projectName ?? "Project");
+                string loadingName = project.projectName ?? "Project";
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    if (!IsAliveAndActive) return;
+                    GetModule<SVNBar>()?.SetLoadingContent(loadingName);
+                });
 
                 string keySnapshot = CurrentKey;
                 string workingDirSnapshot = WorkingDir;
                 string repoUrlSnapshot = RepositoryUrl;
                 bool snapshotApplying = _isApplyingSnapshot;
+                string projectIdSnapshot = project.projectId;
 
                 UnityMainThreadDispatcher.Enqueue(() =>
+                    ApplyLoadedProjectSettingsToUI(
+                        keySnapshot,
+                        workingDirSnapshot,
+                        repoUrlSnapshot,
+                        projectIdSnapshot,
+                        snapshotApplying));
+
+                bool workingDirExists = Directory.Exists(WorkingDir);
+                postLockWatch.Stop();
+                postLockMs = postLockWatch.ElapsedMilliseconds;
+
+                if (workingDirExists)
                 {
-                    if (!IsAliveAndActive) return;
-
-                    _isApplyingSnapshot = true;
-                    try
-                    {
-                        SynchronizeConnectionSettings(SettingsSource.None,
-                            url: repoUrlSnapshot,
-                            workingDirValue: workingDirSnapshot,
-                            key: keySnapshot);
-                    }
-                    finally
-                    {
-                        _isApplyingSnapshot = snapshotApplying;
-                    }
-
-                    SVNPrefs.SetString("SVN_LastOpenedProjectPath", WorkingDir);
-                    SVNPrefs.SetString("SVN_LastOpenedProjectId", project.projectId);
-
-                    var statusModule = GetModule<SVNStatus>();
-                    statusModule?.ClearCurrentData();
-                });
-
-                if (Directory.Exists(WorkingDir))
-                {
+                    var initializeWatch = System.Diagnostics.Stopwatch.StartNew();
                     await InitializeActiveProject(project).ConfigureAwait(false);
+                    initializeWatch.Stop();
+                    initializeMs = initializeWatch.ElapsedMilliseconds;
                 }
+
+                LogPerfSafe($"[PERF] LoadProjectCore total={totalWatch.ElapsedMilliseconds} ms, " +
+                            $"gate={gateMs} ms, validate={validateMs} ms, lockSettings={lockSettingsMs} ms, " +
+                            $"enterWrite={enterWriteMs} ms, core={coreSettingsMs} ms, " +
+                            $"currentProject={currentProjectMs} ms, normalizeWorkingDir={normalizeWorkingDirMs} ms, " +
+                            $"workingDirSetter={workingDirSetterMs} ms, repoCompare={repoCompareMs} ms, " +
+                            $"repoSetter={repoSetterMs} ms, invalidate={invalidateMs} ms, " +
+                            $"normalizeKey={normalizeKeyMs} ms, currentKeySetter={currentKeySetterMs} ms, " +
+                            $"keyPathGetter={keyPathGetterMs} ms, " +
+                            $"merge={mergeMs} ms, diff={diffMs} ms, resolve={resolveMs} ms, " +
+                            $"blame={blameMs} ms, ssh={sshMs} ms, setters={settersMs} ms, " +
+                            $"updateProject={updateProjectMs} ms, postLock={postLockMs} ms, initialize={initializeMs} ms");
 
                 return true;
             }
@@ -802,34 +1121,231 @@ namespace SVN.Core
             }
         }
 
-        private async Task InitializeActiveProject(SVNProject project)
+        private void ApplyLoadedProjectSettingsToUI(
+    string keySnapshot,
+    string workingDirSnapshot,
+    string repoUrlSnapshot,
+    string projectIdSnapshot,
+    bool snapshotApplying)
         {
-            if (string.IsNullOrEmpty(CurrentUserName) || CurrentUserName == "Unknown")
-                await AutoDetectSvnUser().ConfigureAwait(false);
-
             if (!IsAliveAndActive) return;
 
-            var barModule = GetModule<SVNBar>();
-            if (barModule != null)
-            {
-                await barModule.ShowProjectInfo(project, WorkingDir).ConfigureAwait(false);
-                if (!IsAliveAndActive) return;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
 
-                if (ApplyInterruptedRevisionCorrection())
-                {
-                    UnityMainThreadDispatcher.Enqueue(() =>
-                    {
-                        if (!IsAliveAndActive || CurrentSnapshot == null) return;
-                        barModule.RenderSnapshot(CurrentSnapshot);
-                    });
-                }
+            SVNPrefs.SetString("SVN_LastOpenedProjectPath", workingDirSnapshot);
+            SVNPrefs.SetString("SVN_LastOpenedProjectId", projectIdSnapshot);
+
+            // FIX: bylo ClearCurrentData(), ktore kolejkowalo sie drugi raz.
+            // Ta akcja stoi w kolejce dispatchera przed renderem statusu,
+            // ale zagniezdzony clear ladowal juz za nim: zmiany sie
+            // pokazywaly, clear kasowal dane, a safety-net po 2,5 s
+            // robil ClearView i ponowny refresh. Stad migotanie na starcie.
+            // Tu jestesmy na glownym watku, wiec clear idzie synchronicznie.
+            GetModule<SVNStatus>()?.ClearCurrentDataNow();
+
+            watch.Stop();
+            if (watch.ElapsedMilliseconds > 8)
+            {
+                LogLineSafe(
+                    $"<color=#FFAA00>[SVNManager]</color> ApplyLoadedProjectSettingsToUI " +
+                    $"prefs+clear {watch.ElapsedMilliseconds} ms");
             }
 
-            await RefreshRepositoryInfo().ConfigureAwait(false);
+            // FIX: synchronizacja 9 pol TMP w jednej akcji dispatchera
+            // kosztowala okolo 17 ms. Kazdy panel idzie teraz w osobnej
+            // akcji, wiec layout TMP przebudowuje sie w trzech klatkach
+            // po kilka ms zamiast w jednej.
+            UnityMainThreadDispatcher.Enqueue(() =>
+                SyncConnectionPanel(ConnectionPanel.Settings,
+                    repoUrlSnapshot, workingDirSnapshot, keySnapshot, snapshotApplying));
+
+            UnityMainThreadDispatcher.Enqueue(() =>
+                SyncConnectionPanel(ConnectionPanel.Checkout,
+                    repoUrlSnapshot, workingDirSnapshot, keySnapshot, snapshotApplying));
+
+            UnityMainThreadDispatcher.Enqueue(() =>
+                SyncConnectionPanel(ConnectionPanel.Load,
+                    repoUrlSnapshot, workingDirSnapshot, keySnapshot, snapshotApplying));
+        }
+
+        private enum ConnectionPanel { Settings, Checkout, Load }
+
+        private void SyncConnectionPanel(
+            ConnectionPanel panel,
+            string repoUrl,
+            string workingDirValue,
+            string key,
+            bool snapshotApplying)
+        {
+            if (!IsAliveAndActive || svnUI == null) return;
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+
+            _isApplyingSnapshot = true;
+            try
+            {
+                switch (panel)
+                {
+                    case ConnectionPanel.Settings:
+                        SyncInputField(svnUI.SettingsRepoUrlInput, repoUrl);
+                        SyncInputField(svnUI.SettingsWorkingDirInput, workingDirValue);
+                        SyncInputField(svnUI.SettingsSshKeyPathInput, key);
+                        break;
+
+                    case ConnectionPanel.Checkout:
+                        SyncInputField(svnUI.CheckoutRepoUrlInput, repoUrl);
+                        SyncInputField(svnUI.CheckoutDestFolderInput, workingDirValue);
+                        SyncInputField(svnUI.CheckoutPrivateKeyInput, key);
+                        break;
+
+                    case ConnectionPanel.Load:
+                        SyncInputField(svnUI.LoadRepoUrlInput, repoUrl);
+                        SyncInputField(svnUI.LoadDestFolderInput, workingDirValue);
+                        SyncInputField(svnUI.LoadPrivateKeyInput, key);
+                        break;
+                }
+            }
+            finally
+            {
+                _isApplyingSnapshot = snapshotApplying;
+            }
+
+            watch.Stop();
+            if (watch.ElapsedMilliseconds > 8)
+            {
+                LogLineSafe(
+                    $"<color=#FFAA00>[SVNManager]</color> SyncConnectionPanel {panel} " +
+                    $"{watch.ElapsedMilliseconds} ms");
+            }
+        }
+
+        private static void SyncInputField(TMP_InputField field, string value)
+        {
+            if (field == null) return;
+            string target = value ?? string.Empty;
+            if (!string.Equals(field.text, target, StringComparison.Ordinal))
+                field.SetTextWithoutNotify(target);
+        }
+
+        private async Task InitializeActiveProject(SVNProject project)
+        {
             if (!IsAliveAndActive) return;
 
+            var totalWatch = System.Diagnostics.Stopwatch.StartNew();
+            var stepWatch = System.Diagnostics.Stopwatch.StartNew();
+
             await TryAutoSwitchToTrunkAsync().ConfigureAwait(false);
+            stepWatch.Stop();
+            long trunkMs = stepWatch.ElapsedMilliseconds;
             if (!IsAliveAndActive) return;
+
+            var cacheWatch = System.Diagnostics.Stopwatch.StartNew();
+
+            // FIX: project.repoUrl nie persystuje sie miedzy startami,
+            // wiec URL trzymamy w SVNPrefs, jak nazwe uzytkownika.
+            if (string.IsNullOrWhiteSpace(RepositoryUrl) &&
+                TryLoadCachedRepoUrl(WorkingDir, out string cachedRepoUrl))
+            {
+                RepositoryUrl = cachedRepoUrl;
+                LogPerfSafe($"[PERF] InitializeActiveProject repoUrl from cache: {RepositoryUrl}");
+            }
+
+            bool repoUrlKnown = !string.IsNullOrWhiteSpace(RepositoryUrl);
+            bool needUser = string.IsNullOrEmpty(CurrentUserName) || CurrentUserName == "Unknown";
+            bool userFromCache = false;
+            bool userCacheFresh = false;
+
+            if (needUser)
+            {
+                userFromCache = TryLoadCachedUserName(WorkingDir, out userCacheFresh);
+                if (userFromCache)
+                    needUser = false;
+            }
+
+            cacheWatch.Stop();
+            long cacheMs = cacheWatch.ElapsedMilliseconds;
+
+            var barModule = GetModule<SVNBar>();
+
+            async Task<long> TimedAsync(Func<Task> action)
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                await action().ConfigureAwait(false);
+                watch.Stop();
+                return watch.ElapsedMilliseconds;
+            }
+
+            string repoMode = needUser ? "repo+user-combined" : "repo-pending";
+            Task<long> userTask;
+
+            if (needUser)
+            {
+                userTask = TimedAsync(async () =>
+                {
+                    try
+                    {
+                        await RefreshRepositoryInfoAndUserAsync().ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogErrorOutputSafe($"[SVN Init] Repository info + user failed: {ex.Message}");
+                    }
+                });
+
+                string userDirSnapshot = WorkingDir;
+                _ = userTask.ContinueWith(
+                    _ => PersistCachedUserName(userDirSnapshot),
+                    TaskScheduler.Default);
+            }
+            else
+            {
+                userTask = Task.FromResult(0L);
+            }
+
+            async Task<long> BarAsync()
+            {
+                try { await userTask.ConfigureAwait(false); }
+                catch { }
+
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    if (barModule != null && IsAliveAndActive)
+                    {
+                        await barModule.ShowProjectInfo(project, WorkingDir).ConfigureAwait(false);
+
+                        if (IsAliveAndActive && ApplyInterruptedRevisionCorrection())
+                        {
+                            UnityMainThreadDispatcher.Enqueue(() =>
+                            {
+                                if (!IsAliveAndActive || CurrentSnapshot == null) return;
+                                barModule.RenderSnapshot(CurrentSnapshot);
+                            });
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogErrorOutputSafe($"[SVN Init] Bar info failed: {ex.Message}");
+                }
+                watch.Stop();
+                return watch.ElapsedMilliseconds;
+            }
+
+            async Task<long> StatusAsync()
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    await RefreshStatus(force: true, skipBarInfo: true).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    LogErrorOutputSafe($"[SVN Init] Initial status refresh failed: {ex.Message}");
+                }
+                watch.Stop();
+                return watch.ElapsedMilliseconds;
+            }
 
             UnityMainThreadDispatcher.Enqueue(() =>
             {
@@ -837,14 +1353,84 @@ namespace SVN.Core
                 SVNLogBridge.UpdateUIField(svnUI.TreeDisplay, "<i>Loading changes...</i>", "TREE", append: false);
             });
 
-            try
+            long preMs = totalWatch.ElapsedMilliseconds;
+
+            // FIX: BarAsync() i StatusAsync() wywolane wprost robily
+            // synchroniczne poczatki szeregowo na tym watku, okolo
+            // 62 + 16 ms, zanim status w ogole wystartowal proces svn.
+            // Task.Run puszcza oba poczatki rownolegle na threadpoolu.
+            // Status pierwszy, bo execute procesu to najdluzszy odcinek.
+            var createWatch = System.Diagnostics.Stopwatch.StartNew();
+            Task<long> statusTask = Task.Run(StatusAsync);
+            Task<long> barTask = Task.Run(BarAsync);
+            createWatch.Stop();
+            long createMs = createWatch.ElapsedMilliseconds;
+
+            Task<long> repoTask;
+            if (needUser)
             {
-                await RefreshStatus(force: true).ConfigureAwait(false);
+                repoTask = userTask;
             }
-            catch (Exception ex)
+            else if (repoUrlKnown)
             {
-                LogErrorOutputSafe($"[SVN Init] Initial status refresh failed: {ex.Message}");
+                // URL z projektu albo cache. Po barze synchronizacja ze
+                // snapshotem wykrywa zewnetrzny switch WC bez osobnego info.
+                repoMode = "repo-known+snapshot-sync";
+                repoTask = TimedAsync(async () =>
+                {
+                    try { await barTask.ConfigureAwait(false); }
+                    catch { }
+
+                    if (!IsAliveAndActive) return;
+                    TryFillRepositoryUrlFromSnapshot();
+                });
             }
+            else
+            {
+                repoMode = "repo-after-bar";
+                repoTask = TimedAsync(async () =>
+                {
+                    try { await barTask.ConfigureAwait(false); }
+                    catch { }
+
+                    if (!IsAliveAndActive) return;
+
+                    if (!string.IsNullOrWhiteSpace(RepositoryUrl) ||
+                        TryFillRepositoryUrlFromSnapshot())
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        await RefreshRepositoryInfo().ConfigureAwait(false);
+                        PersistCachedRepoUrl(WorkingDir);
+
+                        if (CurrentProject != null &&
+                            string.IsNullOrWhiteSpace(CurrentProject.repoUrl) &&
+                            !string.IsNullOrWhiteSpace(RepositoryUrl))
+                        {
+                            CurrentProject.repoUrl = RepositoryUrl;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogErrorOutputSafe($"[SVN Init] Repository info failed: {ex.Message}");
+                    }
+                });
+            }
+
+            long repoMs = await repoTask.ConfigureAwait(false);
+            long userMs = await userTask.ConfigureAwait(false);
+            long barMs = await barTask.ConfigureAwait(false);
+            long statusMs = await statusTask.ConfigureAwait(false);
+
+            totalWatch.Stop();
+            LogPerfSafe($"[PERF] InitializeActiveProject total={totalWatch.ElapsedMilliseconds} ms, " +
+                        $"trunk={trunkMs} ms, cache={cacheMs} ms, pre={preMs} ms, create={createMs} ms, " +
+                        $"repoWait={repoMs} ms, user={userMs} ms, " +
+                        $"bar={barMs} ms, status={statusMs} ms, userCache={userFromCache}, " +
+                        $"userCacheFresh={userCacheFresh}, parallel={repoMode}+bar+status(taskrun)");
 
             if (!IsAliveAndActive) return;
 
@@ -867,7 +1453,7 @@ namespace SVN.Core
                     if (data == null || data.Count == 0)
                     {
                         LogOutputSafe(
-                            $"<color={SVNColors.Warning}>[SVN Init] Changes tree still empty after load — retrying status refresh.</color>");
+                            $"<color={SVNColors.Warning}>[SVN Init] Changes tree still empty after load, retrying status refresh.</color>");
                         await RefreshStatus(force: true).ConfigureAwait(false);
                     }
                 }
@@ -877,6 +1463,296 @@ namespace SVN.Core
                     LogErrorOutputSafe($"[SVN Init] Safety-net refresh failed: {ex.Message}");
                 }
             }, lifetimeToken);
+
+            if (userFromCache && !userCacheFresh)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(8000, lifetimeToken).ConfigureAwait(false);
+
+                        var waitWatch = System.Diagnostics.Stopwatch.StartNew();
+                        while (IsAliveAndActive &&
+                               SvnRunner.ActiveOperationsCount > 0 &&
+                               waitWatch.ElapsedMilliseconds < 15000)
+                        {
+                            await Task.Delay(250, lifetimeToken).ConfigureAwait(false);
+                        }
+
+                        if (!IsAliveAndActive || IsUpdateRunning) return;
+                        if (!string.Equals(WorkingDir, expectedDir, StringComparison.OrdinalIgnoreCase)) return;
+
+                        await RefreshRepositoryInfoAndUserAsync(keepExistingOnFailure: true).ConfigureAwait(false);
+
+                        if (IsAliveAndActive &&
+                            string.Equals(WorkingDir, expectedDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            PersistCachedUserName(expectedDir);
+                        }
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (Exception ex)
+                    {
+                        LogErrorOutputSafe($"[SVN Init] Cached user revalidation failed: {ex.Message}");
+                    }
+                }, lifetimeToken);
+            }
+        }
+
+        private bool TryFillRepositoryUrlFromSnapshot()
+        {
+            var snapshot = CurrentSnapshot;
+            if (snapshot == null || string.IsNullOrWhiteSpace(snapshot.Url))
+                return false;
+            if (string.IsNullOrWhiteSpace(WorkingDir) ||
+                string.IsNullOrWhiteSpace(snapshot.WorkingDir))
+                return false;
+
+            string anchor = snapshot.WorkingDir.Replace('/', '\\').TrimEnd('\\');
+            string work = WorkingDir.Replace('/', '\\').TrimEnd('\\');
+            string url = snapshot.Url.TrimEnd('/');
+
+            string resolvedUrl;
+            if (string.Equals(anchor, work, StringComparison.OrdinalIgnoreCase))
+            {
+                resolvedUrl = url;
+            }
+            else if (work.StartsWith(anchor + "\\", StringComparison.OrdinalIgnoreCase))
+            {
+                string relative = work.Substring(anchor.Length + 1).Replace('\\', '/');
+                resolvedUrl = url + "/" + Uri.EscapeUriString(relative);
+            }
+            else
+            {
+                return false;
+            }
+
+            if (!string.Equals(RepositoryUrl, resolvedUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                RepositoryUrl = resolvedUrl;
+                LogPerfSafe($"[PERF] InitializeActiveProject repoUrl from bar snapshot: {RepositoryUrl}");
+            }
+
+            PersistCachedRepoUrl(WorkingDir);
+
+            if (CurrentProject != null && string.IsNullOrWhiteSpace(CurrentProject.repoUrl))
+                CurrentProject.repoUrl = RepositoryUrl;
+
+            return true;
+        }
+
+        private static string CachedRepoUrlKey(string workingDir)
+        {
+            unchecked
+            {
+                uint hash = 2166136261u;
+                string normalized = (workingDir ?? string.Empty).Replace('/', '\\').ToLowerInvariant();
+                foreach (char c in normalized)
+                {
+                    hash ^= c;
+                    hash *= 16777619u;
+                }
+                return "SVN_CachedRepoUrl_" + hash.ToString("X8", CultureInfo.InvariantCulture);
+            }
+        }
+
+        private bool TryLoadCachedRepoUrl(string workingDir, out string repoUrl)
+        {
+            repoUrl = null;
+            try
+            {
+                string cached = SVNPrefs.GetString(CachedRepoUrlKey(workingDir), string.Empty);
+                if (!string.IsNullOrWhiteSpace(cached) && cached.Contains("://"))
+                {
+                    repoUrl = cached.Trim();
+                    return true;
+                }
+            }
+            catch { }
+
+            return false;
+        }
+
+        private void PersistCachedRepoUrl(string workingDir)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(RepositoryUrl) &&
+                    RepositoryUrl.Contains("://"))
+                {
+                    SVNPrefs.SetString(CachedRepoUrlKey(workingDir), RepositoryUrl.Trim());
+                }
+            }
+            catch { }
+        }
+
+        private static string CachedUserNameKey(string workingDir)
+        {
+            string norm = (workingDir ?? string.Empty)
+                .Replace('\\', '/').TrimEnd('/').ToLowerInvariant();
+            return "SVN_CachedUserName_" + norm;
+        }
+
+        private bool TryLoadCachedUserName(string workingDir, out bool fresh)
+        {
+            fresh = false;
+            try
+            {
+                string cached = SVNPrefs.GetString(CachedUserNameKey(workingDir), string.Empty);
+                if (string.IsNullOrWhiteSpace(cached))
+                    return false;
+
+                string name = cached.Trim();
+                int sep = name.LastIndexOf('|');
+                if (sep > 0 &&
+                    long.TryParse(name.Substring(sep + 1), NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out long ticks))
+                {
+                    fresh = DateTime.UtcNow - new DateTime(ticks, DateTimeKind.Utc)
+                            < TimeSpan.FromHours(24);
+                    name = name.Substring(0, sep).Trim();
+                }
+
+                if (!string.IsNullOrWhiteSpace(name) &&
+                    name != "Unknown" &&
+                    name != "Detecting...")
+                {
+                    currentUserName = name;
+                    return true;
+                }
+            }
+            catch { }
+
+            return false;
+        }
+
+        private void PersistCachedUserName(string workingDir)
+        {
+            try
+            {
+                string name = currentUserName;
+                if (!string.IsNullOrWhiteSpace(name) &&
+                    name != "Unknown" &&
+                    name != "Detecting...")
+                {
+                    SVNPrefs.SetString(
+                        CachedUserNameKey(workingDir),
+                        name.Trim() + "|" + DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture));
+                }
+            }
+            catch { }
+        }
+
+        private async Task RefreshRepositoryInfoAndUserAsync(bool keepExistingOnFailure = false)
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            string previousUserName = currentUserName;
+            bool hasPrevious = !string.IsNullOrWhiteSpace(previousUserName) &&
+                               previousUserName != "Unknown" &&
+                               previousUserName != "Detecting...";
+
+            if (string.IsNullOrEmpty(WorkingDir))
+            {
+                if (!keepExistingOnFailure || !hasPrevious)
+                    currentUserName = "Unknown";
+                return;
+            }
+
+            if (!SVNAssetLocator.IsWorkingCopy(WorkingDir))
+            {
+                if (!keepExistingOnFailure || !hasPrevious)
+                    currentUserName = Environment.UserName.ToLowerInvariant();
+                watch.Stop();
+                LogPerfSafe($"[PERF] AutoDetectSvnUser source=env {watch.ElapsedMilliseconds} ms");
+                return;
+            }
+
+            if (!keepExistingOnFailure)
+                currentUserName = "Detecting...";
+
+            try
+            {
+                CancellationToken token = _lifetimeCts?.Token ?? CancellationToken.None;
+                string xmlOutput = await SvnRunner.RunAsync("info --xml", WorkingDir, false, token).ConfigureAwait(false);
+
+                string diskUrl = null;
+                try
+                {
+                    var doc = XDocument.Parse(xmlOutput ?? string.Empty);
+                    foreach (var urlElement in doc.Descendants("url"))
+                    {
+                        diskUrl = urlElement.Value?.Trim();
+                        break;
+                    }
+                }
+                catch { }
+
+                if (!string.IsNullOrEmpty(diskUrl) && IsAliveAndActive)
+                {
+                    string projectUrl = (CurrentProject?.repoUrl ?? string.Empty).Trim();
+
+                    if (!string.IsNullOrEmpty(projectUrl) &&
+                        !string.Equals(
+                            projectUrl.TrimEnd('/'),
+                            diskUrl.TrimEnd('/'),
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        LogLineSafe(
+                            $"<color=#FFAA00>[SVN]</color> Working copy reports '{diskUrl}', " +
+                            $"project saved '{projectUrl}'. Keeping PROJECT URL.");
+
+                        UnityMainThreadDispatcher.Enqueue(() =>
+                        {
+                            if (!IsAliveAndActive) return;
+                            SynchronizeConnectionSettings(SettingsSource.None, url: projectUrl);
+                        });
+                    }
+                    else if (!string.Equals(
+                            (RepositoryUrl ?? string.Empty).TrimEnd('/'),
+                            diskUrl.TrimEnd('/'),
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        RepositoryUrl = diskUrl;
+                        UnityMainThreadDispatcher.Enqueue(() =>
+                        {
+                            if (!IsAliveAndActive) return;
+                            SynchronizeConnectionSettings(SettingsSource.None, url: diskUrl);
+                        });
+                    }
+                }
+
+                string detected = SVNAssetLocator.ExtractUserFromUrl(xmlOutput);
+                if (!string.IsNullOrEmpty(detected))
+                {
+                    currentUserName = detected;
+                    watch.Stop();
+                    LogPerfSafe($"[PERF] AutoDetectSvnUser source=info-combined {watch.ElapsedMilliseconds} ms");
+                    return;
+                }
+
+                string authOutput = await SvnRunner.RunAsync("auth", WorkingDir, false, token).ConfigureAwait(false);
+                using var reader = new StringReader(authOutput ?? string.Empty);
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    string trimmed = line.Trim();
+                    if (trimmed.StartsWith("Username:", StringComparison.Ordinal))
+                    {
+                        currentUserName = trimmed.Substring("Username:".Length).Trim();
+                        watch.Stop();
+                        LogPerfSafe($"[PERF] AutoDetectSvnUser source=auth {watch.ElapsedMilliseconds} ms");
+                        return;
+                    }
+                }
+            }
+            catch { }
+
+            currentUserName = keepExistingOnFailure && hasPrevious
+                ? previousUserName
+                : Environment.UserName.ToLowerInvariant();
+            watch.Stop();
+            LogPerfSafe($"[PERF] AutoDetectSvnUser source=env-fallback {watch.ElapsedMilliseconds} ms");
         }
 
         private async Task TryAutoSwitchToTrunkAsync()
@@ -953,7 +1829,7 @@ namespace SVN.Core
             {
                 if (!IsAliveAndActive) return;
                 CurrentProject = project;
-                OnProjectChanged?.Invoke(project);
+                InvokeProjectChangedSubscribers(project);
             });
         }
 
@@ -961,22 +1837,113 @@ namespace SVN.Core
         {
             if (!IsAliveAndActive) return;
 
-            UnityMainThreadDispatcher.Enqueue(() =>
+            UnityMainThreadDispatcher.Enqueue(() => InvokeProjectChangedSubscribers(project));
+        }
+
+        private void InvokeProjectChangedSubscribers(SVNProject project)
+        {
+            if (!IsAliveAndActive) return;
+
+            var handlers = OnProjectChanged?.GetInvocationList();
+            if (handlers == null) return;
+
+            // TEST maska bitowa: bit i = pomin handler i
+            // 1=BranchTag, 2=Merge, 4=Status, 8=RepoBrowser, 16=AutoLock
+            // 31 = wszystkie, 0 = normalnie
+            const int skipMask = 0; // test A: pomin BranchTag + Merge
+
+            var names = new string[handlers.Length];
+            for (int i = 0; i < handlers.Length; i++)
             {
-                if (!IsAliveAndActive) return;
-                OnProjectChanged?.Invoke(project);
-            });
+                var d = (Action<SVNProject>)handlers[i];
+                names[i] = (d.Method.DeclaringType?.Name + "." + d.Method.Name)
+                    .Replace('<', '[').Replace('>', ']');
+            }
+
+            LogPerfSafe($"[PERF] OnProjectChanged dispatch handlers={handlers.Length}: " +
+                        string.Join(", ", names));
+
+            for (int i = 0; i < handlers.Length; i++)
+            {
+                var captured = (Action<SVNProject>)handlers[i];
+
+                if ((skipMask & (1 << i)) != 0)
+                {
+                    LogPerfSafe($"[PERF] OnProjectChanged SKIPPED [{i}] {names[i]}");
+                    continue;
+                }
+
+                UnityMainThreadDispatcher.Enqueue(() =>
+                    InvokeProjectChangedHandler(captured, project));
+            }
+        }
+
+        private void InvokeProjectChangedHandler(Action<SVNProject> handler, SVNProject project)
+        {
+            if (!IsAliveAndActive) return;
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                handler.Invoke(project);
+            }
+            catch (Exception ex)
+            {
+                LogErrorSafe($"[SVNManager] OnProjectChanged handler: {ex.Message}");
+            }
+            watch.Stop();
+
+            string name = (handler.Method.DeclaringType?.Name + "." + handler.Method.Name)
+                .Replace('<', '[').Replace('>', ']');
+            LogPerfSafe($"[PERF] OnProjectChanged {name} sync {watch.ElapsedMilliseconds} ms");
         }
 
         public void RaiseSnapshotChanged(SVNProjectInfoSnapshot snapshot)
         {
             if (!IsAliveAndActive) return;
 
-            UnityMainThreadDispatcher.Enqueue(() =>
+            UnityMainThreadDispatcher.Enqueue(() => InvokeSnapshotChangedSubscribers(snapshot));
+        }
+
+        private void InvokeSnapshotChangedSubscribers(SVNProjectInfoSnapshot snapshot)
+        {
+            if (!IsAliveAndActive) return;
+
+            var handlers = OnSnapshotChanged?.GetInvocationList();
+            if (handlers == null) return;
+
+            foreach (var handler in handlers)
             {
-                if (!IsAliveAndActive) return;
-                OnSnapshotChanged?.Invoke(snapshot);
-            });
+                var captured = (Action<SVNProjectInfoSnapshot>)handler;
+                UnityMainThreadDispatcher.Enqueue(() =>
+                    InvokeSnapshotChangedHandler(captured, snapshot));
+            }
+        }
+
+        private void InvokeSnapshotChangedHandler(
+            Action<SVNProjectInfoSnapshot> handler, SVNProjectInfoSnapshot snapshot)
+        {
+            if (!IsAliveAndActive) return;
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                handler.Invoke(snapshot);
+            }
+            catch (Exception ex)
+            {
+                LogErrorSafe($"[SVNManager] OnSnapshotChanged handler: {ex.Message}");
+            }
+            watch.Stop();
+
+            if (watch.ElapsedMilliseconds > 4)
+            {
+                string name = (handler.Method.DeclaringType?.Name + "." + handler.Method.Name)
+                    .Replace('<', '[').Replace('>', ']');
+                LogLineSafe(
+                    $"<color=#FFAA00>[SVNManager]</color> OnSnapshotChanged " +
+                    $"{name} {watch.ElapsedMilliseconds} ms");
+            }
         }
 
         private void SyncUIToCurrentState()
@@ -1023,14 +1990,19 @@ namespace SVN.Core
             return sb.ToString().Trim();
         }
 
-        public async Task RefreshStatus(bool force = false)
+        public async Task RefreshStatus(bool force = false, bool skipBarInfo = false)
         {
             if (!IsAliveAndActive || string.IsNullOrEmpty(WorkingDir)) return;
 
             if (!Directory.Exists(WorkingDir) || !SVNAssetLocator.IsWorkingCopy(WorkingDir))
             {
-                LogOutputSafe($"<color={SVNColors.Error}>[SVN] Working copy is missing — status refresh skipped.</color>");
-                GetModule<SVNBar>()?.ShowNoWorkingCopy(CurrentProject?.projectName);
+                LogOutputSafe($"<color={SVNColors.Error}>[SVN] Working copy is missing, status refresh skipped.</color>");
+                string missingName = CurrentProject?.projectName;
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    if (!IsAliveAndActive) return;
+                    GetModule<SVNBar>()?.ShowNoWorkingCopy(missingName);
+                });
                 return;
             }
 
@@ -1042,6 +2014,7 @@ namespace SVN.Core
             ScheduleCancelAndDispose(oldCts);
 
             CancellationToken token = newCts.Token;
+            var totalWatch = System.Diagnostics.Stopwatch.StartNew();
 
             try
             {
@@ -1050,11 +2023,20 @@ namespace SVN.Core
                 var statusModule = GetModule<SVNStatus>();
                 if (statusModule == null) return;
 
+                var executeWatch = System.Diagnostics.Stopwatch.StartNew();
                 await statusModule.ExecuteRefreshWithAutoExpand(force: force).ConfigureAwait(false);
+                executeWatch.Stop();
                 if (!IsAliveAndActive || token.IsCancellationRequested) return;
 
-                await PostProcessStatus().ConfigureAwait(false);
+                var postWatch = System.Diagnostics.Stopwatch.StartNew();
+                await PostProcessStatus(skipBarInfo).ConfigureAwait(false);
+                postWatch.Stop();
                 if (!IsAliveAndActive || token.IsCancellationRequested) return;
+
+                totalWatch.Stop();
+                LogPerfSafe($"[PERF] RefreshStatus total={totalWatch.ElapsedMilliseconds} ms, " +
+                            $"execute={executeWatch.ElapsedMilliseconds} ms, " +
+                            $"postProcess={postWatch.ElapsedMilliseconds} ms, force={force}");
 
                 LogLineSafe($"<color={SVNColors.Success}>Status updated successfully.</color>", false);
 
@@ -1092,6 +2074,65 @@ namespace SVN.Core
             catch (Exception e) { LogErrorOutputSafe($"[SVN] Refresh Error: {e.Message}"); }
         }
 
+        private async Task PostProcessStatus(bool skipBarInfo = false)
+        {
+            if (!IsAliveAndActive) return;
+
+            var totalWatch = System.Diagnostics.Stopwatch.StartNew();
+            long conflictMs = 0;
+            long updateMs = 0;
+
+            var statusDict = CurrentStatusDict;
+            bool hasConflict = false;
+            if (statusDict != null)
+            {
+                foreach (var kvp in statusDict)
+                {
+                    string st = kvp.Value.status;
+                    if (!string.IsNullOrEmpty(st) && st.IndexOf('C', StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        hasConflict = true;
+                        break;
+                    }
+                }
+            }
+
+            if (hasConflict)
+            {
+                var conflictWatch = System.Diagnostics.Stopwatch.StartNew();
+                LogErrorOutputSafe("[SVN] Conflicts detected! Opening Resolve panel.");
+
+                UnityMainThreadDispatcher.Enqueue(() =>
+                {
+                    if (!IsAliveAndActive) return;
+                    panelHandler?.Button_OpenResolve();
+                });
+
+                var resolveModule = GetModule<SVNResolve>();
+                if (resolveModule != null)
+                    await resolveModule.RefreshConflictUI().ConfigureAwait(false);
+
+                conflictWatch.Stop();
+                conflictMs = conflictWatch.ElapsedMilliseconds;
+            }
+
+            if (!skipBarInfo)
+            {
+                var updateWatch = System.Diagnostics.Stopwatch.StartNew();
+                await UpdateStatus().ConfigureAwait(false);
+                updateWatch.Stop();
+                updateMs = updateWatch.ElapsedMilliseconds;
+            }
+
+            // Kolorowanie lockow to kosmetyka UI, idzie w tle bez awaitowania.
+            _ = RefreshLocksSafe();
+
+            totalWatch.Stop();
+            LogPerfSafe($"[PERF] PostProcessStatus total={totalWatch.ElapsedMilliseconds} ms, " +
+                        $"conflict={conflictMs} ms, updateStatus={updateMs} ms, " +
+                        $"skipBarInfo={skipBarInfo}, refreshLocks=background");
+        }
+
         public async Task UpdateStatus()
         {
             if (IsUpdateRunning || !IsAliveAndActive) return;
@@ -1123,72 +2164,86 @@ namespace SVN.Core
         {
             if (!IsAliveAndActive) return;
 
-            var statusModule = GetModule<SVNStatus>();
-            if (statusModule == null)
+            if (Interlocked.Exchange(ref _locksRefreshRunning, 1) == 1)
                 return;
 
+            const int LockFetchDelayMs = 600;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                await Task.Yield();
+                var statusModule = GetModule<SVNStatus>();
+                if (statusModule == null)
+                    return;
 
                 string root = WorkingDir;
                 if (string.IsNullOrEmpty(root) || !IsAliveAndActive)
                     return;
 
-                var lockDict = await statusModule.GetLocksDictionaryAsync(root).ConfigureAwait(false);
-                if (lockDict == null || lockDict.Count == 0 || !IsAliveAndActive)
+                Dictionary<string, SVNLockDetails> lockDict;
+                bool fromCache = statusModule.TryGetCachedLocks(root, out lockDict);
+                long fetchMs = 0;
+
+                if (!fromCache)
+                {
+                    // FIX: kolorowanie lockow nie moze zajmowac kolejki svn
+                    // przed handlerami OnProjectChanged. To kosmetyka.
+                    await Task.Delay(LockFetchDelayMs).ConfigureAwait(false);
+                    if (!IsAliveAndActive ||
+                        !string.Equals(WorkingDir, root, StringComparison.OrdinalIgnoreCase))
+                        return;
+
+                    var fetchWatch = System.Diagnostics.Stopwatch.StartNew();
+                    var (ok, fetched, error) = await statusModule.TryGetLocksAsync(root).ConfigureAwait(false);
+                    fetchWatch.Stop();
+                    fetchMs = fetchWatch.ElapsedMilliseconds;
+
+                    if (!ok)
+                    {
+                        // Blad pobrania to nie jest zero lockow.
+                        // Stare kolory zostaja.
+                        LogLineSafe($"<color=#FFAA00>[SVNManager]</color> RefreshLocksSafe fetch failed: {error}");
+                        return;
+                    }
+
+                    lockDict = fetched;
+                }
+
+                if (lockDict == null)
+                    lockDict = new Dictionary<string, SVNLockDetails>(StringComparer.OrdinalIgnoreCase);
+
+                if (!IsAliveAndActive ||
+                    !string.Equals(WorkingDir, root, StringComparison.OrdinalIgnoreCase))
                     return;
 
-                statusModule.ApplyLockColors(statusModule.GetCurrentData(), lockDict);
+                var capturedLocks = lockDict;
 
+                // FIX: kolory nakladane na main threadzie razem z renderem.
+                // Wczesniej watek tla mutowal elementy, gdy main thread
+                // liczyl z nich fingerprint do renderu.
                 UnityMainThreadDispatcher.Enqueue(() =>
                 {
                     if (!IsAliveAndActive) return;
-                    statusModule.RefreshVisibleUIOnly();
+                    if (!string.Equals(WorkingDir, root, StringComparison.OrdinalIgnoreCase)) return;
+
+                    var data = statusModule.GetCurrentData();
+                    if (data == null || data.Count == 0) return;
+
+                    if (statusModule.ApplyLockColors(data, capturedLocks))
+                        statusModule.RefreshVisibleUIOnly();
                 });
+
+                watch.Stop();
+                LogPerfSafe($"[PERF] RefreshLocksSafe {(fromCache ? "cache" : "background")} " +
+                            $"{watch.ElapsedMilliseconds} ms, fetch={fetchMs} ms, locks={lockDict.Count}");
             }
             catch (Exception e)
             {
                 LogErrorOutputSafe($"[SVN] RefreshLocksSafe failed: {e.Message}");
             }
-        }
-
-        private async Task PostProcessStatus()
-        {
-            if (!IsAliveAndActive) return;
-
-            var statusDict = CurrentStatusDict;
-            bool hasConflict = false;
-            if (statusDict != null)
+            finally
             {
-                foreach (var kvp in statusDict)
-                {
-                    string st = kvp.Value.status;
-                    if (!string.IsNullOrEmpty(st) && st.IndexOf('C', StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        hasConflict = true;
-                        break;
-                    }
-                }
+                Interlocked.Exchange(ref _locksRefreshRunning, 0);
             }
-
-            if (hasConflict)
-            {
-                LogErrorOutputSafe("[SVN] Conflicts detected! Opening Resolve panel.");
-
-                UnityMainThreadDispatcher.Enqueue(() =>
-                {
-                    if (!IsAliveAndActive) return;
-                    panelHandler?.Button_OpenResolve();
-                });
-
-                var resolveModule = GetModule<SVNResolve>();
-                if (resolveModule != null)
-                    await resolveModule.RefreshConflictUI().ConfigureAwait(false);
-            }
-
-            await UpdateStatus().ConfigureAwait(false);
-            await RefreshLocksSafe().ConfigureAwait(false);
         }
 
         public async Task PollRepositoryStateAsync()
@@ -1341,87 +2396,126 @@ namespace SVN.Core
         {
             if (svnUI == null) return;
 
-            svnUI.SettingsRepoUrlInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                SynchronizeConnectionSettings(SettingsSource.Settings, url: v);
-            });
+            svnUI.SettingsRepoUrlInput?.onValueChanged.RemoveListener(OnSettingsRepoUrlChanged);
+            svnUI.SettingsRepoUrlInput?.onValueChanged.AddListener(OnSettingsRepoUrlChanged);
 
-            svnUI.SettingsSshKeyPathInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                SynchronizeConnectionSettings(SettingsSource.Settings, key: v);
-            });
+            svnUI.SettingsSshKeyPathInput?.onValueChanged.RemoveListener(OnSettingsSshKeyPathChanged);
+            svnUI.SettingsSshKeyPathInput?.onValueChanged.AddListener(OnSettingsSshKeyPathChanged);
 
-            svnUI.SettingsWorkingDirInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                SynchronizeConnectionSettings(SettingsSource.Settings, workingDirValue: v);
-            });
+            svnUI.SettingsWorkingDirInput?.onValueChanged.RemoveListener(OnSettingsWorkingDirChanged);
+            svnUI.SettingsWorkingDirInput?.onValueChanged.AddListener(OnSettingsWorkingDirChanged);
 
-            svnUI.CheckoutRepoUrlInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                SynchronizeConnectionSettings(SettingsSource.Checkout, url: v);
-            });
+            svnUI.CheckoutRepoUrlInput?.onValueChanged.RemoveListener(OnCheckoutRepoUrlChanged);
+            svnUI.CheckoutRepoUrlInput?.onValueChanged.AddListener(OnCheckoutRepoUrlChanged);
 
-            svnUI.CheckoutDestFolderInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                SynchronizeConnectionSettings(SettingsSource.Checkout, workingDirValue: v);
-            });
+            svnUI.CheckoutDestFolderInput?.onValueChanged.RemoveListener(OnCheckoutDestFolderChanged);
+            svnUI.CheckoutDestFolderInput?.onValueChanged.AddListener(OnCheckoutDestFolderChanged);
 
-            svnUI.CheckoutPrivateKeyInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                SynchronizeConnectionSettings(SettingsSource.Checkout, key: v);
-            });
+            svnUI.CheckoutPrivateKeyInput?.onValueChanged.RemoveListener(OnCheckoutPrivateKeyChanged);
+            svnUI.CheckoutPrivateKeyInput?.onValueChanged.AddListener(OnCheckoutPrivateKeyChanged);
 
-            svnUI.LoadRepoUrlInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                SynchronizeConnectionSettings(SettingsSource.Load, url: v);
-            });
+            svnUI.LoadRepoUrlInput?.onValueChanged.RemoveListener(OnLoadRepoUrlChanged);
+            svnUI.LoadRepoUrlInput?.onValueChanged.AddListener(OnLoadRepoUrlChanged);
 
-            svnUI.LoadDestFolderInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                SynchronizeConnectionSettings(SettingsSource.Load, workingDirValue: v);
-            });
+            svnUI.LoadDestFolderInput?.onValueChanged.RemoveListener(OnLoadDestFolderChanged);
+            svnUI.LoadDestFolderInput?.onValueChanged.AddListener(OnLoadDestFolderChanged);
 
-            svnUI.LoadPrivateKeyInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                SynchronizeConnectionSettings(SettingsSource.Load, key: v);
-            });
+            svnUI.LoadPrivateKeyInput?.onValueChanged.RemoveListener(OnLoadPrivateKeyChanged);
+            svnUI.LoadPrivateKeyInput?.onValueChanged.AddListener(OnLoadPrivateKeyChanged);
 
-            svnUI.SettingsMergeToolPathInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                MergeToolPath = v.Trim();
-                DebounceSaveProject();
-            });
+            svnUI.SettingsMergeToolPathInput?.onValueChanged.RemoveListener(OnSettingsMergeToolPathChanged);
+            svnUI.SettingsMergeToolPathInput?.onValueChanged.AddListener(OnSettingsMergeToolPathChanged);
 
-            svnUI.SettingsResolveToolPathInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                ResolveToolPath = v.Trim();
-                DebounceSaveProject();
-            });
+            svnUI.SettingsResolveToolPathInput?.onValueChanged.RemoveListener(OnSettingsResolveToolPathChanged);
+            svnUI.SettingsResolveToolPathInput?.onValueChanged.AddListener(OnSettingsResolveToolPathChanged);
 
-            svnUI.SettingsDiffToolPathInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                DiffToolPath = v.Trim();
-                DebounceSaveProject();
-            });
+            svnUI.SettingsDiffToolPathInput?.onValueChanged.RemoveListener(OnSettingsDiffToolPathChanged);
+            svnUI.SettingsDiffToolPathInput?.onValueChanged.AddListener(OnSettingsDiffToolPathChanged);
 
-            svnUI.SettingsBlameToolPathInput?.onValueChanged.AddListener(v =>
-            {
-                if (_ignoreSync || _isApplyingSnapshot) return;
-                BlameToolPath = v.Trim();
-                DebounceSaveProject();
-            });
+            svnUI.SettingsBlameToolPathInput?.onValueChanged.RemoveListener(OnSettingsBlameToolPathChanged);
+            svnUI.SettingsBlameToolPathInput?.onValueChanged.AddListener(OnSettingsBlameToolPathChanged);
+        }
+
+        private void OnSettingsRepoUrlChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            SynchronizeConnectionSettings(SettingsSource.Settings, url: v);
+        }
+
+        private void OnSettingsSshKeyPathChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            SynchronizeConnectionSettings(SettingsSource.Settings, key: v);
+        }
+
+        private void OnSettingsWorkingDirChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            SynchronizeConnectionSettings(SettingsSource.Settings, workingDirValue: v);
+        }
+
+        private void OnCheckoutRepoUrlChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            SynchronizeConnectionSettings(SettingsSource.Checkout, url: v);
+        }
+
+        private void OnCheckoutDestFolderChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            SynchronizeConnectionSettings(SettingsSource.Checkout, workingDirValue: v);
+        }
+
+        private void OnCheckoutPrivateKeyChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            SynchronizeConnectionSettings(SettingsSource.Checkout, key: v);
+        }
+
+        private void OnLoadRepoUrlChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            SynchronizeConnectionSettings(SettingsSource.Load, url: v);
+        }
+
+        private void OnLoadDestFolderChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            SynchronizeConnectionSettings(SettingsSource.Load, workingDirValue: v);
+        }
+
+        private void OnLoadPrivateKeyChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            SynchronizeConnectionSettings(SettingsSource.Load, key: v);
+        }
+
+        private void OnSettingsMergeToolPathChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            MergeToolPath = (v ?? string.Empty).Trim();
+            DebounceSaveProject();
+        }
+
+        private void OnSettingsResolveToolPathChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            ResolveToolPath = (v ?? string.Empty).Trim();
+            DebounceSaveProject();
+        }
+
+        private void OnSettingsDiffToolPathChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            DiffToolPath = (v ?? string.Empty).Trim();
+            DebounceSaveProject();
+        }
+
+        private void OnSettingsBlameToolPathChanged(string v)
+        {
+            if (_ignoreSync || _isApplyingSnapshot) return;
+            BlameToolPath = (v ?? string.Empty).Trim();
+            DebounceSaveProject();
         }
 
         private void DebounceSaveProject()
@@ -1683,6 +2777,24 @@ namespace SVN.Core
 
         private async Task<bool> VerifySvnClientInstalledAsync()
         {
+            // FIX: --version przy kazdym starcie to spawn procesu przed
+            // LoadProject. Swiezy cache (<24 h) pomija go calkowicie.
+            try
+            {
+                string cached = SVNPrefs.GetString("SVN_CachedClientVersion", string.Empty);
+                int sep = cached.LastIndexOf('|');
+                if (sep > 0 &&
+                    long.TryParse(cached.Substring(sep + 1), NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out long ticks) &&
+                    DateTime.UtcNow - new DateTime(ticks, DateTimeKind.Utc) < TimeSpan.FromHours(24))
+                {
+                    SvnClientAvailable = true;
+                    LogPerfSafe($"[PERF] VerifySvnClient cache v{cached.Substring(0, sep)}");
+                    return true;
+                }
+            }
+            catch { }
+
             try
             {
                 string version = await SvnRunner.RunAsync(
@@ -1700,6 +2812,13 @@ namespace SVN.Core
                 {
                     SvnClientAvailable = true;
                     LogOutputSafe($"<color=green>[SVN] SVN client detected: v{version.Trim()}</color>");
+                    try
+                    {
+                        SVNPrefs.SetString(
+                            "SVN_CachedClientVersion",
+                            version.Trim() + "|" + DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture));
+                    }
+                    catch { }
                 }
             }
             catch (System.ComponentModel.Win32Exception wex)

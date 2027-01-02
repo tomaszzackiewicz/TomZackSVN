@@ -5,6 +5,8 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace SVN.Core
 {
@@ -19,6 +21,20 @@ namespace SVN.Core
     {
         private static volatile string _cachedAppVersion;
         private static volatile bool _appVersionCaptureAttempted;
+        private static volatile string _persistentDataPath;
+
+        // FIX: wersja svn jest stala miedzy uruchomieniami, wiec trzymamy
+        // ja w PlayerPrefs. Snapshot nigdy nie czeka na proces
+        // svn --version, a odswiezenie w tle idzie dopiero, gdy
+        // SvnRunner nie ma aktywnych operacji. Wczesniej await na
+        // versionTask po getInfo dokladal do bara do 81 ms, bo proces
+        // wersji konczyl sie ostatni sposrod rownoleglych procesow svn.
+        private const string SvnVersionPrefsKey = "SVNBar.SvnVersion";
+        private const int SvnVersionRefreshMaxIdleWaitMs = 15000;
+        private static volatile string _persistedSvnVersion;
+        private static volatile bool _persistedSvnVersionCaptureAttempted;
+        private const string SvnVersionPrefsTimeKey = "SVNBar.SvnVersionUnixSeconds";
+        private const long SvnVersionRefreshIntervalSeconds = 7L * 24L * 60L * 60L;
 
         private const int MonitorIntervalMs = 20000;
         private const int MonitorBusyDelayMs = 3000;
@@ -29,11 +45,23 @@ namespace SVN.Core
         private const int SizeCacheTtlSeconds = 300;
         private const int HeavyCacheTtlSeconds = 60;
 
-        private string _svnVersionCached = "";
+        private volatile string _svnVersionCached = "";
+        private static long _persistedSvnVersionUnixSeconds;
 
-        private Task<string> _svnVersionTask;
-        private string _svnVersionCacheKey = "";
+        private Task _svnVersionTask;
         private readonly object _svnVersionLock = new object();
+
+        private const int HeavyCacheV2TtlSeconds = 60;
+
+        private readonly object _heavyCacheV2Lock = new object();
+
+        private readonly Dictionary<string, (DateTime time, string remoteRevision, bool isOutdated, bool checkoutIncomplete)> _heavyCacheV2 =
+            new Dictionary<string, (DateTime time, string remoteRevision, bool isOutdated, bool checkoutIncomplete)>(
+                StringComparer.OrdinalIgnoreCase);
+
+        private readonly Dictionary<string, (DateTime time, string infoPath)>
+    _infoPathCache = new();
+        private readonly object _infoPathCacheLock = new object();
 
         private readonly Dictionary<string, (DateTime time, string working, string total)>
             _sizeCache = new();
@@ -69,6 +97,8 @@ namespace SVN.Core
         private int _monitorScanFlag;
 
         private volatile bool _disposed;
+        private int _tickCount;
+        private bool _prewarmDone;
 
         // FIX: ciezkie sprawdzenia (HEAD, status -u, status, skan rozmiaru)
         // maja cache i flage wymuszenia. Bez tego kazde ShowProjectInfo
@@ -84,11 +114,25 @@ namespace SVN.Core
         public SVNBar(SVNUI ui, SVNManager manager) : base(ui, manager)
         {
             CaptureAppVersionOnMainThread();
-            PrewarmStatusText();
+            CapturePersistedSvnVersionOnMainThread();
+
+            if (!string.IsNullOrWhiteSpace(_persistedSvnVersion))
+                _svnVersionCached = _persistedSvnVersion;
         }
 
         private static void CaptureAppVersionOnMainThread()
         {
+            if (string.IsNullOrWhiteSpace(_persistentDataPath))
+            {
+                try
+                {
+                    _persistentDataPath = Application.persistentDataPath;
+                }
+                catch
+                {
+                }
+            }
+
             if (_appVersionCaptureAttempted)
                 return;
 
@@ -104,44 +148,246 @@ namespace SVN.Core
             }
         }
 
-        // FIX: pierwszy kontakt z SVNColors, JIT SetLoadingContent i pierwsze
-        // ustawienie tekstu TMP (rich text, glif ●, font atlas, layout)
-        // kosztowaly 39 ms w klatce startowej. Tu robimy to w Awake,
-        // przed pierwsza klatka, i przywracamy oryginalny tekst.
-        private void PrewarmStatusText()
+        private static void CapturePersistedSvnVersionOnMainThread()
+        {
+            if (_persistedSvnVersionCaptureAttempted)
+                return;
+
+            _persistedSvnVersionCaptureAttempted = true;
+
+            try
+            {
+                string version = PlayerPrefs.GetString(SvnVersionPrefsKey, string.Empty);
+                _persistedSvnVersion = string.IsNullOrWhiteSpace(version)
+                    ? string.Empty
+                    : version.Trim();
+
+                string stamp = PlayerPrefs.GetString(SvnVersionPrefsTimeKey, string.Empty);
+                long parsed = long.TryParse(stamp, out long value) ? value : 0;
+                Interlocked.Exchange(ref _persistedSvnVersionUnixSeconds, parsed);
+            }
+            catch
+            {
+                _persistedSvnVersion = string.Empty;
+                Interlocked.Exchange(ref _persistedSvnVersionUnixSeconds, 0);
+            }
+        }
+
+        // FIX: etapy prewarmu. 0 to loading jak dotychczas, 1 to tresc
+        // Updating, 2 to Normal w wariancie outdated, 3 to Normal
+        // w wariancie incomplete. Kazdy etap w osobnej klatce, koszt
+        // widac w logu per etap. Tresc widoczna jest przywracana
+        // w tej samej klatce, wiec nie ma migotania.
+        private void PrewarmStatusText(int stage)
         {
             try
             {
-                SetLoadingContent("Project");
+                if (_state != BarState.Idle)
+                    return;
 
                 var text = svnUI?.StatusInfoText;
                 if (text == null)
                     return;
 
-                string original = text.text ?? string.Empty;
-
-                string warm;
-                lock (_renderLock)
+                if (stage == 0)
                 {
-                    warm = _desiredContent;
+                    string current = text.text ?? string.Empty;
+                    string desired;
+                    lock (_renderLock)
+                    {
+                        desired = _desiredContent;
+                    }
+
+                    if (!string.IsNullOrEmpty(desired) &&
+                        !string.Equals(desired, current, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+
+                    SetLoadingContent("Project");
+
+                    string warm;
+                    lock (_renderLock)
+                    {
+                        warm = _desiredContent;
+                    }
+
+                    text.text = warm;
+                    text.ForceMeshUpdate();
+
+                    lock (_renderLock)
+                    {
+                        _lastRenderedContent = warm;
+                    }
+
+                    watch.Stop();
+                    LogWarningSafe($"[PERF] SVNBar prewarm loading {watch.ElapsedMilliseconds} ms");
+                    return;
                 }
 
-                text.text = warm;
-                text.ForceMeshUpdate();
-
-                text.text = original;
-                text.ForceMeshUpdate();
-
-                lock (_renderLock)
+                if (stage == 1)
                 {
-                    _desiredContent = original;
-                    _lastRenderedContent = original;
+                    var snapshot = GetCurrentSnapshotSafe();
+
+                    string projectName =
+                        KnownBarValue(snapshot?.ProjectName) ??
+                        KnownBarValue(svnManager?.CurrentProject?.projectName) ??
+                        "Project";
+
+                    string workingSize = HasValidSizes(snapshot)
+                        ? snapshot.WorkingCopySize
+                        : "123.45 MB";
+
+                    string totalSize = HasValidSizes(snapshot)
+                        ? snapshot.RepoTotalSize
+                        : "678.90 GB";
+
+                    PrewarmBarContent(
+                        BuildUpdatingContent(projectName, workingSize, totalSize),
+                        "updating");
+
+                    // JIT sciezki BeginUpdate bez skutkow ubocznych:
+                    // monitor z pustym katalogiem nic nie skanuje,
+                    // a RunSizeMonitor z anulowanym tokenem konczy sie
+                    // na pierwszym await.
+                    try
+                    {
+                        StartSizeMonitor(string.Empty);
+                        StopSizeMonitor();
+
+                        using (var cts = new CancellationTokenSource())
+                        {
+                            cts.Cancel();
+                            _ = RunSizeMonitor("C:/Project", cts.Token);
+                        }
+                    }
+                    catch
+                    {
+                    }
+
+                    return;
+                }
+
+                if (stage == 2)
+                {
+                    PrewarmBarContent(
+                        BuildNormalContent(
+                            BuildPrewarmSnapshot(outdated: true, incomplete: false),
+                            false),
+                        "normal-outdated");
+                    return;
+                }
+
+                if (stage == 3)
+                {
+                    PrewarmBarContent(
+                        BuildNormalContent(
+                            BuildPrewarmSnapshot(outdated: false, incomplete: true),
+                            false),
+                        "normal-incomplete");
                 }
             }
             catch
             {
                 // Prewarm is best effort only.
             }
+        }
+
+        private void PrewarmBarContent(string warmContent, string label)
+        {
+            if (string.IsNullOrEmpty(warmContent))
+                return;
+
+            var text = svnUI?.StatusInfoText;
+            if (text == null)
+                return;
+
+            string originalText = text.text ?? string.Empty;
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+
+            text.text = warmContent;
+            text.ForceMeshUpdate();
+
+            string restore;
+            lock (_renderLock)
+            {
+                restore = _desiredContent;
+            }
+
+            if (string.IsNullOrEmpty(restore))
+                restore = originalText;
+
+            if (!string.Equals(restore, warmContent, StringComparison.Ordinal))
+            {
+                text.text = restore;
+                text.ForceMeshUpdate();
+            }
+
+            lock (_renderLock)
+            {
+                _lastRenderedContent = restore;
+            }
+
+            watch.Stop();
+            LogWarningSafe($"[PERF] SVNBar prewarm {label} {watch.ElapsedMilliseconds} ms");
+        }
+
+        private SVNProjectInfoSnapshot BuildPrewarmSnapshot(bool outdated, bool incomplete)
+        {
+            var current = GetCurrentSnapshotSafe();
+
+            long revision = long.TryParse(current?.Revision?.Trim(), out long parsed)
+                ? parsed
+                : 323;
+
+            return new SVNProjectInfoSnapshot
+            {
+                ProjectName =
+                    KnownBarValue(current?.ProjectName) ??
+                    KnownBarValue(svnManager?.CurrentProject?.projectName) ??
+                    "Project",
+                WorkingDir =
+                    KnownBarValue(current?.WorkingDir) ??
+                    KnownBarValue(svnManager?.WorkingDir) ??
+                    "C:/Project",
+                Revision = revision.ToString(),
+                Author = KnownBarValue(current?.Author) ?? "author",
+                Date =
+                    KnownBarValue(current?.Date) ??
+                    "2027-01-02 12:34:56 +0100 (Sat, 02 Jan 2027)",
+                Branch = KnownBarValue(current?.Branch) ?? "trunk",
+                Server = KnownBarValue(current?.Server) ?? "127.0.0.1",
+                RelativeUrl = KnownBarValue(current?.RelativeUrl) ?? "^/trunk",
+                Url = KnownBarValue(current?.Url) ?? "svn+ssh://127.0.0.1/repo/trunk",
+                RepoRoot = KnownBarValue(current?.RepoRoot) ?? "svn+ssh://127.0.0.1/repo",
+                WorkingCopySize = HasValidSizes(current)
+                    ? current.WorkingCopySize
+                    : "123.45 MB",
+                RepoTotalSize = HasValidSizes(current)
+                    ? current.RepoTotalSize
+                    : "678.90 GB",
+                CurrentUser =
+                    KnownBarValue(current?.CurrentUser) ??
+                    KnownBarValue(svnManager?.CurrentUserName) ??
+                    "user",
+                AppVersion =
+                    KnownBarValue(current?.AppVersion) ??
+                    KnownBarValue(_cachedAppVersion) ??
+                    "1.0.0",
+                SvnVersion =
+                    KnownBarValue(current?.SvnVersion) ??
+                    KnownBarValue(_svnVersionCached) ??
+                    "1.14.5",
+                RemoteRevision = (revision + 1).ToString(),
+                IsOutdated = outdated,
+                CheckoutIncomplete = incomplete,
+                UpdateInterrupted = false,
+                UpdateInterruptedReason = null,
+                IsValid = true
+            };
         }
 
         private bool IsInactive() => _disposed || SVNLogBridge.IsShuttingDown;
@@ -154,7 +400,7 @@ namespace SVN.Core
                 ref _snapshotCts,
                 newCts);
 
-            SVNShared.CancelAndDisposeLater(oldCts);
+            CancelLaterOffMainThread(oldCts, "snapshot");
 
             return newCts;
         }
@@ -165,7 +411,52 @@ namespace SVN.Core
                 ref _snapshotCts,
                 null);
 
-            SVNShared.CancelAndDisposeLater(oldCts);
+            CancelLaterOffMainThread(oldCts, "snapshot");
+        }
+
+        // FIX: Cancel() wykonuje callbacki zarejestrowane na tokenie
+        // synchronicznie na watku wywolujacym. Token snapshotu trafia
+        // do SvnRunner (getInfo, HEAD, status w FillHeavy), wiec
+        // anulowanie z BeginUpdate placilo na glownym watku za
+        // zabijanie procesow svn (cancel=113 ms przy kliknieciu
+        // Update w trakcie lock-fetch). Exchange powyzej juz
+        // uniewaznia stare zadanie (IsCurrentSnapshotRequest),
+        // wiec samo Cancel moze pojsc na threadpool. Przy zamykaniu
+        // aplikacji anulujemy synchronicznie, zeby zdazyc przed
+        // wyjsciem z procesu.
+        private static void CancelLaterOffMainThread(
+            CancellationTokenSource cts,
+            string label)
+        {
+            if (cts == null)
+                return;
+
+            if (SVNLogBridge.IsShuttingDown)
+            {
+                SVNShared.CancelAndDisposeLater(cts);
+                return;
+            }
+
+            _ = Task.Run(() =>
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+
+                try
+                {
+                    SVNShared.CancelAndDisposeLater(cts);
+                }
+                catch
+                {
+                }
+
+                watch.Stop();
+
+                if (watch.ElapsedMilliseconds >= 16)
+                {
+                    LogWarningSafe(
+                        $"[PERF] SVNBar cancel-bg {label}={watch.ElapsedMilliseconds} ms");
+                }
+            });
         }
 
         private bool IsCurrentSnapshotRequest(CancellationTokenSource cts)
@@ -187,6 +478,16 @@ namespace SVN.Core
 
             lock (_snapshotLock)
             {
+                // Snapshot mogl powstac, zanim odswiezenie wersji w tle
+                // sie skonczylo. Uzupelniamy z cache przy ustawianiu.
+                if (snapshot != null &&
+                    (string.IsNullOrWhiteSpace(snapshot.SvnVersion) ||
+                     snapshot.SvnVersion == "...") &&
+                    !string.IsNullOrWhiteSpace(_svnVersionCached))
+                {
+                    snapshot.SvnVersion = _svnVersionCached;
+                }
+
                 manager.CurrentSnapshot = snapshot;
             }
         }
@@ -294,9 +595,41 @@ namespace SVN.Core
         public void Tick()
         {
             CaptureAppVersionOnMainThread();
+            CapturePersistedSvnVersionOnMainThread();
+
+            if (string.IsNullOrWhiteSpace(_svnVersionCached) &&
+                !string.IsNullOrWhiteSpace(_persistedSvnVersion))
+            {
+                _svnVersionCached = _persistedSvnVersion;
+            }
 
             if (IsInactive() || svnUI?.StatusInfoText == null)
                 return;
+
+            // FIX: prewarm rozlozony na klatki 3, 5, 7 i 9. Wczesniej
+            // rozgrzewany byl tylko loading, wiec pierwszy render tresci
+            // Updating po starcie placil za glify, tagi rich text i mesh
+            // w klatce klikniecia Update, w trakcie lock-fetch.
+            if (!_prewarmDone)
+            {
+                ++_tickCount;
+
+                int stage = -1;
+                if (_tickCount == 3)
+                    stage = 0;
+                else if (_tickCount == 5)
+                    stage = 1;
+                else if (_tickCount == 7)
+                    stage = 2;
+                else if (_tickCount == 9)
+                {
+                    stage = 3;
+                    _prewarmDone = true;
+                }
+
+                if (stage >= 0)
+                    PrewarmStatusText(stage);
+            }
 
             string content;
             string lastRendered;
@@ -311,10 +644,19 @@ namespace SVN.Core
             {
                 try
                 {
-                    // FIX: nie ustawiamy tekstu, jesli TMP juz go pokazuje.
-                    // Kazde ustawienie to przebudowa layoutu canvasu.
                     if (!string.Equals(svnUI.StatusInfoText.text, content, StringComparison.Ordinal))
+                    {
+                        var textWatch = System.Diagnostics.Stopwatch.StartNew();
                         svnUI.StatusInfoText.text = content;
+                        textWatch.Stop();
+
+                        if (textWatch.ElapsedMilliseconds >= 16)
+                        {
+                            LogWarningSafe(
+                                $"[PERF] SVNBar Tick text set {textWatch.ElapsedMilliseconds} ms, " +
+                                $"len={content.Length}, state={_state}");
+                        }
+                    }
 
                     lock (_renderLock)
                     {
@@ -368,10 +710,10 @@ namespace SVN.Core
         }
 
         public async Task ShowProjectInfo(
-            SVNProject svnProject,
-            string path,
-            bool forceOutdatedCheck = false,
-            bool isRefreshing = false)
+    SVNProject svnProject,
+    string path,
+    bool forceOutdatedCheck = false,
+    bool isRefreshing = false)
         {
             if (IsInactive() || _state != BarState.Idle)
                 return;
@@ -412,7 +754,8 @@ namespace SVN.Core
                     path,
                     token,
                     scheduleHeavyData: false,
-                    ownerCts: requestCts).ConfigureAwait(false);
+                    ownerCts: requestCts,
+                    useCachedInfo: true).ConfigureAwait(false);
 
                 token.ThrowIfCancellationRequested();
 
@@ -521,65 +864,232 @@ namespace SVN.Core
             if (IsInactive() || _state != BarState.Idle)
                 return;
 
+            var totalWatch = System.Diagnostics.Stopwatch.StartNew();
+            var stepWatch = System.Diagnostics.Stopwatch.StartNew();
+
             _state = BarState.Updating;
 
             CancelSnapshotWork();
+            long cancelMs = stepWatch.ElapsedMilliseconds;
+            stepWatch.Restart();
 
             string workingDir = svnManager?.WorkingDir;
-            EnsureSnapshotMetadataSafe(projectName, workingDir, replaceIfDifferent: true);
-
             var snapshot = GetCurrentSnapshotSafe();
+            long getSnapshotMs = stepWatch.ElapsedMilliseconds;
+            stepWatch.Restart();
+
+            // FIX: snapshot z InitializeActiveProject juz ma metadata
+            // tego projektu. Ensure z replaceIfDifferent robil przy
+            // wczesnym kliknieciu synchroniczna robote na glownym watku,
+            // mimo ze BeginUpdate potrzebuje snapshotu tylko do wyswietlenia.
+            bool snapshotMatches =
+                snapshot != null &&
+                snapshot.IsValid &&
+                (string.IsNullOrWhiteSpace(projectName) ||
+                 string.Equals(
+                     snapshot.ProjectName?.Trim(),
+                     projectName.Trim(),
+                     StringComparison.OrdinalIgnoreCase)) &&
+                (string.IsNullOrWhiteSpace(workingDir) ||
+                 string.Equals(
+                     snapshot.WorkingDir?.Trim().TrimEnd('\\', '/'),
+                     workingDir.Trim().TrimEnd('\\', '/'),
+                     StringComparison.OrdinalIgnoreCase));
+
+            long ensureMs = 0;
+            if (!snapshotMatches)
+            {
+                EnsureSnapshotMetadataSafe(projectName, workingDir, replaceIfDifferent: true);
+                snapshot = GetCurrentSnapshotSafe();
+                ensureMs = stepWatch.ElapsedMilliseconds;
+                stepWatch.Restart();
+            }
+
             string size = snapshot?.WorkingCopySize ?? "...";
             string total = snapshot?.RepoTotalSize ?? "...";
 
             SetContent(
                 BuildUpdatingContent(projectName, size, total),
                 "BeginUpdate");
+            long setContentMs = stepWatch.ElapsedMilliseconds;
+            stepWatch.Restart();
 
             StartSizeMonitor(workingDir);
+            long startMonitorMs = stepWatch.ElapsedMilliseconds;
+
+            totalWatch.Stop();
+            LogWarningSafe(
+                $"[PERF] SVNBar BeginUpdate sync={totalWatch.ElapsedMilliseconds} ms, " +
+                $"cancel={cancelMs} ms, getSnapshot={getSnapshotMs} ms, " +
+                $"ensure={ensureMs} ms, setContent={setContentMs} ms, " +
+                $"startMonitor={startMonitorMs} ms, " +
+                $"snapshotMatches={snapshotMatches}, " +
+                $"prewarmDone={_prewarmDone}, tick={_tickCount}");
         }
 
-        public async Task EndUpdate(
-            SVNProjectInfoSnapshot fallbackSnapshot)
+        public Task EndUpdate(SVNProjectInfoSnapshot snapshot, string projectName = null)
         {
+            string workingDir = snapshot?.WorkingDir;
+
+            if (string.IsNullOrWhiteSpace(workingDir))
+                workingDir = svnManager?.WorkingDir;
+
+            if (string.IsNullOrWhiteSpace(projectName))
+                projectName = snapshot?.ProjectName;
+
+            return EndUpdateCore(workingDir, projectName, snapshot);
+        }
+
+        public Task EndUpdate(string workingDir, string projectName = null)
+        {
+            return EndUpdateCore(workingDir, projectName, null);
+        }
+
+        private async Task EndUpdateCore(
+    string workingDir,
+    string projectName,
+    SVNProjectInfoSnapshot fallbackSnapshotInput)
+        {
+            var endUpdateWatch = System.Diagnostics.Stopwatch.StartNew();
+
             if (IsInactive())
                 return;
 
-            _state = BarState.PostUpdate;
+            if (string.IsNullOrWhiteSpace(workingDir))
+                workingDir = svnManager?.WorkingDir;
 
+            if (string.IsNullOrWhiteSpace(projectName))
+                projectName = svnManager?.CurrentProject?.projectName;
+
+            if (string.IsNullOrWhiteSpace(projectName))
+                projectName = GetCurrentSnapshotSafe()?.ProjectName;
+
+            _state = BarState.PostUpdate;
             StopSizeMonitor();
             CancelSnapshotWork();
-
-            var postUpdateCts = ReplaceSnapshotCts();
-            CancellationToken token = postUpdateCts.Token;
-
-            ClearSizeCache();
             _checkoutIncomplete = false;
 
-            var manager = svnManager;
+            bool hasReusableSnapshot = TryBuildReusablePostUpdateSnapshot(
+                fallbackSnapshotInput,
+                workingDir,
+                projectName,
+                out SVNProjectInfoSnapshot reusableSnapshot,
+                out bool revisionUnchanged,
+                out string reuseRejectReason);
 
-            string workingDir =
-                !string.IsNullOrWhiteSpace(fallbackSnapshot?.WorkingDir)
-                    ? fallbackSnapshot.WorkingDir
-                    : manager?.WorkingDir;
+            if (revisionUnchanged)
+            {
+                _sizeScanForced = false;
+                _heavyScanForced = false;
+            }
+            else
+            {
+                ClearSizeCache();
+            }
 
-            string projectName =
-                !string.IsNullOrWhiteSpace(fallbackSnapshot?.ProjectName)
-                    ? fallbackSnapshot.ProjectName
-                    : manager?.CurrentProject?.projectName ?? "Project";
+            var postUpdateCts = ReplaceSnapshotCts();
+            var token = postUpdateCts.Token;
+            string endUpdateSource = "unknown";
 
             try
             {
-                SVNProjectInfoSnapshot freshSnapshot = null;
+                SVNProjectInfoSnapshot snapshotToRender =
+                    hasReusableSnapshot ? reusableSnapshot : null;
 
-                if (!string.IsNullOrWhiteSpace(workingDir))
+                if (snapshotToRender != null)
                 {
-                    freshSnapshot = await BuildSnapshotAsync(
-                        null,
-                        workingDir,
-                        token,
-                        scheduleHeavyData: false,
-                        ownerCts: postUpdateCts).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(projectName))
+                        snapshotToRender.ProjectName = projectName;
+
+                    snapshotToRender.WorkingDir = workingDir;
+
+                    string interruptReason =
+                        svnManager?.GetUpdateInterruptedReason(workingDir);
+
+                    snapshotToRender.UpdateInterrupted =
+                        !string.IsNullOrEmpty(interruptReason);
+
+                    snapshotToRender.UpdateInterruptedReason = interruptReason;
+                }
+                else if (!string.IsNullOrWhiteSpace(workingDir))
+                {
+                    var freshSnapshot = await BuildSnapshotAsync(
+                            null,
+                            workingDir,
+                            token,
+                            false,
+                            postUpdateCts)
+                        .ConfigureAwait(false);
+
+                    token.ThrowIfCancellationRequested();
+
+                    if (!IsInactive() &&
+                        IsCurrentSnapshotRequest(postUpdateCts) &&
+                        freshSnapshot != null &&
+                        freshSnapshot.IsValid)
+                    {
+                        if (!string.IsNullOrWhiteSpace(projectName))
+                            freshSnapshot.ProjectName = projectName;
+
+                        freshSnapshot.WorkingDir = workingDir;
+                        freshSnapshot.RemoteRevision = null;
+                        freshSnapshot.IsOutdated = false;
+                        freshSnapshot.CheckoutIncomplete = false;
+
+                        string interruptReason =
+                            svnManager?.GetUpdateInterruptedReason(workingDir);
+
+                        freshSnapshot.UpdateInterrupted =
+                            !string.IsNullOrEmpty(interruptReason);
+
+                        freshSnapshot.UpdateInterruptedReason = interruptReason;
+
+                        snapshotToRender = freshSnapshot;
+                    }
+                }
+
+                if (snapshotToRender == null)
+                {
+                    var fallbackSnapshot = fallbackSnapshotInput;
+
+                    if (fallbackSnapshot != null &&
+                        !string.IsNullOrWhiteSpace(fallbackSnapshot.WorkingDir) &&
+                        !string.IsNullOrWhiteSpace(workingDir) &&
+                        !string.Equals(
+                            NormalizeCacheKey(fallbackSnapshot.WorkingDir),
+                            NormalizeCacheKey(workingDir),
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        fallbackSnapshot = null;
+                    }
+
+                    if (fallbackSnapshot == null)
+                        fallbackSnapshot = GetCurrentSnapshotSafe();
+
+                    if (fallbackSnapshot != null &&
+                        !string.IsNullOrWhiteSpace(workingDir) &&
+                        Directory.Exists(workingDir) &&
+                        SvnPathUtils.IsInsideWorkingCopy(workingDir))
+                    {
+                        if (!string.IsNullOrWhiteSpace(projectName))
+                            fallbackSnapshot.ProjectName = projectName;
+
+                        fallbackSnapshot.WorkingDir = workingDir;
+                        fallbackSnapshot.IsValid = true;
+                        fallbackSnapshot.RemoteRevision = null;
+                        fallbackSnapshot.IsOutdated = false;
+                        fallbackSnapshot.CheckoutIncomplete = false;
+
+                        string interruptReason =
+                            svnManager?.GetUpdateInterruptedReason(workingDir);
+
+                        fallbackSnapshot.UpdateInterrupted =
+                            !string.IsNullOrEmpty(interruptReason);
+
+                        fallbackSnapshot.UpdateInterruptedReason = interruptReason;
+
+                        snapshotToRender = fallbackSnapshot;
+                    }
                 }
 
                 token.ThrowIfCancellationRequested();
@@ -587,87 +1097,53 @@ namespace SVN.Core
                 if (IsInactive() || !IsCurrentSnapshotRequest(postUpdateCts))
                     return;
 
-                SVNProjectInfoSnapshot snapshotToRender = null;
-
-                if (freshSnapshot != null && freshSnapshot.IsValid)
-                {
-                    snapshotToRender = freshSnapshot;
-
-                    if (!string.IsNullOrWhiteSpace(fallbackSnapshot?.ProjectName))
-                        snapshotToRender.ProjectName = fallbackSnapshot.ProjectName;
-
-                    snapshotToRender.WorkingDir = workingDir;
-                    snapshotToRender.RemoteRevision = null;
-                    snapshotToRender.IsOutdated = false;
-
-                    string interruptReason =
-                        manager?.GetUpdateInterruptedReason(workingDir);
-
-                    snapshotToRender.UpdateInterrupted =
-                        !string.IsNullOrEmpty(interruptReason);
-
-                    snapshotToRender.UpdateInterruptedReason =
-                        interruptReason;
-                }
-                else if (fallbackSnapshot != null)
-                {
-                    snapshotToRender = fallbackSnapshot;
-
-                    if (string.IsNullOrWhiteSpace(snapshotToRender.WorkingDir))
-                        snapshotToRender.WorkingDir = workingDir;
-
-                    string fallbackPath = snapshotToRender.WorkingDir;
-
-                    bool validWorkingCopy =
-                        !string.IsNullOrWhiteSpace(fallbackPath) &&
-                        Directory.Exists(fallbackPath) &&
-                        SVNAssetLocator.IsWorkingCopy(fallbackPath);
-
-                    snapshotToRender.IsValid = validWorkingCopy;
-
-                    if (validWorkingCopy)
-                    {
-                        snapshotToRender.RemoteRevision = null;
-                        snapshotToRender.IsOutdated = false;
-
-                        string interruptReason =
-                            manager?.GetUpdateInterruptedReason(fallbackPath);
-
-                        snapshotToRender.UpdateInterrupted =
-                            !string.IsNullOrEmpty(interruptReason);
-
-                        snapshotToRender.UpdateInterruptedReason =
-                            interruptReason;
-                    }
-                }
-
-                token.ThrowIfCancellationRequested();
-
-                if (snapshotToRender != null && snapshotToRender.IsValid)
+                if (snapshotToRender != null)
                 {
                     SetCurrentSnapshotSafe(snapshotToRender);
-
                     SetContent(
                         BuildNormalContent(snapshotToRender, false),
                         "EndUpdate");
-
-                    string snapshotPath = snapshotToRender.WorkingDir;
-
-                    if (!string.IsNullOrWhiteSpace(snapshotPath))
-                    {
-                        string cacheKey = NormalizeCacheKey(snapshotPath);
-
-                        _ = FillHeavySnapshotDataAsync(
-                            snapshotToRender,
-                            snapshotPath,
-                            cacheKey,
-                            token,
-                            postUpdateCts);
-                    }
                 }
                 else
                 {
                     ShowNoWorkingCopy(projectName);
+                }
+
+                endUpdateSource = hasReusableSnapshot
+                    ? (revisionUnchanged ? "reused-unchanged" : "reused-fallback")
+                    : "fresh-snapshot";
+
+                LogWarningSafe(
+                    $"[PERF] SVNBar EndUpdate source={endUpdateSource} " +
+                    $"revision={snapshotToRender?.Revision ?? "unknown"}" +
+                    (reuseRejectReason == null
+                        ? string.Empty
+                        : $" reason={reuseRejectReason}"));
+
+                if (revisionUnchanged &&
+                    snapshotToRender != null &&
+                    snapshotToRender.IsValid &&
+                    !string.IsNullOrWhiteSpace(workingDir))
+                {
+                    StoreHeavyCacheV2(
+                        NormalizeCacheKey(workingDir),
+                        snapshotToRender.RemoteRevision,
+                        snapshotToRender.IsOutdated,
+                        false);
+                }
+
+                if (!revisionUnchanged &&
+                    !string.IsNullOrWhiteSpace(workingDir) &&
+                    snapshotToRender != null &&
+                    snapshotToRender.IsValid)
+                {
+                    _ = FillHeavySnapshotDataAsync(
+                        snapshotToRender,
+                        workingDir,
+                        NormalizeCacheKey(workingDir),
+                        token,
+                        postUpdateCts,
+                        null);
                 }
             }
             catch (OperationCanceledException)
@@ -675,67 +1151,442 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                LogErrorSafe($"[SVNBar] EndUpdate failed: {ex.Message}");
-
                 if (!IsInactive() &&
                     !token.IsCancellationRequested &&
-                    IsCurrentSnapshotRequest(postUpdateCts) &&
-                    fallbackSnapshot != null)
+                    IsCurrentSnapshotRequest(postUpdateCts))
                 {
-                    SetCurrentSnapshotSafe(fallbackSnapshot);
-
-                    SetContent(
-                        BuildNormalContent(fallbackSnapshot, false),
-                        "EndUpdate-ExceptionFallback");
+                    LogWarningSafe($"[SVNBar] EndUpdate failed: {ex.Message}");
+                    ShowNoWorkingCopy(projectName);
                 }
             }
             finally
             {
-                if (!token.IsCancellationRequested &&
-                    IsCurrentSnapshotRequest(postUpdateCts) &&
-                    _state == BarState.PostUpdate)
-                {
+                if (_state == BarState.PostUpdate)
                     _state = BarState.Idle;
-                }
+
+                LogWarningSafe(
+                    $"[PERF] SVNBar EndUpdate total={endUpdateWatch.ElapsedMilliseconds} ms, " +
+                    $"source={endUpdateSource}");
             }
         }
 
-        public void EndUpdateFailed(SVNProjectInfoSnapshot oldSnapshot)
+        private bool TryBuildReusablePostUpdateSnapshot(
+    SVNProjectInfoSnapshot fallback,
+    string workingDir,
+    string projectName,
+    out SVNProjectInfoSnapshot snapshot,
+    out bool revisionUnchanged,
+    out string rejectReason)
+        {
+            snapshot = null;
+            revisionUnchanged = false;
+            rejectReason = null;
+
+            if (fallback == null)
+            {
+                rejectReason = "no-fallback";
+                return false;
+            }
+
+            if (!fallback.IsValid)
+            {
+                rejectReason = "fallback-invalid";
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(fallback.WorkingDir) &&
+                !string.IsNullOrWhiteSpace(workingDir) &&
+                !string.Equals(
+                    NormalizeCacheKey(fallback.WorkingDir),
+                    NormalizeCacheKey(workingDir),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                rejectReason = "working-dir-mismatch";
+                return false;
+            }
+
+            if (!long.TryParse(fallback.Revision?.Trim(), out long fallbackRevision))
+            {
+                rejectReason = "revision-unknown";
+                return false;
+            }
+
+            var current = GetCurrentSnapshotSafe();
+            bool sameAsCurrent = ReferenceEquals(fallback, current);
+
+            bool currentSameWc = current != null &&
+                (string.IsNullOrWhiteSpace(current.WorkingDir) ||
+                 string.Equals(
+                     NormalizeCacheKey(current.WorkingDir),
+                     NormalizeCacheKey(workingDir),
+                     StringComparison.OrdinalIgnoreCase));
+
+            long currentRevision = 0;
+            bool hasCurrentRevision = currentSameWc &&
+                long.TryParse(current.Revision?.Trim(), out currentRevision);
+
+            bool identityChanged = currentSameWc &&
+                (HasKnownDifferentBarValue(fallback.Branch, current.Branch) ||
+                 HasKnownDifferentBarValue(fallback.Url, current.Url) ||
+                 HasKnownDifferentBarValue(fallback.RelativeUrl, current.RelativeUrl));
+
+            if (sameAsCurrent)
+            {
+                // SVNUpdate przekazuje manager.CurrentSnapshot po
+                // podmianie rewizji, wiec porownanie z current nic
+                // nie mowi. Stan sprzed update trzyma persystowany
+                // cache info.
+                var persisted = ReadPersistedInfoCache(workingDir);
+
+                long persistedRevision = 0;
+                bool hasPersistedRevision = persisted != null &&
+                    long.TryParse(
+                        KnownBarValue(GetCacheValue(persisted, "Revision")),
+                        out persistedRevision);
+
+                bool persistedIdentityChanged = persisted != null &&
+                    (HasKnownDifferentBarValue(
+                         fallback.RelativeUrl,
+                         GetCacheValue(persisted, "RelativeUrl")) ||
+                     HasKnownDifferentBarValue(
+                         fallback.Url,
+                         GetCacheValue(persisted, "Url")));
+
+                revisionUnchanged = hasPersistedRevision &&
+                    persistedRevision == fallbackRevision &&
+                    !persistedIdentityChanged;
+            }
+            else
+            {
+                revisionUnchanged = hasCurrentRevision &&
+                    currentRevision == fallbackRevision &&
+                    !identityChanged;
+            }
+
+            // Przy zmianie rewizji autor i data musza pochodzic
+            // z przekazanego snapshotu, inaczej pokazalibysmy stare.
+            string author = KnownBarValue(fallback.Author) ??
+                (revisionUnchanged && currentSameWc
+                    ? KnownBarValue(current.Author)
+                    : null);
+
+            if (author == null)
+            {
+                rejectReason = "author-unknown";
+                return false;
+            }
+
+            string date = KnownBarValue(fallback.Date) ??
+                (revisionUnchanged && currentSameWc
+                    ? KnownBarValue(current.Date)
+                    : null);
+
+            if (date == null)
+            {
+                rejectReason = "date-unknown";
+                return false;
+            }
+
+            string branch = KnownBarValue(fallback.Branch);
+
+            if (branch == null)
+            {
+                string source = KnownBarValue(fallback.RelativeUrl) ??
+                    KnownBarValue(fallback.Url);
+
+                if (source != null)
+                    branch = KnownBarValue(ExtractBranchName(source));
+            }
+
+            if (branch == null && currentSameWc)
+                branch = KnownBarValue(current.Branch);
+
+            if (branch == null)
+            {
+                rejectReason = "branch-unknown";
+                return false;
+            }
+
+            string server = KnownBarValue(fallback.Server);
+
+            if (server == null && currentSameWc)
+                server = KnownBarValue(current.Server);
+
+            if (server == null)
+            {
+                string url = KnownBarValue(fallback.Url) ??
+                    (currentSameWc ? KnownBarValue(current.Url) : null);
+
+                server = url == null ? "unknown" : ExtractServerHost(url);
+            }
+
+            string remoteRevision = KnownBarValue(fallback.RemoteRevision);
+
+            if (remoteRevision == null && revisionUnchanged && currentSameWc)
+                remoteRevision = KnownBarValue(current.RemoteRevision);
+
+            bool isOutdated = false;
+
+            if (remoteRevision != null)
+            {
+                if (long.TryParse(remoteRevision, out long remoteNumber) &&
+                    remoteNumber >= fallbackRevision)
+                {
+                    isOutdated = remoteNumber > fallbackRevision;
+                }
+                else
+                {
+                    remoteRevision = null;
+                }
+            }
+
+            snapshot = new SVNProjectInfoSnapshot
+            {
+                ProjectName = KnownBarValue(projectName) ??
+                    KnownBarValue(fallback.ProjectName) ??
+                    (currentSameWc ? KnownBarValue(current.ProjectName) : null) ??
+                    "Project",
+                WorkingDir = workingDir,
+                Revision = fallbackRevision.ToString(),
+                Author = author,
+                Date = date,
+                Branch = branch,
+                Server = server,
+                RelativeUrl = KnownBarValue(fallback.RelativeUrl) ??
+                    (currentSameWc ? KnownBarValue(current.RelativeUrl) : null) ??
+                    "unknown",
+                Url = KnownBarValue(fallback.Url) ??
+                    (currentSameWc ? KnownBarValue(current.Url) : null) ??
+                    "unknown",
+                RepoRoot = KnownBarValue(fallback.RepoRoot) ??
+                    (currentSameWc ? KnownBarValue(current.RepoRoot) : null) ??
+                    "unknown",
+                WorkingCopySize = PickKnownSize(
+                    fallback.WorkingCopySize,
+                    currentSameWc ? current.WorkingCopySize : null),
+                RepoTotalSize = PickKnownSize(
+                    fallback.RepoTotalSize,
+                    currentSameWc ? current.RepoTotalSize : null),
+                CurrentUser = KnownBarValue(fallback.CurrentUser) ??
+                    KnownBarValue(svnManager?.CurrentUserName) ??
+                    (currentSameWc ? KnownBarValue(current.CurrentUser) : null) ??
+                    "Unknown",
+                AppVersion = KnownBarValue(fallback.AppVersion) ??
+                    KnownBarValue(_cachedAppVersion) ??
+                    (currentSameWc ? KnownBarValue(current.AppVersion) : null) ??
+                    "unknown",
+                SvnVersion = KnownBarValue(fallback.SvnVersion) ??
+                    KnownBarValue(_svnVersionCached) ??
+                    (currentSameWc ? KnownBarValue(current.SvnVersion) : null) ??
+                    "...",
+                RemoteRevision = remoteRevision,
+                IsOutdated = isOutdated,
+                CheckoutIncomplete = false,
+                UpdateInterrupted = false,
+                UpdateInterruptedReason = null,
+                IsValid = true
+            };
+
+            // Cache info ma od teraz trzymac stan po update, inaczej
+            // nastepny skip porownalby sie ze stara rewizja.
+            WritePersistedInfoCache(workingDir, snapshot);
+
+            return true;
+        }
+
+        private static string KnownBarValue(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return null;
+
+            string trimmed = value.Trim();
+
+            if (trimmed == "..." ||
+                string.Equals(trimmed, "unknown", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            return trimmed;
+        }
+
+        private static bool HasKnownDifferentBarValue(string first, string second)
+        {
+            string a = KnownBarValue(first);
+            string b = KnownBarValue(second);
+
+            return a != null &&
+                   b != null &&
+                   !string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string PickKnownSize(string first, string second)
+        {
+            foreach (string candidate in new[] { first, second })
+            {
+                if (string.IsNullOrWhiteSpace(candidate))
+                    continue;
+
+                string trimmed = candidate.Trim();
+
+                if (trimmed != "..." &&
+                    !string.Equals(trimmed, "Size unknown", StringComparison.OrdinalIgnoreCase))
+                {
+                    return trimmed;
+                }
+            }
+
+            return "...";
+        }
+
+        public void EndUpdateFailed(SVNProjectInfoSnapshot fallbackSnapshot = null)
         {
             if (IsInactive())
                 return;
 
             _state = BarState.PostUpdate;
-
             StopSizeMonitor();
             CancelSnapshotWork();
-
             ClearSizeCache();
 
             var refreshCts = ReplaceSnapshotCts();
-            var manager = svnManager;
 
-            string workingDir =
-                !string.IsNullOrWhiteSpace(oldSnapshot?.WorkingDir)
-                    ? oldSnapshot.WorkingDir
-                    : manager?.WorkingDir;
+            string workingDir = fallbackSnapshot?.WorkingDir;
+            if (string.IsNullOrWhiteSpace(workingDir))
+                workingDir = svnManager?.WorkingDir;
 
-            if (oldSnapshot != null)
+            string projectName = fallbackSnapshot?.ProjectName;
+            if (string.IsNullOrWhiteSpace(projectName))
+                projectName = svnManager?.CurrentProject?.projectName;
+
+            var oldSnapshot = fallbackSnapshot ?? GetCurrentSnapshotSafe();
+
+            if (oldSnapshot != null && oldSnapshot.IsValid)
             {
-                if (string.IsNullOrWhiteSpace(oldSnapshot.WorkingDir))
+                if (!string.IsNullOrWhiteSpace(workingDir))
                     oldSnapshot.WorkingDir = workingDir;
 
-                SetCurrentSnapshotSafe(oldSnapshot);
+                if (!string.IsNullOrWhiteSpace(projectName))
+                    oldSnapshot.ProjectName = projectName;
 
+                SetCurrentSnapshotSafe(oldSnapshot);
                 SetContent(
                     BuildNormalContent(oldSnapshot, false),
-                    "EndUpdateFailed-OldSnapshot");
+                    "EndUpdateFailed");
             }
 
             _ = RefreshAfterFailedUpdateAsync(
-                oldSnapshot,
                 workingDir,
+                projectName,
+                oldSnapshot,
                 refreshCts);
+        }
+
+        private async Task RefreshAfterFailedUpdateAsync(
+            string workingDir,
+            string projectName,
+            SVNProjectInfoSnapshot oldSnapshot,
+            CancellationTokenSource refreshCts)
+        {
+            if (refreshCts == null)
+                return;
+
+            var token = refreshCts.Token;
+
+            try
+            {
+                if (IsInactive() || string.IsNullOrWhiteSpace(workingDir))
+                {
+                    if (oldSnapshot == null || !oldSnapshot.IsValid)
+                        ShowNoWorkingCopy(projectName);
+
+                    return;
+                }
+
+                var freshSnapshot = await BuildSnapshotAsync(
+                        null,
+                        workingDir,
+                        token,
+                        false,
+                        refreshCts)
+                    .ConfigureAwait(false);
+
+                token.ThrowIfCancellationRequested();
+
+                if (IsInactive() || !IsCurrentSnapshotRequest(refreshCts))
+                    return;
+
+                SVNProjectInfoSnapshot snapshotToRender =
+                    freshSnapshot != null && freshSnapshot.IsValid
+                        ? freshSnapshot
+                        : oldSnapshot != null && oldSnapshot.IsValid
+                            ? oldSnapshot
+                            : null;
+
+                if (snapshotToRender == null)
+                {
+                    ShowNoWorkingCopy(projectName);
+                    return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(projectName))
+                    snapshotToRender.ProjectName = projectName;
+
+                snapshotToRender.WorkingDir = workingDir;
+
+                // Po nieudanym update zachowujemy poprzedni stan
+                // remote / incomplete / interrupted, dopoki FillHeavy
+                // nie potwierdzi nowego.
+                if (!ReferenceEquals(snapshotToRender, oldSnapshot) &&
+                    oldSnapshot != null)
+                {
+                    if (string.IsNullOrEmpty(snapshotToRender.RemoteRevision))
+                    {
+                        snapshotToRender.RemoteRevision = oldSnapshot.RemoteRevision;
+                        snapshotToRender.IsOutdated = oldSnapshot.IsOutdated;
+                    }
+
+                    if (oldSnapshot.CheckoutIncomplete)
+                        snapshotToRender.CheckoutIncomplete = true;
+
+                    if (oldSnapshot.UpdateInterrupted &&
+                        !snapshotToRender.UpdateInterrupted)
+                    {
+                        snapshotToRender.UpdateInterrupted = true;
+                        snapshotToRender.UpdateInterruptedReason =
+                            oldSnapshot.UpdateInterruptedReason;
+                    }
+                }
+
+                _checkoutIncomplete = snapshotToRender.CheckoutIncomplete;
+
+                SetCurrentSnapshotSafe(snapshotToRender);
+                SetContent(
+                    BuildNormalContent(snapshotToRender, false),
+                    "RefreshAfterFailed");
+
+                _ = FillHeavySnapshotDataAsync(
+                    snapshotToRender,
+                    workingDir,
+                    NormalizeCacheKey(workingDir),
+                    token,
+                    refreshCts,
+                    null);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                if (!IsInactive() && !token.IsCancellationRequested)
+                    LogWarningSafe($"[SVNBar] Refresh after failed update failed: {ex.Message}");
+            }
+            finally
+            {
+                // FIX: jak w EndUpdate, PostUpdate zawsze schodzi.
+                if (_state == BarState.PostUpdate)
+                    _state = BarState.Idle;
+            }
         }
 
         private async Task RefreshAfterFailedUpdateAsync(
@@ -893,7 +1744,14 @@ namespace SVN.Core
             string user = snapshot?.CurrentUser ?? "...";
             string branch = snapshot?.Branch ?? "...";
             string rev = snapshot?.Revision ?? "...";
-            string svnVer = snapshot?.SvnVersion ?? "...";
+            string svnVer = snapshot?.SvnVersion;
+
+            if (string.IsNullOrWhiteSpace(svnVer) || svnVer == "...")
+            {
+                svnVer = string.IsNullOrWhiteSpace(_svnVersionCached)
+                    ? "..."
+                    : _svnVersionCached;
+            }
 
             projectName = string.IsNullOrWhiteSpace(projectName)
                 ? "Project"
@@ -1043,7 +1901,15 @@ namespace SVN.Core
             string author = snapshot.Author ?? "unknown";
             string server = snapshot.Server ?? "unknown";
             string appVersion = snapshot.AppVersion ?? "unknown";
-            string svnVersion = snapshot.SvnVersion ?? "unknown";
+            string svnVersion = snapshot.SvnVersion;
+
+            if (string.IsNullOrWhiteSpace(svnVersion) || svnVersion == "...")
+            {
+                svnVersion = string.IsNullOrWhiteSpace(_svnVersionCached)
+                    ? "..."
+                    : _svnVersionCached;
+            }
+
             string sizePart = FormatSizeDisplay(snapshot.WorkingCopySize, snapshot.RepoTotalSize);
 
             return
@@ -1433,7 +2299,7 @@ namespace SVN.Core
                 ref _monitorCts,
                 newMonitorCts);
 
-            SVNShared.CancelAndDisposeLater(oldMonitorCts);
+            CancelLaterOffMainThread(oldMonitorCts, "monitor");
 
             if (!string.IsNullOrWhiteSpace(workingDir) && !IsInactive())
             {
@@ -1449,12 +2315,12 @@ namespace SVN.Core
                 ref _monitorCts,
                 null);
 
-            SVNShared.CancelAndDisposeLater(oldMonitorCts);
+            CancelLaterOffMainThread(oldMonitorCts, "monitor");
         }
 
         private async Task RunSizeMonitor(
-            string path,
-            CancellationToken token)
+    string path,
+    CancellationToken token)
         {
             try
             {
@@ -1476,8 +2342,11 @@ namespace SVN.Core
                         continue;
                     }
 
-                    if (SvnRunner.ActiveOperationsCount > 0 ||
-                        Interlocked.Exchange(ref _monitorScanFlag, 1) == 1)
+                    // FIX: bez warunku ActiveOperationsCount > 0.
+                    // Podczas update licznik jest zawsze > 0, wiec monitor
+                    // nigdy nie skanowal. Skan rozmiaru to filesystem,
+                    // nie proces svn.
+                    if (Interlocked.Exchange(ref _monitorScanFlag, 1) == 1)
                     {
                         await Task.Delay(MonitorBusyDelayMs, token).ConfigureAwait(false);
                         continue;
@@ -1495,13 +2364,7 @@ namespace SVN.Core
                         if (IsInactive() || _state != BarState.Updating)
                             break;
 
-                        bool validSizes =
-                            !string.IsNullOrWhiteSpace(sizes.WorkingSize) &&
-                            !string.IsNullOrWhiteSpace(sizes.TotalSize) &&
-                            sizes.WorkingSize != "Size unknown" &&
-                            sizes.TotalSize != "Size unknown";
-
-                        if (validSizes)
+                        if (IsValidSizePair(sizes.WorkingSize, sizes.TotalSize))
                         {
                             var snapshot = GetCurrentSnapshotSafe();
 
@@ -1579,86 +2442,128 @@ namespace SVN.Core
     string path,
     CancellationToken token = default)
         {
-            if (string.IsNullOrWhiteSpace(path) || IsInactive())
+            if (IsInactive() || string.IsNullOrWhiteSpace(path))
                 return ("...", "...");
-
-            string cacheKey = NormalizeCacheKey(path);
-            DateTime now = DateTime.UtcNow;
-
-            lock (_sizeCacheLock)
-            {
-                if (_sizeCache.TryGetValue(cacheKey, out var entry) &&
-                    (now - entry.time).TotalSeconds < SizeCacheTtlSeconds)
-                {
-                    return (entry.working, entry.total);
-                }
-            }
 
             token.ThrowIfCancellationRequested();
 
-            // FIX: jesli snapshot ma zapisane rozmiary i nikt nie wymusil
-            // skanu, nie skanujemy calego WC tylko po to, zeby potwierdzic
-            // przyblizona wartosc.
+            string cacheKey = NormalizeCacheKey(path);
+
+            lock (_sizeCacheLock)
+            {
+                if (!_sizeScanForced &&
+                    _sizeCache.TryGetValue(cacheKey, out var cached) &&
+                    DateTime.UtcNow - cached.Item1 < TimeSpan.FromMinutes(5) &&
+                    IsValidSizePair(cached.working, cached.total))
+                {
+                    return (cached.working, cached.total);
+                }
+            }
+
             if (!_sizeScanForced)
             {
                 var current = GetCurrentSnapshotSafe();
+
                 if (HasValidSizes(current) &&
                     string.Equals(
                         NormalizeCacheKey(current.WorkingDir),
                         cacheKey,
                         StringComparison.OrdinalIgnoreCase))
                 {
-                    lock (_sizeCacheLock)
-                    {
-                        _sizeCache[cacheKey] = (
-                            DateTime.UtcNow,
-                            current.WorkingCopySize,
-                            current.RepoTotalSize);
-                    }
-
                     return (current.WorkingCopySize, current.RepoTotalSize);
                 }
             }
 
+            // FIX: przy zajetym SvnRunner zwracamy ostatnie znane
+            // rozmiary zamiast "...". Manager nadpisuje snapshot tym,
+            // co tu zwrocimy, wiec "..." kasowalo poprawne dane.
             if (SvnRunner.ActiveOperationsCount > 0)
             {
-                lock (_sizeCacheLock)
+                TryGetKnownSizes(cacheKey, out var knownSizes);
+                return knownSizes;
+            }
+
+            try
+            {
+                string wcRoot = GetWorkingCopyRootForMonitor(path);
+                if (string.IsNullOrWhiteSpace(wcRoot))
+                    wcRoot = path;
+
+                var sizes = await GetSizesForNestedAsync(
+                    path,
+                    wcRoot,
+                    token).ConfigureAwait(false);
+
+                token.ThrowIfCancellationRequested();
+
+                if (!IsValidSizePair(sizes.WorkingSize, sizes.TotalSize))
                 {
-                    if (_sizeCache.TryGetValue(cacheKey, out var cached))
-                        return (cached.working, cached.total);
+                    TryGetKnownSizes(cacheKey, out var knownSizes);
+                    return knownSizes;
                 }
 
-                return ("...", "...");
-            }
+                lock (_sizeCacheLock)
+                {
+                    _sizeCache[cacheKey] = (
+                        DateTime.UtcNow,
+                        sizes.WorkingSize,
+                        sizes.TotalSize);
+                }
 
-            string wcRoot = await GetWorkingCopyRootAsync(path, token).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
+                _sizeScanForced = false;
 
-            var sizes = await GetSizesForNestedAsync(path, wcRoot, token).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
-
-            _sizeScanForced = false;
-
-            bool validSizes =
-                !string.IsNullOrWhiteSpace(sizes.WorkingSize) &&
-                !string.IsNullOrWhiteSpace(sizes.TotalSize) &&
-                sizes.WorkingSize != "Size unknown" &&
-                sizes.TotalSize != "Size unknown";
-
-            if (!validSizes || IsInactive())
                 return sizes;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                LogWarningSafe($"[SVNBar] GetSizesWithCache failed: {ex.Message}");
+                TryGetKnownSizes(cacheKey, out var knownSizes);
+                return knownSizes;
+            }
+        }
 
+        private bool TryGetKnownSizes(
+            string cacheKey,
+            out (string WorkingSize, string TotalSize) sizes)
+        {
             lock (_sizeCacheLock)
             {
-                _sizeCache[cacheKey] = (
-                    DateTime.UtcNow,
-                    sizes.WorkingSize,
-                    sizes.TotalSize);
+                if (_sizeCache.TryGetValue(cacheKey, out var cached) &&
+                    IsValidSizePair(cached.working, cached.total))
+                {
+                    sizes = (cached.working, cached.total);
+                    return true;
+                }
             }
 
-            PersistProjectSizesSafe(path, sizes.WorkingSize, sizes.TotalSize);
+            var current = GetCurrentSnapshotSafe();
 
-            return sizes;
+            if (HasValidSizes(current) &&
+                string.Equals(
+                    NormalizeCacheKey(current.WorkingDir),
+                    cacheKey,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                sizes = (current.WorkingCopySize, current.RepoTotalSize);
+                return true;
+            }
+
+            sizes = ("...", "...");
+            return false;
+        }
+
+        private static bool IsValidSizePair(string workingSize, string totalSize)
+        {
+            return !string.IsNullOrWhiteSpace(workingSize) &&
+                   !string.IsNullOrWhiteSpace(totalSize) &&
+                   workingSize != "..." &&
+                   totalSize != "..." &&
+                   workingSize != "Size unknown" &&
+                   totalSize != "Size unknown";
         }
 
         private static string FormatSizeDisplay(string workingSize, string totalSize)
@@ -1850,30 +2755,156 @@ namespace SVN.Core
             return "local";
         }
 
-        private async Task EnsureVersionCached(
-            string workingDir,
-            CancellationToken token = default)
+        private void StartSvnVersionRefreshInBackground(string workingDir)
         {
-            string cacheKey = NormalizeCacheKey(workingDir);
-            Task<string> versionTask;
+            // FIX: wersja z cache odswieza sie raz na 7 dni, nie co
+            // sesje. Brak stempla przy istniejacej wersji oznacza
+            // cache sprzed tej poprawki: stemplujemy i nie ruszamy.
+            string cached = KnownBarValue(_svnVersionCached) ??
+                KnownBarValue(_persistedSvnVersion);
+
+            if (cached != null)
+            {
+                long stamp = Interlocked.Read(ref _persistedSvnVersionUnixSeconds);
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+                if (stamp <= 0)
+                {
+                    Interlocked.Exchange(ref _persistedSvnVersionUnixSeconds, now);
+                    PersistSvnVersionSafe(cached);
+                    return;
+                }
+
+                if (now - stamp < SvnVersionRefreshIntervalSeconds)
+                    return;
+            }
 
             lock (_svnVersionLock)
             {
-                if (_svnVersionTask == null ||
-                    _svnVersionTask.IsFaulted ||
-                    !string.Equals(_svnVersionCacheKey, cacheKey, StringComparison.OrdinalIgnoreCase))
+                if (_svnVersionTask != null &&
+                    !_svnVersionTask.IsFaulted &&
+                    !_svnVersionTask.IsCanceled)
                 {
-                    _svnVersionCacheKey = cacheKey;
-                    _svnVersionTask = LoadSvnVersionAsync(workingDir);
+                    return;
                 }
 
-                versionTask = _svnVersionTask;
+                _svnVersionTask = Task.Run(() => RefreshSvnVersionAsync(workingDir));
             }
+        }
 
-            string version = await versionTask.ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
+        private async Task RefreshSvnVersionAsync(string workingDir)
+        {
+            try
+            {
+                // FIX: waitIdle=0 w logach, czyli odswiezenie startowalo,
+                // zanim inne operacje zdazyly sie policzyc, i proces
+                // svn --version (do 154 ms) konkurowal przy starcie
+                // z info i statusem. Wersja z cache nie jest pilna,
+                // wiec odswiezamy ja dopiero po ustabilizowaniu startu.
+                int initialDelayMs = string.IsNullOrWhiteSpace(_svnVersionCached)
+                    ? 2000
+                    : 8000;
 
-            _svnVersionCached = string.IsNullOrWhiteSpace(version) ? "?.?.?" : version.Trim();
+                await Task.Delay(initialDelayMs).ConfigureAwait(false);
+
+                if (IsInactive())
+                    return;
+
+                var waitWatch = System.Diagnostics.Stopwatch.StartNew();
+
+                while (!IsInactive() &&
+                       SvnRunner.ActiveOperationsCount > 0 &&
+                       waitWatch.ElapsedMilliseconds < SvnVersionRefreshMaxIdleWaitMs)
+                {
+                    await Task.Delay(250).ConfigureAwait(false);
+                }
+
+                waitWatch.Stop();
+
+                if (IsInactive())
+                    return;
+
+                var loadWatch = System.Diagnostics.Stopwatch.StartNew();
+                string version = await LoadSvnVersionAsync(workingDir).ConfigureAwait(false);
+                loadWatch.Stop();
+
+                if (IsInactive())
+                    return;
+
+                version = string.IsNullOrWhiteSpace(version) ? "?.?.?" : version.Trim();
+                bool valid = version != "?.?.?";
+
+                if (valid)
+                {
+                    _svnVersionCached = version;
+                    PersistSvnVersionSafe(version);
+                }
+                else if (string.IsNullOrWhiteSpace(_svnVersionCached))
+                {
+                    _svnVersionCached = version;
+                }
+
+                LogWarningSafe(
+                    $"[PERF] SVNBar SvnVersion refresh waitIdle={waitWatch.ElapsedMilliseconds} ms, " +
+                    $"load={loadWatch.ElapsedMilliseconds} ms, version={version}");
+
+                var current = GetCurrentSnapshotSafe();
+                if (current == null)
+                    return;
+
+                bool changed;
+                lock (_snapshotLock)
+                {
+                    changed = !string.Equals(
+                        current.SvnVersion,
+                        _svnVersionCached,
+                        StringComparison.Ordinal);
+
+                    if (changed)
+                        current.SvnVersion = _svnVersionCached;
+                }
+
+                if (changed &&
+                    _state == BarState.Idle &&
+                    current.IsValid &&
+                    IsSameCurrentSnapshot(current))
+                {
+                    SetContent(
+                        BuildNormalContent(current, false),
+                        "SvnVersionRefresh");
+                }
+            }
+            catch
+            {
+                // Wersja to tylko napis w barze, blad nie moze nic psuc.
+            }
+        }
+
+        private void PersistSvnVersionSafe(string version)
+        {
+            if (IsInactive() || string.IsNullOrWhiteSpace(version))
+                return;
+
+            PostToMainThread(() =>
+            {
+                if (IsInactive())
+                    return;
+
+                try
+                {
+                    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+                    PlayerPrefs.SetString(SvnVersionPrefsKey, version);
+                    PlayerPrefs.SetString(SvnVersionPrefsTimeKey, now.ToString());
+                    PlayerPrefs.Save();
+
+                    _persistedSvnVersion = version;
+                    Interlocked.Exchange(ref _persistedSvnVersionUnixSeconds, now);
+                }
+                catch
+                {
+                }
+            });
         }
 
         private async Task<string> LoadSvnVersionAsync(string workingDir)
@@ -1890,56 +2921,140 @@ namespace SVN.Core
         }
 
         private async Task<string> ResolveInfoPathAsync(
-            string workingDir,
-            CancellationToken token = default)
+    string workingDir,
+    CancellationToken token = default)
         {
             if (string.IsNullOrWhiteSpace(workingDir))
                 return workingDir;
 
-            try
-            {
-                SvnPathSettings paths = await SvnPathSettings
-                    .LoadForAsync(workingDir, token)
-                    .ConfigureAwait(false);
+            string cacheKey = NormalizeCacheKey(workingDir);
 
-                string opDir = await paths
-                    .ResolveOperationDirAsync(workingDir, token)
-                    .ConfigureAwait(false);
-
-                if (!string.IsNullOrWhiteSpace(opDir) && Directory.Exists(opDir))
-                    return opDir;
-            }
-            catch (OperationCanceledException)
+            lock (_infoPathCacheLock)
             {
-                throw;
-            }
-            catch
-            {
-                // Fall through to sync anchor / WorkingDir below.
-            }
-
-            try
-            {
-                var paths = SvnPathSettings.LoadFor(workingDir);
-                if (paths != null && !string.IsNullOrWhiteSpace(paths.WcAnchorLocalPath))
+                if (_infoPathCache.TryGetValue(cacheKey, out var entry) &&
+                    (DateTime.UtcNow - entry.time).TotalSeconds < 60 &&
+                    Directory.Exists(entry.infoPath))
                 {
-                    string opDir = paths.GetOperationDir(workingDir);
-                    if (!string.IsNullOrWhiteSpace(opDir) && Directory.Exists(opDir))
-                        return opDir;
+                    return entry.infoPath;
+                }
+            }
+
+            var totalWatch = System.Diagnostics.Stopwatch.StartNew();
+            long syncMs = -1;
+            long loadMs = -1;
+            long resolveMs = -1;
+            long syncFallbackMs = -1;
+            string result = null;
+            string source = "workingDir";
+
+            // FIX: zapisany anchor bierzemy synchronicznie. LoadFor +
+            // GetOperationDir to czysty filesystem, bez procesu svn.
+            // LoadForAsync walidowalo anchor dwoma svn info (root +
+            // anchor, ~104 ms) przy kazdym starcie, a bar tylko
+            // wyswietla dane. Operacje dalej waliduja przez
+            // ResolveOperationDirAsync.
+            var syncWatch = System.Diagnostics.Stopwatch.StartNew();
+
+            try
+            {
+                var syncPaths = SvnPathSettings.LoadFor(workingDir);
+                if (syncPaths != null && !string.IsNullOrWhiteSpace(syncPaths.WcAnchorLocalPath))
+                {
+                    string syncOpDir = syncPaths.GetOperationDir(workingDir);
+                    if (!string.IsNullOrWhiteSpace(syncOpDir) && Directory.Exists(syncOpDir))
+                    {
+                        result = syncOpDir;
+                        source = "sync-anchor";
+                    }
                 }
             }
             catch (SvnPathException) { }
             catch { }
 
-            return workingDir;
+            syncMs = syncWatch.ElapsedMilliseconds;
+
+            if (result == null)
+            {
+                try
+                {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+
+                    SvnPathSettings paths = await SvnPathSettings
+                        .LoadForAsync(workingDir, token)
+                        .ConfigureAwait(false);
+
+                    loadMs = watch.ElapsedMilliseconds;
+                    watch.Restart();
+
+                    string opDir = await paths
+                        .ResolveOperationDirAsync(workingDir, token)
+                        .ConfigureAwait(false);
+
+                    resolveMs = watch.ElapsedMilliseconds;
+
+                    if (!string.IsNullOrWhiteSpace(opDir) && Directory.Exists(opDir))
+                    {
+                        result = opDir;
+                        source = "async";
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Fall through to sync anchor / WorkingDir below.
+                }
+            }
+
+            if (result == null)
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+
+                try
+                {
+                    var paths = SvnPathSettings.LoadFor(workingDir);
+                    if (paths != null && !string.IsNullOrWhiteSpace(paths.WcAnchorLocalPath))
+                    {
+                        string opDir = paths.GetOperationDir(workingDir);
+                        if (!string.IsNullOrWhiteSpace(opDir) && Directory.Exists(opDir))
+                        {
+                            result = opDir;
+                            source = "sync-fallback";
+                        }
+                    }
+                }
+                catch (SvnPathException) { }
+                catch { }
+
+                syncFallbackMs = watch.ElapsedMilliseconds;
+            }
+
+            result ??= workingDir;
+
+            lock (_infoPathCacheLock)
+            {
+                _infoPathCache[cacheKey] = (DateTime.UtcNow, result);
+            }
+
+            SVNLogBridge.LogWarning(
+                $"[PERF] SVNBar ResolveInfoPath total={totalWatch.ElapsedMilliseconds} ms, " +
+                $"syncFirst={syncMs} ms, loadForAsync={loadMs} ms, " +
+                $"resolveOperationDir={resolveMs} ms, syncFallback={syncFallbackMs} ms, " +
+                $"source={source}, " +
+                $"sameAsPath={string.Equals(result, workingDir, StringComparison.OrdinalIgnoreCase)}");
+
+            return result;
         }
 
         public async Task<SVNProjectInfoSnapshot> BuildSnapshotAsync(
-            SVNProject svnProject,
-            string path,
-            CancellationToken token = default,
-            bool scheduleHeavyData = true,
-            CancellationTokenSource ownerCts = null)
+    SVNProject svnProject,
+    string path,
+    CancellationToken token = default,
+    bool scheduleHeavyData = true,
+    CancellationTokenSource ownerCts = null,
+    bool useCachedInfo = false)
         {
             var snapshot = new SVNProjectInfoSnapshot();
 
@@ -1953,10 +3068,15 @@ namespace SVN.Core
                 if (!SvnPathUtils.IsInsideWorkingCopy(path))
                     return snapshot;
 
-                // Anchor przelaczany przez svn switch — tylko jego svn info
-                // reprezentuje aktualny branch. Rozmiary i klucze cache zostaja
-                // na oryginalnym path (tozsamosc projektu).
+                var totalWatch = System.Diagnostics.Stopwatch.StartNew();
+
+                StartSvnVersionRefreshInBackground(path);
+
+                var resolveWatch = System.Diagnostics.Stopwatch.StartNew();
                 string infoPath = await ResolveInfoPathAsync(path, token).ConfigureAwait(false);
+                resolveWatch.Stop();
+
+                var sizeWatch = System.Diagnostics.Stopwatch.StartNew();
 
                 string projectName =
                     svnProject != null &&
@@ -2049,8 +3169,6 @@ namespace SVN.Core
                     }
                 }
 
-                // FIX: zapisane rozmiary zasilaja cache pamieciowy, zeby
-                // GetSizesWithCacheAsync managera nie skanowal WC od nowa.
                 if (sizesSource != "mem-cache" &&
                     !string.IsNullOrWhiteSpace(cachedWorking) &&
                     cachedWorking != "..." &&
@@ -2063,36 +3181,70 @@ namespace SVN.Core
                     }
                 }
 
+                sizeWatch.Stop();
+
                 token.ThrowIfCancellationRequested();
 
-                string rawInfo = await SvnRunner.GetInfoAsync(infoPath, token).ConfigureAwait(false);
+                // FIX: info snapshotu persystowane do pliku, jak rozmiary
+                // i wersja SVN. Bar renderuje z cache, swieze svn info
+                // idzie w tle i poprawia render. Wczesniej getInfo
+                // (41-174 ms) blokowalo InitializeActiveProject.
+                Dictionary<string, string> persistedInfo = useCachedInfo
+                    ? ReadPersistedInfoCache(path)
+                    : null;
+
+                bool fromCache = persistedInfo != null;
+                string rawInfo = null;
+                long getInfoMs = 0;
+
+                if (!fromCache)
+                {
+                    var infoWatch = System.Diagnostics.Stopwatch.StartNew();
+                    rawInfo = await SvnRunner.GetInfoAsync(infoPath, token).ConfigureAwait(false);
+                    infoWatch.Stop();
+                    getInfoMs = infoWatch.ElapsedMilliseconds;
+                }
+
                 token.ThrowIfCancellationRequested();
 
-                await EnsureVersionCached(path, token).ConfigureAwait(false);
+                SVNLogBridge.LogWarning(
+                    $"[PERF] SVNBar BuildSnapshot core={totalWatch.ElapsedMilliseconds} ms, " +
+                    $"resolveInfo={resolveWatch.ElapsedMilliseconds} ms, " +
+                    $"sizeLookup={sizeWatch.ElapsedMilliseconds} ms, " +
+                    $"getInfo={getInfoMs} ms, " +
+                    $"infoSource={(fromCache ? "persisted-cache" : "fresh")}, " +
+                    $"versionWait=0 ms, " +
+                    $"versionSource={(string.IsNullOrWhiteSpace(_svnVersionCached) ? "pending" : "cache")}, " +
+                    $"sizesSource={sizesSource}, " +
+                    $"infoPathSame={string.Equals(infoPath, path, StringComparison.OrdinalIgnoreCase)}");
 
-                if (string.IsNullOrWhiteSpace(rawInfo) || rawInfo == "unknown")
+                if (!fromCache &&
+                    (string.IsNullOrWhiteSpace(rawInfo) || rawInfo == "unknown"))
+                {
                     return snapshot;
+                }
 
                 snapshot.ProjectName = projectName;
                 snapshot.WorkingDir = path;
                 snapshot.WorkingCopySize = cachedWorking ?? "...";
                 snapshot.RepoTotalSize = cachedTotal ?? "...";
 
-                snapshot.Revision = ExtractValue(rawInfo, "Revision:");
-                snapshot.Author = ExtractValue(rawInfo, "Last Changed Author:");
-                snapshot.Date = ExtractValue(rawInfo, "Last Changed Date:");
-                snapshot.RelativeUrl = ExtractValue(rawInfo, "Relative URL:");
-                snapshot.Url = ExtractValue(rawInfo, "URL:");
-                snapshot.RepoRoot = ExtractValue(rawInfo, "Repository Root:");
-
-                string source = snapshot.RelativeUrl != "unknown" ? snapshot.RelativeUrl : snapshot.Url;
-                snapshot.Branch = ExtractBranchName(source);
-                snapshot.Server = ExtractServerHost(snapshot.Url);
+                if (fromCache)
+                {
+                    ApplyPersistedInfo(snapshot, persistedInfo);
+                }
+                else
+                {
+                    ApplyRawInfo(snapshot, rawInfo);
+                    WritePersistedInfoCache(path, snapshot);
+                }
 
                 snapshot.AppVersion = string.IsNullOrEmpty(_cachedAppVersion)
-    ? "unknown"
-    : _cachedAppVersion;
-                snapshot.SvnVersion = _svnVersionCached;
+                    ? "unknown"
+                    : _cachedAppVersion;
+                snapshot.SvnVersion = string.IsNullOrWhiteSpace(_svnVersionCached)
+                    ? "..."
+                    : _svnVersionCached;
                 snapshot.CurrentUser = svnManager?.CurrentUserName ?? "Unknown";
 
                 string interruptReason = svnManager?.GetUpdateInterruptedReason(path);
@@ -2129,8 +3281,11 @@ namespace SVN.Core
 
                 token.ThrowIfCancellationRequested();
 
-                // FIX: FillHeavy sam decyduje po cache, czy musi skanowac,
-                // wiec nie blokujemy go juz swiezym cache rozmiarow.
+                if (fromCache)
+                {
+                    _ = RefreshLocalInfoInBackgroundAsync(snapshot, path, infoPath, token);
+                }
+
                 if (scheduleHeavyData && !IsInactive())
                 {
                     var activeCts = ownerCts ?? _snapshotCts;
@@ -2159,7 +3314,249 @@ namespace SVN.Core
             }
         }
 
-        private async Task FillHeavySnapshotDataAsync(
+        private void ApplyRawInfo(SVNProjectInfoSnapshot snapshot, string rawInfo)
+        {
+            snapshot.Revision = ExtractValue(rawInfo, "Revision:");
+            snapshot.Author = ExtractValue(rawInfo, "Last Changed Author:");
+            snapshot.Date = ExtractValue(rawInfo, "Last Changed Date:");
+            snapshot.RelativeUrl = ExtractValue(rawInfo, "Relative URL:");
+            snapshot.Url = ExtractValue(rawInfo, "URL:");
+            snapshot.RepoRoot = ExtractValue(rawInfo, "Repository Root:");
+
+            string source = snapshot.RelativeUrl != "unknown" ? snapshot.RelativeUrl : snapshot.Url;
+            snapshot.Branch = ExtractBranchName(source);
+            snapshot.Server = ExtractServerHost(snapshot.Url);
+        }
+
+        private void ApplyPersistedInfo(
+            SVNProjectInfoSnapshot snapshot,
+            Dictionary<string, string> info)
+        {
+            snapshot.Revision = GetCacheValue(info, "Revision");
+            snapshot.Author = GetCacheValue(info, "Author");
+            snapshot.Date = GetCacheValue(info, "Date");
+            snapshot.RelativeUrl = GetCacheValue(info, "RelativeUrl");
+            snapshot.Url = GetCacheValue(info, "Url");
+            snapshot.RepoRoot = GetCacheValue(info, "RepoRoot");
+
+            string source = snapshot.RelativeUrl != "unknown" ? snapshot.RelativeUrl : snapshot.Url;
+            snapshot.Branch = ExtractBranchName(source);
+            snapshot.Server = ExtractServerHost(snapshot.Url);
+        }
+
+        private static string GetCacheValue(Dictionary<string, string> info, string key)
+        {
+            return info != null &&
+                   info.TryGetValue(key, out string value) &&
+                   !string.IsNullOrWhiteSpace(value)
+                ? value
+                : "unknown";
+        }
+
+        private string GetPersistedInfoCachePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(_persistentDataPath) ||
+                string.IsNullOrWhiteSpace(path))
+            {
+                return null;
+            }
+
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(
+                    Encoding.UTF8.GetBytes(
+                        NormalizeCacheKey(path).ToLowerInvariant()));
+
+                string hex = BitConverter.ToString(hash)
+                    .Replace("-", string.Empty)
+                    .ToLowerInvariant();
+
+                return Path.Combine(
+                    _persistentDataPath,
+                    "svnbar-info-" + hex + ".txt");
+            }
+        }
+
+        private Dictionary<string, string> ReadPersistedInfoCache(string path)
+        {
+            try
+            {
+                string file = GetPersistedInfoCachePath(path);
+                if (file == null || !File.Exists(file))
+                    return null;
+
+                var result = new Dictionary<string, string>(StringComparer.Ordinal);
+
+                foreach (string line in File.ReadAllLines(file))
+                {
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0)
+                        continue;
+
+                    result[line.Substring(0, eq)] = line.Substring(eq + 1);
+                }
+
+                string revision = GetCacheValue(result, "Revision");
+                if (revision == "unknown")
+                    return null;
+
+                if (GetCacheValue(result, "Url") == "unknown" &&
+                    GetCacheValue(result, "RelativeUrl") == "unknown")
+                {
+                    return null;
+                }
+
+                return result;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void WritePersistedInfoCache(string path, SVNProjectInfoSnapshot snapshot)
+        {
+            try
+            {
+                if (snapshot == null ||
+                    string.IsNullOrWhiteSpace(snapshot.Revision) ||
+                    snapshot.Revision == "unknown")
+                {
+                    return;
+                }
+
+                string file = GetPersistedInfoCachePath(path);
+                if (file == null)
+                    return;
+
+                File.WriteAllLines(file, new[]
+                {
+            "Revision=" + (snapshot.Revision ?? string.Empty),
+            "Author=" + (snapshot.Author ?? string.Empty),
+            "Date=" + (snapshot.Date ?? string.Empty),
+            "RelativeUrl=" + (snapshot.RelativeUrl ?? string.Empty),
+            "Url=" + (snapshot.Url ?? string.Empty),
+            "RepoRoot=" + (snapshot.RepoRoot ?? string.Empty)
+        });
+            }
+            catch
+            {
+                // Cache to optymalizacja, blad zapisu nie moze nic psuc.
+            }
+        }
+
+        private void InvalidatePersistedInfoCache(string path)
+        {
+            try
+            {
+                string file = GetPersistedInfoCachePath(path);
+                if (file != null && File.Exists(file))
+                    File.Delete(file);
+            }
+            catch
+            {
+            }
+        }
+
+        private async Task RefreshLocalInfoInBackgroundAsync(
+    SVNProjectInfoSnapshot snapshot,
+    string path,
+    string infoPath,
+    CancellationToken token)
+        {
+            try
+            {
+                // FIX: getInfo-bg startowalo od razu po snapshocie
+                // z persisted-cache i na starcie bieglo rownolegle
+                // ze statusem z InitializeActiveProject. Oba procesy
+                // otwieraja te sama kopie robocza, wiec status placil
+                // za kontencje o wc.db (dict=76 ms zamiast 50 ms).
+                // Snapshot i tak renderuje sie z cache, wiec swieze
+                // info moze poczekac na wolny SvnRunner, tak jak
+                // FillHeavy i odswiezenie wersji SVN. Poczatkowy
+                // delay daje statusowi czas na rejestracje
+                // w ActiveOperationsCount.
+                var waitWatch = System.Diagnostics.Stopwatch.StartNew();
+
+                await Task.Delay(25, token).ConfigureAwait(false);
+
+                while (!IsInactive() &&
+                       SvnRunner.ActiveOperationsCount > 0 &&
+                       waitWatch.ElapsedMilliseconds < 1500)
+                {
+                    await Task.Delay(10, token).ConfigureAwait(false);
+                }
+
+                waitWatch.Stop();
+
+                if (IsInactive())
+                    return;
+
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                string rawInfo = await SvnRunner.GetInfoAsync(infoPath, token).ConfigureAwait(false);
+                watch.Stop();
+
+                token.ThrowIfCancellationRequested();
+
+                if (IsInactive())
+                    return;
+
+                LogWarningSafe(
+                    $"[PERF] SVNBar getInfo-bg wait={waitWatch.ElapsedMilliseconds} ms, " +
+                    $"fetch={watch.ElapsedMilliseconds} ms");
+
+                if (string.IsNullOrWhiteSpace(rawInfo) || rawInfo == "unknown")
+                {
+                    lock (_snapshotLock)
+                    {
+                        snapshot.IsValid = false;
+                    }
+
+                    if (_state == BarState.Idle && IsSameCurrentSnapshot(snapshot))
+                        ShowNoWorkingCopy(snapshot.ProjectName);
+
+                    return;
+                }
+
+                bool changed;
+                lock (_snapshotLock)
+                {
+                    string oldRevision = snapshot.Revision;
+                    string oldBranch = snapshot.Branch;
+                    string oldAuthor = snapshot.Author;
+                    string oldDate = snapshot.Date;
+
+                    ApplyRawInfo(snapshot, rawInfo);
+
+                    changed =
+                        oldRevision != snapshot.Revision ||
+                        oldBranch != snapshot.Branch ||
+                        oldAuthor != snapshot.Author ||
+                        oldDate != snapshot.Date;
+                }
+
+                WritePersistedInfoCache(path, snapshot);
+
+                if (changed &&
+                    _state == BarState.Idle &&
+                    snapshot.IsValid &&
+                    IsSameCurrentSnapshot(snapshot))
+                {
+                    SetContent(
+                        BuildNormalContent(snapshot, false),
+                        "LocalInfoRefresh");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+                // Odswiezenie w tle, snapshot z cache zostaje.
+            }
+        }
+
+        public async Task FillHeavySnapshotDataAsync(
     SVNProjectInfoSnapshot snapshot,
     string path,
     string cacheKey,
@@ -2167,175 +3564,219 @@ namespace SVN.Core
     CancellationTokenSource requestCts,
     string infoPath = null)
         {
+            if (snapshot == null ||
+                string.IsNullOrWhiteSpace(path) ||
+                IsInactive())
+            {
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(cacheKey))
+                cacheKey = NormalizeCacheKey(path);
+
             try
             {
-                if (snapshot == null || string.IsNullOrWhiteSpace(path) || IsInactive())
-                    return;
-
-                token.ThrowIfCancellationRequested();
-
-                if (requestCts != null && !IsCurrentSnapshotRequest(requestCts))
-                    return;
-
-                bool hasHeavyCache = TryGetHeavyCache(cacheKey, out var heavyCache);
+                bool hasHeavyCache = TryGetHeavyCacheV2(cacheKey, out var heavyCache);
                 bool needHeavyScan = _heavyScanForced || !hasHeavyCache;
                 bool needSizeScan = _sizeScanForced || !HasValidSizes(snapshot);
 
-                // FIX: swiezy cache zdalny i zapisane rozmiary = zero skanow,
-                // zero procesow svn. Wczesniej kazde ShowProjectInfo odpalalo
-                // info -r HEAD, status -u, status i skan calego WC.
                 if (!needHeavyScan && !needSizeScan)
                 {
-                    bool cachedChanged = false;
+                    bool cacheChanged;
 
-                    if (heavyCache.remoteRevision != null &&
-                        snapshot.RemoteRevision != heavyCache.remoteRevision)
+                    lock (_snapshotLock)
                     {
+                        cacheChanged =
+                            snapshot.RemoteRevision != heavyCache.remoteRevision ||
+                            snapshot.IsOutdated != heavyCache.isOutdated ||
+                            snapshot.CheckoutIncomplete != heavyCache.checkoutIncomplete;
+
                         snapshot.RemoteRevision = heavyCache.remoteRevision;
-                        cachedChanged = true;
+                        snapshot.IsOutdated = heavyCache.isOutdated;
+                        snapshot.CheckoutIncomplete = heavyCache.checkoutIncomplete;
                     }
 
-                    if (snapshot.IsOutdated != heavyCache.outdated)
-                    {
-                        snapshot.IsOutdated = heavyCache.outdated;
-                        cachedChanged = true;
-                    }
+                    _checkoutIncomplete = heavyCache.checkoutIncomplete;
 
-                    if (heavyCache.incomplete.HasValue &&
-                        snapshot.CheckoutIncomplete != heavyCache.incomplete.Value)
-                    {
-                        snapshot.CheckoutIncomplete = heavyCache.incomplete.Value;
-                        _checkoutIncomplete = heavyCache.incomplete.Value;
-                        cachedChanged = true;
-                    }
-
-                    string cachedInterruptReason = svnManager?.GetUpdateInterruptedReason(path);
-                    bool cachedInterrupted = !string.IsNullOrEmpty(cachedInterruptReason);
-
-                    if (snapshot.UpdateInterrupted != cachedInterrupted ||
-                        snapshot.UpdateInterruptedReason != cachedInterruptReason)
-                    {
-                        snapshot.UpdateInterrupted = cachedInterrupted;
-                        snapshot.UpdateInterruptedReason = cachedInterruptReason;
-                        cachedChanged = true;
-                    }
-
-                    bool cachedCanRender = _state == BarState.Idle || _state == BarState.PostUpdate;
-
-                    if (cachedChanged && cachedCanRender && IsSameCurrentSnapshot(snapshot))
+                    if (cacheChanged &&
+                        ReferenceEquals(GetCurrentSnapshotSafe(), snapshot) &&
+                        (_state == BarState.Idle || _state == BarState.PostUpdate))
                     {
                         SetContent(
                             BuildNormalContent(snapshot, false),
-                            "FillHeavy-Cache");
+                            "FillHeavyCache");
                     }
 
                     return;
                 }
 
+                string resolvedInfoPath = path;
+
                 if (needHeavyScan)
-                    infoPath = await ResolveInfoPathAsync(path, token).ConfigureAwait(false);
-
-                while (SvnRunner.ActiveOperationsCount > 0)
                 {
-                    token.ThrowIfCancellationRequested();
+                    resolvedInfoPath = !string.IsNullOrWhiteSpace(infoPath)
+                        ? infoPath
+                        : await ResolveInfoPathAsync(path, token).ConfigureAwait(false);
 
-                    if (IsInactive() || _state == BarState.Updating)
-                        return;
+                    if (string.IsNullOrWhiteSpace(resolvedInfoPath))
+                        resolvedInfoPath = path;
 
-                    await Task.Delay(500, token).ConfigureAwait(false);
+                    const int waitTimeoutMs = 30000;
+                    var waitWatch = System.Diagnostics.Stopwatch.StartNew();
+
+                    while (SvnRunner.ActiveOperationsCount > 0)
+                    {
+                        token.ThrowIfCancellationRequested();
+
+                        if (IsInactive() ||
+                            _state == BarState.Updating ||
+                            !IsCurrentSnapshotRequest(requestCts))
+                        {
+                            return;
+                        }
+
+                        if (waitWatch.ElapsedMilliseconds > waitTimeoutMs)
+                            return;
+
+                        await Task.Delay(500, token).ConfigureAwait(false);
+                    }
                 }
 
                 token.ThrowIfCancellationRequested();
 
-                if (IsInactive() || _state == BarState.Updating)
+                if (IsInactive() ||
+                    _state == BarState.Updating ||
+                    !IsCurrentSnapshotRequest(requestCts))
+                {
                     return;
+                }
 
-                // Zapytania zdalne i statusowe ida na anchor (infoPath) —
-                // HEAD repo roota zafalszowalby wykrywanie "outdated".
                 Task<string> remoteTask = needHeavyScan
-                    ? SvnRunner.RunAsync(
-                        "info -r HEAD --show-item revision",
-                        infoPath,
-                        token: token)
-                    : Task.FromResult(heavyCache.remoteRevision);
-
-                string wcRoot = needSizeScan
-                    ? await GetWorkingCopyRootAsync(path, token).ConfigureAwait(false)
-                    : path;
-                token.ThrowIfCancellationRequested();
-
-                Task<(string WorkingSize, string TotalSize)> sizeTask = needSizeScan
-                    ? GetSizesForNestedAsync(path, wcRoot, token)
-                    : Task.FromResult<(string WorkingSize, string TotalSize)>(
-                        (snapshot.WorkingCopySize, snapshot.RepoTotalSize));
+                    ? FillHeavyGetRemoteRevisionAsync(resolvedInfoPath, token)
+                    : Task.FromResult(
+                        hasHeavyCache ? heavyCache.remoteRevision : snapshot.RemoteRevision);
 
                 Task<bool?> incompleteTask = needHeavyScan
-                    ? CheckCheckoutIncompleteAsync(infoPath, token)
-                    : Task.FromResult(heavyCache.incomplete);
+                    ? FillHeavyCheckIncompleteAsync(resolvedInfoPath, token)
+                    : Task.FromResult<bool?>(
+                        hasHeavyCache ? heavyCache.checkoutIncomplete : snapshot.CheckoutIncomplete);
 
-                string remoteRevRaw = null;
-                try { remoteRevRaw = await remoteTask.ConfigureAwait(false); }
-                catch (OperationCanceledException) { throw; }
-                catch { }
-
-                string remoteRevision = null;
-                if (!string.IsNullOrWhiteSpace(remoteRevRaw) &&
-                    remoteRevRaw.IndexOf("Error", StringComparison.OrdinalIgnoreCase) < 0 &&
-                    remoteRevRaw.IndexOf("svn: E", StringComparison.OrdinalIgnoreCase) < 0)
-                {
-                    remoteRevision = remoteRevRaw.Trim();
-                }
-
-                bool parsedLocal = long.TryParse(snapshot.Revision, out long localRev);
-                long remoteRev = 0;
-                bool parsedRemote = !string.IsNullOrWhiteSpace(remoteRevision) &&
-                                    long.TryParse(remoteRevision, out remoteRev);
-
-                bool? hasRemoteUpdates = null;
-                if (needHeavyScan && (!parsedLocal || !parsedRemote || remoteRev <= localRev))
-                {
-                    hasRemoteUpdates = await CheckHasRemoteUpdatesAsync(infoPath, token).ConfigureAwait(false);
-                }
-
-                (string WorkingSize, string TotalSize) sizes = ("Size unknown", "Size unknown");
-                try { sizes = await sizeTask.ConfigureAwait(false); }
-                catch (OperationCanceledException) { throw; }
-                catch { }
+                Task<(string WorkingSize, string TotalSize)> sizeTask;
 
                 if (needSizeScan)
-                    _sizeScanForced = false;
+                {
+                    string wcRoot = GetWorkingCopyRootForMonitor(path);
+                    if (string.IsNullOrWhiteSpace(wcRoot))
+                        wcRoot = path;
 
-                bool? incomplete = null;
-                try { incomplete = await incompleteTask.ConfigureAwait(false); }
-                catch (OperationCanceledException) { throw; }
-                catch { }
+                    sizeTask = GetSizesForNestedAsync(path, wcRoot, token);
+                }
+                else
+                {
+                    sizeTask = Task.FromResult<(string WorkingSize, string TotalSize)>(
+                        (snapshot.WorkingCopySize, snapshot.RepoTotalSize));
+                }
+
+                string remoteRevision = await remoteTask.ConfigureAwait(false);
+                bool? checkoutIncomplete = await incompleteTask.ConfigureAwait(false);
+
+                long? localRevision = null;
+                if (long.TryParse(snapshot.Revision, out long parsedLocal))
+                    localRevision = parsedLocal;
+
+                long? remoteRevisionNumber = null;
+                if (long.TryParse(remoteRevision, out long parsedRemote))
+                    remoteRevisionNumber = parsedRemote;
+
+                bool? hasRemoteUpdates = null;
+
+                if (needHeavyScan &&
+                    (!remoteRevisionNumber.HasValue ||
+                     !localRevision.HasValue ||
+                     remoteRevisionNumber.Value <= localRevision.Value))
+                {
+                    hasRemoteUpdates = await FillHeavyCheckRemoteUpdatesAsync(
+                        resolvedInfoPath,
+                        token).ConfigureAwait(false);
+                }
+
+                var sizes = await sizeTask.ConfigureAwait(false);
 
                 token.ThrowIfCancellationRequested();
 
-                if (IsInactive() || _state == BarState.Updating)
-                    return;
-
-                if (requestCts != null && !IsCurrentSnapshotRequest(requestCts))
-                    return;
-
-                bool changed = false;
-
-                bool validSizes =
-                    Directory.Exists(path) &&
-                    !string.IsNullOrWhiteSpace(sizes.WorkingSize) &&
-                    !string.IsNullOrWhiteSpace(sizes.TotalSize) &&
-                    sizes.WorkingSize != "Size unknown" &&
-                    sizes.TotalSize != "Size unknown";
-
-                if (validSizes)
+                if (IsInactive() ||
+                    _state == BarState.Updating ||
+                    !IsCurrentSnapshotRequest(requestCts))
                 {
-                    bool sizeChanged =
-                        snapshot.WorkingCopySize != sizes.WorkingSize ||
-                        snapshot.RepoTotalSize != sizes.TotalSize;
+                    return;
+                }
 
-                    snapshot.WorkingCopySize = sizes.WorkingSize;
-                    snapshot.RepoTotalSize = sizes.TotalSize;
+                string effectiveRemoteRevision =
+                    remoteRevision ??
+                    (hasHeavyCache ? heavyCache.remoteRevision : snapshot.RemoteRevision);
 
+                bool effectiveOutdated;
+
+                if (remoteRevisionNumber.HasValue && localRevision.HasValue)
+                {
+                    effectiveOutdated =
+                        remoteRevisionNumber.Value > localRevision.Value ||
+                        hasRemoteUpdates == true;
+                }
+                else if (hasRemoteUpdates.HasValue)
+                {
+                    effectiveOutdated = hasRemoteUpdates.Value;
+                }
+                else
+                {
+                    effectiveOutdated =
+                        hasHeavyCache ? heavyCache.isOutdated : snapshot.IsOutdated;
+                }
+
+                bool effectiveIncomplete =
+                    checkoutIncomplete ??
+                    (hasHeavyCache ? heavyCache.checkoutIncomplete : snapshot.CheckoutIncomplete);
+
+                bool validSizes = IsValidSizePair(sizes.WorkingSize, sizes.TotalSize);
+
+                bool heavyChanged;
+
+                lock (_snapshotLock)
+                {
+                    heavyChanged =
+                        snapshot.RemoteRevision != effectiveRemoteRevision ||
+                        snapshot.IsOutdated != effectiveOutdated ||
+                        snapshot.CheckoutIncomplete != effectiveIncomplete ||
+                        (validSizes &&
+                         (snapshot.WorkingCopySize != sizes.WorkingSize ||
+                          snapshot.RepoTotalSize != sizes.TotalSize));
+
+                    snapshot.RemoteRevision = effectiveRemoteRevision;
+                    snapshot.IsOutdated = effectiveOutdated;
+                    snapshot.CheckoutIncomplete = effectiveIncomplete;
+
+                    if (validSizes)
+                    {
+                        snapshot.WorkingCopySize = sizes.WorkingSize;
+                        snapshot.RepoTotalSize = sizes.TotalSize;
+                    }
+                }
+
+                _checkoutIncomplete = effectiveIncomplete;
+
+                if (needHeavyScan)
+                {
+                    StoreHeavyCacheV2(
+                        cacheKey,
+                        effectiveRemoteRevision,
+                        effectiveOutdated,
+                        effectiveIncomplete);
+
+                    _heavyScanForced = false;
+                }
+
+                if (needSizeScan && validSizes)
+                {
                     lock (_sizeCacheLock)
                     {
                         _sizeCache[cacheKey] = (
@@ -2344,79 +3785,12 @@ namespace SVN.Core
                             sizes.TotalSize);
                     }
 
-                    if (needSizeScan)
-                        PersistProjectSizesSafe(path, sizes.WorkingSize, sizes.TotalSize);
-
-                    if (sizeChanged)
-                        changed = true;
+                    _sizeScanForced = false;
                 }
 
-                if (remoteRevision != null)
-                {
-                    if (snapshot.RemoteRevision != remoteRevision)
-                        changed = true;
-
-                    snapshot.RemoteRevision = remoteRevision;
-                }
-
-                bool newOutdated;
-                if (!needHeavyScan)
-                {
-                    newOutdated = heavyCache.outdated;
-                }
-                else if (parsedLocal && parsedRemote)
-                {
-                    newOutdated = remoteRev > localRev || (hasRemoteUpdates == true && remoteRev >= localRev);
-                }
-                else if (hasRemoteUpdates.HasValue)
-                {
-                    newOutdated = hasRemoteUpdates.Value;
-                }
-                else
-                {
-                    newOutdated = false;
-                }
-
-                if (snapshot.IsOutdated != newOutdated)
-                    changed = true;
-
-                snapshot.IsOutdated = newOutdated;
-
-                if (incomplete.HasValue)
-                {
-                    bool incompleteValue = incomplete.Value;
-                    bool incompleteChanged = snapshot.CheckoutIncomplete != incompleteValue;
-
-                    snapshot.CheckoutIncomplete = incompleteValue;
-                    _checkoutIncomplete = incompleteValue;
-
-                    if (incompleteChanged)
-                        changed = true;
-                }
-
-                if (needHeavyScan)
-                {
-                    StoreHeavyCache(cacheKey, remoteRevision, newOutdated, incomplete);
-                    _heavyScanForced = false;
-                }
-
-                string interruptReason = svnManager?.GetUpdateInterruptedReason(path);
-                bool newInterrupted = !string.IsNullOrEmpty(interruptReason);
-                bool interruptedChanged =
-                    snapshot.UpdateInterrupted != newInterrupted ||
-                    snapshot.UpdateInterruptedReason != interruptReason;
-
-                snapshot.UpdateInterrupted = newInterrupted;
-                snapshot.UpdateInterruptedReason = interruptReason;
-
-                if (interruptedChanged)
-                    changed = true;
-
-                token.ThrowIfCancellationRequested();
-
-                bool canRender = _state == BarState.Idle || _state == BarState.PostUpdate;
-
-                if (changed && canRender && IsSameCurrentSnapshot(snapshot))
+                if (heavyChanged &&
+                    ReferenceEquals(GetCurrentSnapshotSafe(), snapshot) &&
+                    (_state == BarState.Idle || _state == BarState.PostUpdate))
                 {
                     SetContent(
                         BuildNormalContent(snapshot, false),
@@ -2428,7 +3802,150 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                LogWarningSafe($"[SVNBar] FillHeavySnapshotDataAsync failed: {ex.Message}");
+                if (!IsInactive() && !token.IsCancellationRequested)
+                    LogWarningSafe($"[SVNBar] FillHeavy failed: {ex.Message}");
+            }
+        }
+
+        private bool TryGetHeavyCacheV2(
+            string cacheKey,
+            out (string remoteRevision, bool isOutdated, bool checkoutIncomplete) entry)
+        {
+            lock (_heavyCacheV2Lock)
+            {
+                if (_heavyCacheV2.TryGetValue(cacheKey, out var cached))
+                {
+                    if (DateTime.UtcNow - cached.time <
+                        TimeSpan.FromSeconds(HeavyCacheV2TtlSeconds))
+                    {
+                        entry = (
+                            cached.remoteRevision,
+                            cached.isOutdated,
+                            cached.checkoutIncomplete);
+                        return true;
+                    }
+
+                    _heavyCacheV2.Remove(cacheKey);
+                }
+            }
+
+            entry = (null, false, false);
+            return false;
+        }
+
+        private void StoreHeavyCacheV2(
+            string cacheKey,
+            string remoteRevision,
+            bool isOutdated,
+            bool checkoutIncomplete)
+        {
+            lock (_heavyCacheV2Lock)
+            {
+                _heavyCacheV2[cacheKey] = (
+                    DateTime.UtcNow,
+                    remoteRevision,
+                    isOutdated,
+                    checkoutIncomplete);
+            }
+        }
+
+        private async Task<string> FillHeavyGetRemoteRevisionAsync(
+    string infoPath,
+    CancellationToken token)
+        {
+            try
+            {
+                string output = await SvnRunner.RunAsync(
+                    "info -r HEAD --show-item revision",
+                    infoPath,
+                    false,
+                    token).ConfigureAwait(false);
+
+                string revision = output?.Trim();
+
+                return long.TryParse(revision, out _)
+                    ? revision
+                    : null;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private async Task<bool?> FillHeavyCheckRemoteUpdatesAsync(
+    string infoPath,
+    CancellationToken token)
+        {
+            try
+            {
+                string output = await SvnRunner.RunAsync(
+                    "status -u --non-interactive",
+                    infoPath,
+                    false,
+                    token).ConfigureAwait(false);
+
+                if (string.IsNullOrEmpty(output))
+                    return null;
+
+                foreach (string line in output.Split('\n'))
+                {
+                    if (line.StartsWith("Performing status on external item", StringComparison.Ordinal))
+                        continue;
+
+                    if (line.StartsWith("Status against revision", StringComparison.Ordinal))
+                        continue;
+
+                    if (line.Length > 8 && line[8] == '*')
+                        return true;
+                }
+
+                return false;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private async Task<bool?> FillHeavyCheckIncompleteAsync(
+    string infoPath,
+    CancellationToken token)
+        {
+            try
+            {
+                string output = await SvnRunner.RunAsync(
+                    "status --non-interactive",
+                    infoPath,
+                    false,
+                    token).ConfigureAwait(false);
+
+                if (string.IsNullOrEmpty(output))
+                    return null;
+
+                foreach (string line in output.Split('\n'))
+                {
+                    if (line.Length > 0 && line[0] == '!')
+                        return true;
+                }
+
+                return false;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
             }
         }
 
@@ -2458,7 +3975,7 @@ namespace SVN.Core
         }
 
         public async Task EndCheckout(
-            SVNProjectInfoSnapshot fallbackSnapshot)
+    SVNProjectInfoSnapshot fallbackSnapshot)
         {
             await EndUpdate(fallbackSnapshot).ConfigureAwait(false);
         }
@@ -2516,7 +4033,7 @@ namespace SVN.Core
             if (SVNLogBridge.IsShuttingDown)
                 return;
 
-            try { Debug.LogWarning(message); }
+            try { SVNLogBridge.LogWarning(message); }
             catch { }
         }
 
@@ -2525,7 +4042,7 @@ namespace SVN.Core
             if (SVNLogBridge.IsShuttingDown)
                 return;
 
-            try { Debug.LogError(message); }
+            try { SVNLogBridge.LogWarning("[ERROR] " + message); }
             catch { }
         }
 
@@ -2602,11 +4119,6 @@ namespace SVN.Core
             }
         }
 
-        /// <summary>
-        /// Wywolywac bezposrednio po udanym svn switch (branch lub tag), po tym jak
-        /// switcher zaktualizuje swoj stan. Czysci wszystkie cache i wymusza
-        /// natychmiastowe przeladowanie bara ze swiezego svn info na anchorze.
-        /// </summary>
         public async Task NotifyWorkingCopySwitchedAsync(string newWorkingDir = null)
         {
             if (IsInactive())
@@ -2634,6 +4146,11 @@ namespace SVN.Core
                 _wcRootCache = default;
             }
 
+            lock (_infoPathCacheLock)
+            {
+                _infoPathCache.Clear();
+            }
+
             // Wyczysc dane zdalne ze starego brancha (RemoteRevision/IsOutdated
             // dotyczyly poprzedniej galezi).
             var current = GetCurrentSnapshotSafe();
@@ -2650,6 +4167,7 @@ namespace SVN.Core
             // Wyczysc cache svn info w SvnRunner — inaczej pierwszy refresh
             // po switchu moze zwrocic stan sprzed przeleczenia.
             SvnRunner.InvalidateInfoCache(newWorkingDir);
+            InvalidatePersistedInfoCache(newWorkingDir ?? svnManager?.WorkingDir);
 
             await RefreshNowAsync(forceRemoteCheck: true, isRefreshing: false)
                 .ConfigureAwait(false);

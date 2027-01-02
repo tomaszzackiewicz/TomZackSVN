@@ -45,6 +45,7 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
     private int _lockBusy;
     private bool _isApplyingToggle;
     private TextMeshProUGUI _foldButtonText;
+    private CanvasGroup _foldCanvasGroup;
 
     private CanvasGroup _canvasGroup;
 
@@ -56,6 +57,11 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
     private Dictionary<Button, SVNHoverHandler> _hoverHandlersCache;
     private LayoutElement _layoutElement;
     private static readonly Dictionary<int, string> IndentCache = new();
+
+    // FIX: pelna rozgrzewka na atrapach tylko raz na proces.
+    // Kolejne wiersze puli robily ja niepotrzebnie i warm
+    // dochodzilo do 4,9 ms na wiersz.
+    private static bool _fullWarmUpDone;
 
     public SvnTreeElement Element => _element;
     public bool IsCommitDelegate => isCommitDelegate;
@@ -111,21 +117,30 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         if (sizeText != null) sizeText.richText = false;
 
         if (foldButton != null)
+        {
             _foldButtonText = foldButton.GetComponentInChildren<TextMeshProUGUI>(true);
+
+            // FIX: CanvasGroup folda raz, tutaj, a nie TryGetComponent
+            // przy kazdym Setup. Pierwsze dodanie placi prewarm puli.
+            if (!foldButton.TryGetComponent(out _foldCanvasGroup))
+                _foldCanvasGroup = foldButton.gameObject.AddComponent<CanvasGroup>();
+        }
 
         AttachRightClickForwarder(gameObject);
         if (fullRowButton != null)
             AttachRightClickForwarder(fullRowButton.gameObject);
 
+        // FIX: nie dodajemy SVNHoverHandler do wszystkich przyciskow
+        // w Awake. To bylo do 8 AddComponent na kazdy nowy wiersz.
+        // Cache'ujemy tylko handlery juz obecne w prefabie, reszte
+        // doda leniwie BindHover przy pierwszym tooltipie.
         _hoverHandlersCache = new Dictionary<Button, SVNHoverHandler>();
         Button[] allButtons = GetComponentsInChildren<Button>(true);
         foreach (var btn in allButtons)
         {
             var handler = btn.GetComponent<SVNHoverHandler>();
-            if (handler == null)
-                handler = btn.gameObject.AddComponent<SVNHoverHandler>();
-
-            _hoverHandlersCache[btn] = handler;
+            if (handler != null)
+                _hoverHandlersCache[btn] = handler;
         }
     }
 
@@ -210,6 +225,87 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         SetupFullRowButton();
         SetupActionButtons();
         ApplyRowBackground();
+    }
+
+    // FIX: rozgrzewka wiersza w prewarmie puli. Sam Setup(null, null)
+    // nie wystarczal: pierwszy prawdziwy Setup folderu kosztowal
+    // 6,2 ms, bo RenderStatusAndName, SetupFoldButton,
+    // SetupSelectionToggle, SetupFullRowButton, SetupActionButtons
+    // i SVNColors wykonywaly sie pierwszy raz dopiero w renderze
+    // statusu. Atrapy przechodza te sciezki w wolnej klatce startu,
+    // ale tylko na pierwszym wierszu. Kolejne wiersze dostaja
+    // wersje lekka: Setup(null, null) i handlery hoverow, bo
+    // sciezki kodu sa juz rozgrzane, a pelna wersja kosztowala
+    // do 4,9 ms na wiersz. Na koncu Setup(null, null) kasuje
+    // listenery z atrap i zostawia wiersz czysty.
+    public void WarmUp()
+    {
+        if (_element != null) return;
+
+        Setup(null, null);
+
+        BindHover(fullRowButton, string.Empty);
+        BindHover(explorerBtn, string.Empty);
+        BindHover(addBtn, string.Empty);
+        BindHover(revertBtn, string.Empty);
+        BindHover(resolveBtn, string.Empty);
+        BindHover(lockBtn, string.Empty);
+        BindHover(commitBtn, string.Empty);
+
+        if (_fullWarmUpDone)
+            return;
+
+        _fullWarmUpDone = true;
+
+        // Folder root: RenderStatusAndName folderu, bold, fold,
+        // full row roota, explorer.
+        Setup(new SvnTreeElement
+        {
+            FullPath = "__ROOT__",
+            Name = "root",
+            Depth = 0,
+            Status = "M",
+            Size = string.Empty,
+            IsFolder = true,
+            IsExpanded = true,
+            IsVisible = true,
+            IsChecked = true,
+            IsCheckable = true
+        }, null);
+
+        // Plik M, chroniony, lock wlasny: indent, [FILE] [M] [P] [K],
+        // tooltip z diffem, commit, lock K, revert, explorer.
+        // Sciezki add i locka cudzego korzystaja z tych samych
+        // metod, wiec osobne atrapy nie sa potrzebne.
+        Setup(new SvnTreeElement
+        {
+            FullPath = "warmup/file.txt",
+            Name = "file.txt",
+            Depth = 1,
+            Status = "M",
+            Size = "1 KB",
+            Bytes = 1024,
+            IsFolder = false,
+            IsExpanded = true,
+            IsVisible = true,
+            IsChecked = true,
+            IsCheckable = true,
+            IsProtected = true,
+            LockedByMe = true,
+            DiffStatsLoaded = true,
+            AddedLines = 1,
+            RemovedLines = 1
+        }, null);
+
+        // Wymus generacje meshy TMP teraz, z glifami folda,
+        // a nie przy pierwszej przebudowie canvasu po renderze.
+        if (statusText != null) statusText.ForceMeshUpdate();
+        if (nameText != null) nameText.ForceMeshUpdate();
+        if (_foldButtonText != null) _foldButtonText.ForceMeshUpdate();
+
+        Setup(null, null);
+        if (_foldButtonText != null)
+            _foldButtonText.text = string.Empty;
     }
 
     private void ResetAllButtons()
@@ -379,8 +475,13 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
     {
         if (foldButton == null || _onFoldClickDelegate == null) return;
 
-        if (!foldButton.TryGetComponent(out CanvasGroup cg))
-            cg = foldButton.gameObject.AddComponent<CanvasGroup>();
+        // FIX: CanvasGroup z cache z Awake, bez TryGetComponent
+        // przy kazdym Setup.
+        if (_foldCanvasGroup == null &&
+            !foldButton.TryGetComponent(out _foldCanvasGroup))
+            _foldCanvasGroup = foldButton.gameObject.AddComponent<CanvasGroup>();
+
+        var cg = _foldCanvasGroup;
 
         if (_element.IsFolder)
         {
@@ -718,14 +819,16 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
         }
     }
 
-    private static void ActivateButton(Button btn, Action action, string tooltip)
+    // FIX: nie statyczne. Statyczna wersja omijala cache hoverow
+    // i robila GetComponent przy kazdej aktywacji przycisku.
+    private void ActivateButton(Button btn, Action action, string tooltip)
     {
         if (btn == null || action == null) return;
 
         btn.gameObject.SetActive(true);
         btn.onClick.RemoveAllListeners();
         btn.onClick.AddListener(() => action());
-        BindHoverStatic(btn, tooltip);
+        BindHover(btn, tooltip);
     }
 
     private void SetupLockButton(string status, bool isUnversioned, bool isMissingOrDeleted)
@@ -778,7 +881,7 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             lockBtn.interactable = true;
 
             BindHover(lockBtn, _element.IsProtected
-                ? "Click to lock. File is protected (svn:needs-lock) — read-only until you hold the lock."
+                ? "Click to lock. File is protected (svn:needs-lock), read-only until you hold the lock."
                 : "Click to lock.");
         }
     }
@@ -1049,15 +1152,15 @@ public class SvnLineController : MonoBehaviour, IPointerClickHandler
             return;
         }
 
-        BindHoverStatic(btn, tooltipText);
-    }
-
-    private static void BindHoverStatic(Button btn, string tooltipText)
-    {
-        if (btn == null) return;
-        var handler = btn.GetComponent<SVNHoverHandler>();
+        handler = btn.GetComponent<SVNHoverHandler>();
         if (handler == null)
             handler = btn.gameObject.AddComponent<SVNHoverHandler>();
+
+        // FIX: wynik trafia do cache. Wczesniej przy braku wpisu
+        // kazdy Setup robil GetComponent od nowa.
+        if (_hoverHandlersCache != null)
+            _hoverHandlersCache[btn] = handler;
+
         handler.TooltipText = tooltipText;
     }
 

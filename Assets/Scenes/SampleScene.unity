@@ -647,6 +647,8 @@ MonoBehaviour:
   linePrefab: {fileID: 7216960981951965409, guid: 5bfe7cc15a73ce244ab4f1d7e47e1240, type: 3}
   isCommitView: 0
   itemsPerFrame: 4
+  frameBudgetMs: 4
+  prewarmCount: 24
 --- !u!114 &14857769
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -30914,6 +30916,8 @@ MonoBehaviour:
   linePrefab: {fileID: 7216960981951965409, guid: 5bfe7cc15a73ce244ab4f1d7e47e1240, type: 3}
   isCommitView: 0
   itemsPerFrame: 4
+  frameBudgetMs: 4
+  prewarmCount: 24
 --- !u!114 &586432110
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -53201,6 +53205,8 @@ MonoBehaviour:
   linePrefab: {fileID: 7216960981951965409, guid: 5bfe7cc15a73ce244ab4f1d7e47e1240, type: 3}
   isCommitView: 0
   itemsPerFrame: 4
+  frameBudgetMs: 4
+  prewarmCount: 24
 --- !u!114 &998701575
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -94243,6 +94249,8 @@ GameObject:
   - component: {fileID: 1774481523}
   - component: {fileID: 1774481522}
   - component: {fileID: 1774481521}
+  - component: {fileID: 1774481524}
+  - component: {fileID: 1774481525}
   m_Layer: 0
   m_Name: Camera
   m_TagString: Untagged
@@ -94324,6 +94332,30 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &1774481524
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1774481520}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 48b5ee6040853df4f9a9c31914b4aab7, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::StartupFrameProbe
+--- !u!114 &1774481525
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1774481520}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: dab02f7bbced5e9419e470a9513f1dae, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::StartupFrameProbeLate
 --- !u!1 &1776525395
 GameObject:
   m_ObjectHideFlags: 0
@@ -105507,6 +105539,8 @@ MonoBehaviour:
   linePrefab: {fileID: 7216960981951965409, guid: 5bfe7cc15a73ce244ab4f1d7e47e1240, type: 3}
   isCommitView: 0
   itemsPerFrame: 4
+  frameBudgetMs: 4
+  prewarmCount: 24
 --- !u!114 &1952620779
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -109253,6 +109287,8 @@ MonoBehaviour:
   linePrefab: {fileID: 2664693275656595296, guid: f563e3ec762c86a479f7af51fd49e1b2, type: 3}
   isCommitView: 1
   itemsPerFrame: 4
+  frameBudgetMs: 4
+  prewarmCount: 24
 --- !u!1 &2042169101
 GameObject:
   m_ObjectHideFlags: 0

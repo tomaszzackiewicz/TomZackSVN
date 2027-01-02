@@ -19,6 +19,8 @@ public sealed class SnapshotRowController : MonoBehaviour
     private Action<FileSnapshotEntry> _onSelect;
     private Action<FileSnapshotEntry> _onDelete;
     private Action<FileSnapshotEntry> _onDiff;
+    private bool _canDiff = true;
+    private bool _interactable = true;
 
     public void Bind(
         FileSnapshotEntry entry,
@@ -31,72 +33,98 @@ public sealed class SnapshotRowController : MonoBehaviour
         _onSelect = onSelect;
         _onDelete = onDelete;
         _onDiff = onDiff;
+        _canDiff = canDiff;
 
         bool isSvnRevision = entry != null && entry.Source == SnapshotSource.SvnRevision;
 
-        if (dateText != null)
-            dateText.text = entry != null ? EscapeTmp(entry.CreatedAtIso) : string.Empty;
+        // Entry data comes from disk, commit messages and file names.
+        // It must never be interpreted as TMP rich text.
+        SetPlainText(dateText, entry?.CreatedAtIso);
+        SetPlainText(descText, entry?.Description);
 
-        if (descText != null)
-            descText.text = entry != null ? EscapeTmp(entry.Description) : string.Empty;
-
-        if (sizeText != null)
+        if (entry == null)
         {
-            if (entry == null)
-                sizeText.text = string.Empty;
-            else if (isSvnRevision || entry.SizeBytes < 0)
-                sizeText.text = !string.IsNullOrWhiteSpace(entry.Revision) ? $"r{entry.Revision}" : "SVN";
-            else
-                sizeText.text = FormatBytes(entry.SizeBytes);
+            SetPlainText(sizeText, string.Empty);
+            SetPlainText(sourceBadgeText, string.Empty);
+        }
+        else if (isSvnRevision)
+        {
+            string revision = string.IsNullOrWhiteSpace(entry.Revision)
+                ? string.Empty
+                : entry.Revision.Trim();
+
+            SetPlainText(sizeText, revision.Length > 0 ? "r" + revision : "SVN");
+            SetPlainText(sourceBadgeText, revision.Length > 0 ? "SVN r" + revision : "SVN");
+        }
+        else
+        {
+            SetPlainText(sizeText, entry.SizeBytes >= 0 ? FormatBytes(entry.SizeBytes) : string.Empty);
+            SetPlainText(
+                sourceBadgeText,
+                entry.IsPreRestoreBackup ? "BACKUP" : "LOCAL");
         }
 
-        if (sourceBadgeText != null)
-        {
-            if (entry == null)
-                sourceBadgeText.text = string.Empty;
-            else if (isSvnRevision)
-                sourceBadgeText.text = string.IsNullOrWhiteSpace(entry.Revision) ? "SVN" : $"SVN r{entry.Revision}";
-            else
-                sourceBadgeText.text = "LOCAL";
-        }
+        BindButton(rowButton, HandleSelectClick);
+        BindButton(diffButton, HandleDiffClick);
+        BindButton(deleteButton, HandleDeleteClick);
+
+        RefreshInteractable();
+    }
+
+    public void SetInteractable(bool interactable)
+    {
+        _interactable = interactable;
+        RefreshInteractable();
+    }
+
+    private void RefreshInteractable()
+    {
+        bool hasEntry = _entry != null;
+        bool isSvnRevision = hasEntry && _entry.Source == SnapshotSource.SvnRevision;
 
         if (rowButton != null)
-        {
-            rowButton.onClick.RemoveListener(HandleSelectClick);
-            rowButton.onClick.AddListener(HandleSelectClick);
-            rowButton.interactable = _entry != null && _onSelect != null;
-        }
+            rowButton.interactable = _interactable && hasEntry && _onSelect != null;
 
         if (diffButton != null)
-        {
-            diffButton.onClick.RemoveListener(HandleDiffClick);
-            diffButton.onClick.AddListener(HandleDiffClick);
-            diffButton.interactable = _entry != null && canDiff && _onDiff != null;
-        }
+            diffButton.interactable = _interactable && hasEntry && _canDiff && _onDiff != null;
 
         if (deleteButton != null)
-        {
-            deleteButton.onClick.RemoveListener(HandleDeleteClick);
-            deleteButton.onClick.AddListener(HandleDeleteClick);
-            deleteButton.interactable = _entry != null && !isSvnRevision && _onDelete != null;
-        }
+            deleteButton.interactable = _interactable && hasEntry && !isSvnRevision && _onDelete != null;
+    }
+
+    private static void BindButton(Button button, UnityEngine.Events.UnityAction handler)
+    {
+        if (button == null || handler == null)
+            return;
+
+        button.onClick.RemoveListener(handler);
+        button.onClick.AddListener(handler);
+    }
+
+    private static void SetPlainText(TextMeshProUGUI text, string value)
+    {
+        if (text == null)
+            return;
+
+        text.richText = false;
+        text.text = value ?? string.Empty;
     }
 
     private void HandleSelectClick()
     {
-        if (_entry != null)
+        if (_interactable && _entry != null)
             _onSelect?.Invoke(_entry);
     }
 
     private void HandleDiffClick()
     {
-        if (_entry != null)
+        if (_interactable && _entry != null)
             _onDiff?.Invoke(_entry);
     }
 
     private void HandleDeleteClick()
     {
-        if (_entry != null && _entry.Source != SnapshotSource.SvnRevision)
+        if (_interactable && _entry != null && _entry.Source != SnapshotSource.SvnRevision)
             _onDelete?.Invoke(_entry);
     }
 
@@ -112,24 +140,21 @@ public sealed class SnapshotRowController : MonoBehaviour
             deleteButton.onClick.RemoveListener(HandleDeleteClick);
     }
 
-    private static string EscapeTmp(string text)
-    {
-        if (string.IsNullOrEmpty(text))
-            return string.Empty;
-
-        if (text.IndexOf('<') < 0 && text.IndexOf('>') < 0)
-            return text;
-
-        return text.Replace("<", "<noparse><</noparse>").Replace(">", "<noparse>></noparse>");
-    }
-
     private static string FormatBytes(long bytes)
     {
         if (bytes < 0) return string.Empty;
-        if (bytes < 1024) return $"{bytes} B";
-        double kb = bytes / 1024.0;
-        if (kb < 1024) return $"{kb.ToString("0.1", CultureInfo.InvariantCulture)} KB";
-        double mb = kb / 1024.0;
-        return $"{mb.ToString("0.1", CultureInfo.InvariantCulture)} MB";
+        if (bytes < 1024) return bytes.ToString(CultureInfo.InvariantCulture) + " B";
+
+        double value = bytes;
+        string[] units = { "KB", "MB", "GB", "TB" };
+
+        foreach (string unit in units)
+        {
+            value /= 1024.0;
+            if (value < 1024.0 || unit == "TB")
+                return value.ToString("0.1", CultureInfo.InvariantCulture) + " " + unit;
+        }
+
+        return string.Empty;
     }
 }

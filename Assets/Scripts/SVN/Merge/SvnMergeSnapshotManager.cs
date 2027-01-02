@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -19,8 +20,6 @@ namespace SVN.Core
         private const string TemporaryFileSuffix = ".tmp";
         private const string BackupFileSuffix = ".bak";
         private const string RestoreTemporaryFileSuffix = ".restore.tmp";
-
-        // A valid snapshot is a few KB even with 1000 revisions.
         private const long MaxSnapshotFileBytes = 1000000;
 
         private readonly Func<string> _getWcRoot;
@@ -29,15 +28,8 @@ namespace SVN.Core
 
         private static readonly object _fileLock = new object();
 
-        // Immutable snapshot state swapped as one reference, so compound
-        // reads (source + revisions + list + branch) can never mix two
-        // different snapshots.
         private volatile SnapshotState _state;
-
-        // Last state known to be persisted on disk. A failed save reverts
-        // memory to this state instead of pretending the new snapshot exists.
         private SnapshotState _persistedState;
-
         private string _lastLoadedSnapshotKey;
         private string _lastKnownSnapshotPath;
 
@@ -47,6 +39,9 @@ namespace SVN.Core
         public string LastMergeRevisionAfter => _state?.RevisionAfter;
         public string LastMergeRevisionList => _state?.RevisionList;
         public string LastMergeWorkingCopyUrl => _state?.WorkingCopyUrl;
+        public string LastMergeWorkingCopyRoot => _state?.WorkingCopyRoot;
+        public string LastMergeRepositoryUuid => _state?.RepositoryUuid;
+        public string LastMergeTimestamp => _state?.Timestamp;
 
         internal string CurrentSnapshotPath => _state?.Path;
 
@@ -67,7 +62,9 @@ namespace SVN.Core
             string revBefore,
             string revAfter,
             string revisionList = null,
-            string workingCopyUrl = null)
+            string workingCopyUrl = null,
+            string workingCopyRoot = null,
+            string repositoryUuid = null)
         {
             var raw = new SnapshotData
             {
@@ -75,21 +72,19 @@ namespace SVN.Core
                 RevisionBefore = revBefore,
                 RevisionAfter = revAfter,
                 RevisionList = revisionList,
-                WorkingCopyUrl = workingCopyUrl
+                WorkingCopyUrl = workingCopyUrl,
+                WorkingCopyRoot = workingCopyRoot,
+                RepositoryUuid = repositoryUuid
             };
 
-            // Validate and normalize BEFORE touching memory. Previously any
-            // non-empty strings set HasRollbackPoint=true and only Save
-            // discovered the snapshot was garbage.
             if (!TryNormalizeSnapshot(raw, out SnapshotData normalized, out string error))
                 throw new ArgumentException("Invalid merge snapshot: " + error);
 
             lock (_fileLock)
             {
-                // Remember which WC this snapshot belongs to. Save/Clear must
-                // not silently retarget it to whatever WC is current later.
-                string path = GetSnapshotFilePath();
-                _state = SnapshotState.FromData(normalized, path);
+                string anchor = SafeGetWcRoot();
+                string path = ResolveSnapshotFilePath(anchor, updateLastKnown: true);
+                _state = SnapshotState.FromData(normalized, path, anchor);
             }
         }
 
@@ -98,7 +93,6 @@ namespace SVN.Core
             lock (_fileLock)
             {
                 SnapshotState state = _state;
-
                 if (state == null)
                 {
                     Warn("[Snapshot] Nothing to save: no rollback point is set.");
@@ -108,15 +102,11 @@ namespace SVN.Core
                 if (TrySaveRollbackSnapshot(state, out SnapshotState savedState))
                 {
                     _persistedState = savedState;
-
                     if (ReferenceEquals(_state, state))
                         _state = savedState;
-
                     return true;
                 }
 
-                // Transactional memory: a failed save does not leave an
-                // unsaved snapshot visible as a rollback point.
                 _state = _persistedState;
                 return false;
             }
@@ -128,11 +118,21 @@ namespace SVN.Core
         {
             savedState = null;
 
-            string path = state.Path ?? GetSnapshotFilePath();
+            string path = state.Path;
+            if (string.IsNullOrWhiteSpace(path) &&
+                !string.IsNullOrWhiteSpace(state.Anchor))
+            {
+                path = ResolveSnapshotFilePath(state.Anchor, updateLastKnown: false);
+            }
+            if (string.IsNullOrWhiteSpace(path) &&
+                string.IsNullOrWhiteSpace(state.Anchor))
+            {
+                path = GetSnapshotFilePath();
+            }
 
             if (string.IsNullOrWhiteSpace(path))
             {
-                Warn("[Snapshot] Save failed: could not resolve .svn directory for current working copy.");
+                Warn("[Snapshot] Save failed: could not resolve .svn directory for the snapshot working copy.");
                 return false;
             }
 
@@ -146,7 +146,9 @@ namespace SVN.Core
                 RevisionAfter = state.RevisionAfter,
                 RevisionList = state.RevisionList,
                 WorkingCopyUrl = state.WorkingCopyUrl,
-                Timestamp = DateTime.UtcNow.ToString("o")
+                WorkingCopyRoot = state.WorkingCopyRoot,
+                RepositoryUuid = state.RepositoryUuid,
+                Timestamp = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture)
             };
 
             if (!TryNormalizeSnapshot(data, out SnapshotData normalized, out string error))
@@ -161,6 +163,10 @@ namespace SVN.Core
 
             try
             {
+                string directory = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(directory))
+                    Directory.CreateDirectory(directory);
+
                 string json = JsonUtility.ToJson(data, true);
                 WriteAndFlush(temporaryPath, new UTF8Encoding(false).GetBytes(json));
 
@@ -184,14 +190,13 @@ namespace SVN.Core
                 }
 
                 TryDeleteFile(temporaryPath);
-
-                savedState = state.WithPath(path);
+                savedState = state.WithPathAndTimestamp(path, data.Timestamp);
                 _lastKnownSnapshotPath = path;
 
                 Info(
-                    $"[Snapshot] Saved and verified -> {state.Source} | " +
-                    $"r{state.RevisionBefore} -> r{state.RevisionAfter}");
-
+                    "[Snapshot] Saved and verified -> " + state.Source +
+                    " | r" + state.RevisionBefore +
+                    " -> r" + state.RevisionAfter);
                 return true;
             }
             catch (Exception ex)
@@ -202,7 +207,8 @@ namespace SVN.Core
                     TryRollbackMainAfterFailedSave(path, backupPath, data, hadExistingMain);
 
                 Warn(
-                    $"[Snapshot] Save failed. Recovery files were preserved where possible: {ex.Message}");
+                    "[Snapshot] Save failed. Recovery files were preserved where possible: " +
+                    ex.Message);
                 return false;
             }
         }
@@ -215,8 +221,6 @@ namespace SVN.Core
         {
             try
             {
-                // Main already contains exactly what we tried to save:
-                // the failure was elsewhere, keep it.
                 if (TryReadSnapshot(path, out SnapshotData mainData) &&
                     SnapshotMatches(mainData, attemptedData))
                 {
@@ -233,17 +237,11 @@ namespace SVN.Core
                 }
 
                 if (!hadExistingMain)
-                {
-                    // We created the main file and it failed verification.
                     TryDeleteFile(path);
-                }
-
-                // Otherwise leave main/backup untouched for manual recovery
-                // or LoadFromFile candidate recovery.
             }
             catch (Exception ex)
             {
-                Warn($"[Snapshot] Could not roll back main snapshot file: {ex.Message}");
+                Warn("[Snapshot] Could not roll back main snapshot file: " + ex.Message);
             }
         }
 
@@ -256,7 +254,6 @@ namespace SVN.Core
                        FileShare.None))
             {
                 stream.Write(bytes, 0, bytes.Length);
-
                 try
                 {
                     stream.Flush(true);
@@ -280,24 +277,16 @@ namespace SVN.Core
         {
             try
             {
+                ClearReadOnlyIfNeeded(path);
                 File.Replace(temporaryPath, path, backupPath);
             }
-            catch (PlatformNotSupportedException ex)
+            catch (Exception ex) when (
+                ex is PlatformNotSupportedException ||
+                ex is NotSupportedException ||
+                ex is IOException ||
+                ex is UnauthorizedAccessException)
             {
-                Warn($"[Snapshot] File.Replace is unsupported; using fallback: {ex.Message}");
-                ReplaceWithFallback(temporaryPath, path, backupPath, expectedData);
-            }
-            catch (NotSupportedException ex)
-            {
-                Warn($"[Snapshot] File.Replace is unsupported; using fallback: {ex.Message}");
-                ReplaceWithFallback(temporaryPath, path, backupPath, expectedData);
-            }
-            catch (IOException ex)
-            {
-                // File.Replace may have failed because the destination was
-                // locked/read-only; the fallback can still fail, but it
-                // preserves the old main file as backup first.
-                Warn($"[Snapshot] File.Replace failed; using fallback: {ex.Message}");
+                Warn("[Snapshot] File.Replace failed; using fallback: " + ex.Message);
                 ReplaceWithFallback(temporaryPath, path, backupPath, expectedData);
             }
         }
@@ -318,6 +307,7 @@ namespace SVN.Core
                 if (mainIsValid)
                 {
                     TryDeleteFile(backupPath);
+                    ClearReadOnlyIfNeeded(path);
                     File.Move(path, backupPath);
                     movedOriginalToBackup = true;
                 }
@@ -325,7 +315,6 @@ namespace SVN.Core
                 {
                     if (!backupIsValid)
                         TryDeleteFile(backupPath);
-
                     TryDeleteFile(path);
                 }
             }
@@ -358,8 +347,8 @@ namespace SVN.Core
                         catch (Exception restoreException)
                         {
                             Warn(
-                                $"[Snapshot] Could not restore main file. " +
-                                $"Backup remains available at '{backupPath}': {restoreException.Message}");
+                                "[Snapshot] Could not restore main file. Backup remains at '" +
+                                backupPath + "': " + restoreException.Message);
                         }
                     }
                 }
@@ -373,40 +362,44 @@ namespace SVN.Core
             lock (_fileLock)
             {
                 SnapshotState state = _state;
-                bool hadRollback = state != null || _persistedState != null;
-                string statePath = state?.Path ?? _persistedState?.Path;
+                SnapshotState persisted = _persistedState;
+                bool hadRollback = state != null || persisted != null;
                 string lastKnownPath = _lastKnownSnapshotPath;
+
+                var knownPaths = new List<string>();
+                if (!string.IsNullOrWhiteSpace(state?.Path))
+                    knownPaths.Add(state.Path);
+                if (!string.IsNullOrWhiteSpace(persisted?.Path) &&
+                    !knownPaths.Contains(persisted.Path, StringComparer.OrdinalIgnoreCase))
+                {
+                    knownPaths.Add(persisted.Path);
+                }
 
                 ClearMemoryOnlyLocked();
 
                 if (!deleteDisk)
-                {
-                    // Memory only (project change), no console log and no
-                    // disk deletion in either the old or the new WC.
                     return;
+
+                if (knownPaths.Count == 0)
+                {
+                    string fallback = GetSnapshotFilePath() ?? lastKnownPath;
+                    if (!string.IsNullOrWhiteSpace(fallback))
+                        knownPaths.Add(fallback);
                 }
 
-                // Delete the snapshot's own file first. Only fall back to
-                // the current WC when there is no known snapshot path
-                // (executor clearing a not-yet-loaded disk snapshot).
-                string path = statePath ?? GetSnapshotFilePath() ?? lastKnownPath;
                 bool allFilesRemoved = true;
-
-                if (string.IsNullOrWhiteSpace(path))
+                if (knownPaths.Count == 0)
                 {
                     allFilesRemoved = !hadRollback;
                 }
                 else
                 {
-                    allFilesRemoved &= TryDeleteFile(path);
-                    allFilesRemoved &= TryDeleteFile(path + TemporaryFileSuffix);
-                    allFilesRemoved &= TryDeleteFile(path + BackupFileSuffix);
-                    allFilesRemoved &= TryDeleteFile(path + RestoreTemporaryFileSuffix);
-
-                    if (allFilesRemoved &&
-                        string.Equals(path, _lastKnownSnapshotPath, StringComparison.OrdinalIgnoreCase))
+                    foreach (string path in knownPaths)
                     {
-                        _lastKnownSnapshotPath = null;
+                        allFilesRemoved &= TryDeleteFile(path);
+                        allFilesRemoved &= TryDeleteFile(path + TemporaryFileSuffix);
+                        allFilesRemoved &= TryDeleteFile(path + BackupFileSuffix);
+                        allFilesRemoved &= TryDeleteFile(path + RestoreTemporaryFileSuffix);
                     }
                 }
 
@@ -417,7 +410,7 @@ namespace SVN.Core
                 catch (Exception ex)
                 {
                     allFilesRemoved = false;
-                    Warn($"[Snapshot] Could not clear legacy PlayerPrefs: {ex.Message}");
+                    Warn("[Snapshot] Could not clear legacy PlayerPrefs: " + ex.Message);
                 }
 
                 if (!allFilesRemoved)
@@ -425,11 +418,37 @@ namespace SVN.Core
             }
         }
 
-        private void ClearMemoryOnly()
+        public void ClearRollbackSnapshotForCurrentWorkingCopy()
         {
             lock (_fileLock)
             {
+                string path = GetSnapshotFilePath();
                 ClearMemoryOnlyLocked();
+
+                if (string.IsNullOrWhiteSpace(path))
+                {
+                    Warn("[Snapshot] Could not resolve current working copy snapshot path.");
+                    return;
+                }
+
+                bool removed = true;
+                removed &= TryDeleteFile(path);
+                removed &= TryDeleteFile(path + TemporaryFileSuffix);
+                removed &= TryDeleteFile(path + BackupFileSuffix);
+                removed &= TryDeleteFile(path + RestoreTemporaryFileSuffix);
+
+                try
+                {
+                    DeleteLegacyPlayerPrefs();
+                }
+                catch (Exception ex)
+                {
+                    removed = false;
+                    Warn("[Snapshot] Could not clear legacy PlayerPrefs: " + ex.Message);
+                }
+
+                if (!removed)
+                    Warn("[Snapshot] Current WC snapshot cleanup was incomplete.");
             }
         }
 
@@ -446,15 +465,10 @@ namespace SVN.Core
             lock (_fileLock)
             {
                 LoadFromFile();
-
                 if (HasRollbackPoint)
                     return;
 
                 string path = GetSnapshotFilePath();
-
-                // Legacy PlayerPrefs nie maja informacji o projekcie.
-                // Migrujemy tylko, gdy znamy aktualne WC i nie ma tam
-                // zadnego pliku snapshotu ani plikow recovery.
                 if (!string.IsNullOrWhiteSpace(path) && !HasAnySnapshotFile(path))
                     MigrateFromLegacyPlayerPrefs();
             }
@@ -475,15 +489,11 @@ namespace SVN.Core
                 if (PlayerPrefs.GetInt(PrefHasRollback, 0) != 1)
                     return;
 
-                string source = PlayerPrefs.GetString(PrefMergeSource, string.Empty);
-                string revisionBefore = PlayerPrefs.GetString(PrefMergeRevBefore, string.Empty);
-                string revisionAfter = PlayerPrefs.GetString(PrefMergeRevAfter, string.Empty);
-
                 var raw = new SnapshotData
                 {
-                    Source = source,
-                    RevisionBefore = revisionBefore,
-                    RevisionAfter = revisionAfter
+                    Source = PlayerPrefs.GetString(PrefMergeSource, string.Empty),
+                    RevisionBefore = PlayerPrefs.GetString(PrefMergeRevBefore, string.Empty),
+                    RevisionAfter = PlayerPrefs.GetString(PrefMergeRevAfter, string.Empty)
                 };
 
                 if (!TryNormalizeSnapshot(raw, out SnapshotData normalized, out _))
@@ -501,12 +511,13 @@ namespace SVN.Core
 
                 string timestamp = PlayerPrefs.GetString(PrefMergeTimestamp, "unknown");
                 Info(
-                    $"[Snapshot] Migrating legacy PlayerPrefs snapshot -> {normalized.Source} | " +
-                    $"r{normalized.RevisionBefore} -> r{normalized.RevisionAfter} | Timestamp: {timestamp}");
+                    "[Snapshot] Migrating legacy PlayerPrefs snapshot -> " +
+                    normalized.Source + " | r" + normalized.RevisionBefore +
+                    " -> r" + normalized.RevisionAfter +
+                    " | Timestamp: " + timestamp);
 
                 if (!SaveRollbackSnapshot())
                 {
-                    // Save already reverted memory to the persisted state.
                     Warn(
                         "[Snapshot] Migration failed. Legacy PlayerPrefs values were preserved.");
                     return;
@@ -520,7 +531,7 @@ namespace SVN.Core
                 {
                     Warn(
                         "[Snapshot] Migrated snapshot was saved, but legacy " +
-                        $"PlayerPrefs could not be cleared: {ex.Message}");
+                        "PlayerPrefs could not be cleared: " + ex.Message);
                     return;
                 }
 
@@ -528,7 +539,7 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                Warn($"[Snapshot] PlayerPrefs migration failed: {ex.Message}");
+                Warn("[Snapshot] PlayerPrefs migration failed: " + ex.Message);
             }
         }
 
@@ -546,12 +557,11 @@ namespace SVN.Core
         {
             lock (_fileLock)
             {
-                string path = GetSnapshotFilePath();
+                string anchor = SafeGetWcRoot();
+                string path = ResolveSnapshotFilePath(anchor, updateLastKnown: true);
 
                 if (string.IsNullOrWhiteSpace(path))
                 {
-                    // Nie znamy aktualnego WC, wiec snapshot z pamieci
-                    // moglby nalezec do poprzedniego projektu.
                     ClearMemoryOnlyLocked();
                     return;
                 }
@@ -574,8 +584,6 @@ namespace SVN.Core
 
                 if (data == null || loadedPath == null)
                 {
-                    // Brak snapshotu w tym WC: nie zostawiaj snapshotu
-                    // z poprzedniego projektu w pamieci.
                     ClearMemoryOnlyLocked();
 
                     if (HasAnySnapshotFile(path))
@@ -584,14 +592,13 @@ namespace SVN.Core
                             "[Snapshot] Snapshot files exist but none is valid; " +
                             "they were preserved for recovery.");
                     }
-
                     return;
                 }
 
                 if (!string.Equals(loadedPath, path, StringComparison.OrdinalIgnoreCase))
                     TryRestoreCandidate(loadedPath, path, data);
 
-                var state = SnapshotState.FromData(data, path);
+                var state = SnapshotState.FromData(data, path, anchor);
                 _state = state;
                 _persistedState = state;
                 _lastKnownSnapshotPath = path;
@@ -600,6 +607,7 @@ namespace SVN.Core
                     path + "|" + data.Source + "|" +
                     data.RevisionBefore + "|" + data.RevisionAfter + "|" +
                     (data.RevisionList ?? string.Empty) + "|" +
+                    (data.WorkingCopyUrl ?? string.Empty) + "|" +
                     (data.Timestamp ?? string.Empty);
 
                 if (!string.Equals(
@@ -609,8 +617,9 @@ namespace SVN.Core
                 {
                     _lastLoadedSnapshotKey = snapshotKey;
                     Info(
-                        $"[Snapshot] Loaded: {data.Source} | " +
-                        $"r{data.RevisionBefore} -> r{data.RevisionAfter}");
+                        "[Snapshot] Loaded: " + data.Source +
+                        " | r" + data.RevisionBefore +
+                        " -> r" + data.RevisionAfter);
                 }
             }
         }
@@ -624,20 +633,20 @@ namespace SVN.Core
             {
                 if (RestoreCandidateToMain(candidatePath, mainPath, expectedData))
                 {
-                    Info($"[Snapshot] Recovered main snapshot from '{candidatePath}'.");
+                    Info("[Snapshot] Recovered main snapshot from '" + candidatePath + "'.");
                 }
                 else
                 {
                     Warn(
-                        $"[Snapshot] Snapshot is readable at '{candidatePath}', " +
-                        "but could not be restored as the main file.");
+                        "[Snapshot] Snapshot is readable at '" + candidatePath +
+                        "', but could not be restored as the main file.");
                 }
             }
             catch (Exception ex)
             {
                 Warn(
-                    $"[Snapshot] Snapshot is readable at '{candidatePath}', " +
-                    $"but could not be restored as the main file: {ex.Message}");
+                    "[Snapshot] Snapshot is readable at '" + candidatePath +
+                    "', but could not be restored as the main file: " + ex.Message);
             }
         }
 
@@ -658,8 +667,6 @@ namespace SVN.Core
 
             string temporaryPath = mainPath + TemporaryFileSuffix;
 
-            // Candidate IS the .tmp file: move it, do not copy it onto itself
-            // (the old code always failed this recovery path).
             if (string.Equals(candidatePath, temporaryPath, StringComparison.OrdinalIgnoreCase))
             {
                 if (!TryReadSnapshot(candidatePath, out SnapshotData tmpData) ||
@@ -668,19 +675,14 @@ namespace SVN.Core
                     return false;
                 }
 
-                if (File.Exists(mainPath))
-                    File.Delete(mainPath);
-
+                TryDeleteFile(mainPath);
                 File.Move(candidatePath, mainPath);
 
                 return TryReadSnapshot(mainPath, out SnapshotData restoredTmp) &&
                        (expectedData == null || SnapshotMatches(restoredTmp, expectedData));
             }
 
-            // Use a dedicated restore temp so an existing .tmp candidate
-            // (possibly a newer in-progress save) is not clobbered.
             string restoreTempPath = mainPath + RestoreTemporaryFileSuffix;
-
             File.Copy(candidatePath, restoreTempPath, true);
 
             if (!TryReadSnapshot(restoreTempPath, out SnapshotData copiedData) ||
@@ -690,9 +692,7 @@ namespace SVN.Core
                 return false;
             }
 
-            if (File.Exists(mainPath))
-                File.Delete(mainPath);
-
+            TryDeleteFile(mainPath);
             File.Move(restoreTempPath, mainPath);
 
             return TryReadSnapshot(mainPath, out SnapshotData restoredData) &&
@@ -707,12 +707,9 @@ namespace SVN.Core
                    string.Equals(left.RevisionBefore, right.RevisionBefore, StringComparison.Ordinal) &&
                    string.Equals(left.RevisionAfter, right.RevisionAfter, StringComparison.Ordinal) &&
                    string.Equals(left.RevisionList, right.RevisionList, StringComparison.Ordinal) &&
-                   string.Equals(left.WorkingCopyUrl, right.WorkingCopyUrl, StringComparison.Ordinal);
-        }
-
-        private static bool IsValidSnapshot(SnapshotData data)
-        {
-            return TryNormalizeSnapshot(data, out _, out _);
+                   string.Equals(left.WorkingCopyUrl, right.WorkingCopyUrl, StringComparison.Ordinal) &&
+                   string.Equals(left.WorkingCopyRoot, right.WorkingCopyRoot, StringComparison.Ordinal) &&
+                   string.Equals(left.RepositoryUuid, right.RepositoryUuid, StringComparison.Ordinal);
         }
 
         private static bool TryNormalizeSnapshot(
@@ -730,10 +727,9 @@ namespace SVN.Core
             }
 
             string source = NormalizeUrl(raw.Source);
-
             if (source == null)
             {
-                error = "merge source is empty or contains control characters.";
+                error = "merge source is empty or contains whitespace/control characters.";
                 return false;
             }
 
@@ -757,28 +753,63 @@ namespace SVN.Core
             }
 
             string workingCopyUrl = null;
-
             if (!string.IsNullOrWhiteSpace(raw.WorkingCopyUrl))
             {
                 workingCopyUrl = NormalizeUrl(raw.WorkingCopyUrl);
-
                 if (workingCopyUrl == null)
                 {
-                    error = "working copy URL contains control characters.";
+                    error = "working copy URL contains whitespace/control characters.";
                     return false;
                 }
+            }
+
+            string workingCopyRoot = null;
+            if (!string.IsNullOrWhiteSpace(raw.WorkingCopyRoot))
+            {
+                workingCopyRoot = NormalizePath(raw.WorkingCopyRoot);
+                if (workingCopyRoot == null)
+                {
+                    error = "working copy root contains control characters.";
+                    return false;
+                }
+            }
+
+            string repositoryUuid = null;
+            if (!string.IsNullOrWhiteSpace(raw.RepositoryUuid))
+            {
+                repositoryUuid = raw.RepositoryUuid.Trim();
+                if (repositoryUuid.Any(c =>
+                        char.IsControl(c) || char.IsWhiteSpace(c) ||
+                        c == '"' || c == '\''))
+                {
+                    error = "repository UUID is invalid.";
+                    return false;
+                }
+            }
+
+            string timestamp = null;
+            if (!string.IsNullOrWhiteSpace(raw.Timestamp) &&
+                DateTime.TryParse(
+                    raw.Timestamp.Trim(),
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind,
+                    out DateTime parsedTimestamp))
+            {
+                timestamp = parsedTimestamp
+                    .ToUniversalTime()
+                    .ToString("o", CultureInfo.InvariantCulture);
             }
 
             normalized = new SnapshotData
             {
                 Source = source,
-                RevisionBefore = before.ToString(),
-                RevisionAfter = after.ToString(),
+                RevisionBefore = before.ToString(CultureInfo.InvariantCulture),
+                RevisionAfter = after.ToString(CultureInfo.InvariantCulture),
                 RevisionList = revisionList,
                 WorkingCopyUrl = workingCopyUrl,
-                Timestamp = string.IsNullOrWhiteSpace(raw.Timestamp)
-                    ? null
-                    : raw.Timestamp.Trim()
+                WorkingCopyRoot = workingCopyRoot,
+                RepositoryUuid = repositoryUuid,
+                Timestamp = timestamp
             };
 
             return true;
@@ -790,25 +821,51 @@ namespace SVN.Core
                 return null;
 
             string trimmed = value.Trim();
+            if (trimmed.StartsWith("-", StringComparison.Ordinal) ||
+                trimmed.Any(c =>
+                    char.IsControl(c) ||
+                    char.IsWhiteSpace(c) ||
+                    c == '"' ||
+                    c == '\''))
+            {
+                return null;
+            }
 
+            while (trimmed.Length > 1 && trimmed.EndsWith("/", StringComparison.Ordinal))
+            {
+                if (trimmed.EndsWith("://", StringComparison.Ordinal))
+                    break;
+                trimmed = trimmed.Substring(0, trimmed.Length - 1);
+            }
+
+            return trimmed.Length == 0 ? null : trimmed;
+        }
+
+        private static string NormalizePath(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return null;
+
+            string trimmed = value.Trim();
             return trimmed.Any(char.IsControl) ? null : trimmed;
         }
 
         private static bool TryParseRevisionNumber(string raw, out long revision)
         {
             revision = 0;
-
             if (string.IsNullOrWhiteSpace(raw))
                 return false;
 
             string value = raw.Trim();
-
-            // Canonical digits only: no sign, no embedded spaces.
-            // RevisionBefore may legitimately be 0 (first revision r1).
-            if (value.Length == 0 || value.Any(c => !char.IsDigit(c)))
+            if (value.Length == 0 || value.Any(c => c < '0' || c > '9'))
                 return false;
 
-            return long.TryParse(value, out revision) && revision >= 0;
+            return long.TryParse(
+                       value,
+                       NumberStyles.None,
+                       CultureInfo.InvariantCulture,
+                       out revision) &&
+                   revision >= 0;
         }
 
         private static bool TryNormalizeRevisionList(
@@ -818,7 +875,6 @@ namespace SVN.Core
             out string normalized)
         {
             normalized = null;
-
             if (string.IsNullOrWhiteSpace(revisionList))
                 return true;
 
@@ -826,21 +882,57 @@ namespace SVN.Core
                 new[] { ',', ';', ' ', '\t', '\r', '\n' },
                 StringSplitOptions.RemoveEmptyEntries);
 
-            if (parts.Length > SvnMergeLimits.MaxUndoListRevisions)
+            if (parts.Length == 0 ||
+                parts.Length > SvnMergeLimits.MaxUndoListRevisions)
+            {
                 return false;
+            }
 
             var revisions = new List<long>();
 
             foreach (string part in parts)
             {
-                if (!TryParseRevisionNumber(part, out long revision) ||
-                    revision <= before ||
-                    revision > after)
-                {
-                    return false;
-                }
+                int separatorIndex = part.IndexOf('-');
+                if (separatorIndex < 0)
+                    separatorIndex = part.IndexOf(':');
 
-                revisions.Add(revision);
+                if (separatorIndex > 0)
+                {
+                    string startText = part.Substring(0, separatorIndex);
+                    string endText = part.Substring(separatorIndex + 1);
+
+                    if (!TryParseRevisionNumber(startText, out long start) ||
+                        !TryParseRevisionNumber(endText, out long end) ||
+                        end < start ||
+                        start <= before ||
+                        end > after)
+                    {
+                        return false;
+                    }
+
+                    long count = end - start + 1;
+                    if (count > SvnMergeLimits.MaxUndoListRevisions ||
+                        revisions.Count + count > SvnMergeLimits.MaxUndoListRevisions)
+                    {
+                        return false;
+                    }
+
+                    for (long revision = start; revision <= end; revision++)
+                        revisions.Add(revision);
+                }
+                else
+                {
+                    if (!TryParseRevisionNumber(part, out long revision) ||
+                        revision <= before ||
+                        revision > after)
+                    {
+                        return false;
+                    }
+
+                    revisions.Add(revision);
+                    if (revisions.Count > SvnMergeLimits.MaxUndoListRevisions)
+                        return false;
+                }
             }
 
             List<long> distinct = revisions
@@ -851,40 +943,49 @@ namespace SVN.Core
             if (distinct.Count == 0)
                 return false;
 
-            normalized = string.Join(",", distinct);
+            normalized = string.Join(
+                ",",
+                distinct.Select(r => r.ToString(CultureInfo.InvariantCulture)));
             return true;
         }
 
         private bool TryReadSnapshot(string path, out SnapshotData data)
         {
             data = null;
-
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
                 return false;
 
             try
             {
-                var fileInfo = new FileInfo(path);
-
-                if (fileInfo.Length == 0 || fileInfo.Length > MaxSnapshotFileBytes)
-                    return false;
-
-                string json;
+                byte[] bytes;
                 using (var stream = new FileStream(
                            path,
                            FileMode.Open,
                            FileAccess.Read,
-                           FileShare.ReadWrite))
-                using (var reader = new StreamReader(stream, Encoding.UTF8))
+                           FileShare.ReadWrite | FileShare.Delete))
                 {
-                    json = reader.ReadToEnd();
+                    if (stream.Length == 0 || stream.Length > MaxSnapshotFileBytes)
+                        return false;
+
+                    bytes = new byte[(int)stream.Length];
+                    int offset = 0;
+                    while (offset < bytes.Length)
+                    {
+                        int read = stream.Read(bytes, offset, bytes.Length - offset);
+                        if (read <= 0)
+                            return false;
+                        offset += read;
+                    }
+
+                    if (stream.ReadByte() != -1)
+                        return false;
                 }
 
+                string json = new UTF8Encoding(false, true).GetString(bytes);
                 if (string.IsNullOrWhiteSpace(json))
                     return false;
 
                 SnapshotData candidate = JsonUtility.FromJson<SnapshotData>(json);
-
                 if (!TryNormalizeSnapshot(candidate, out SnapshotData normalized, out _))
                     return false;
 
@@ -893,44 +994,53 @@ namespace SVN.Core
             }
             catch
             {
-                // Quiet by design: callers probe main/backup/tmp and verify
-                // writes; warning per probe only spams the console.
                 return false;
+            }
+        }
+
+        private string SafeGetWcRoot()
+        {
+            try
+            {
+                return _getWcRoot?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                Warn("[Snapshot] Could not get working copy root: " + ex.Message);
+                return null;
             }
         }
 
         private string GetSnapshotFilePath()
         {
+            return ResolveSnapshotFilePath(SafeGetWcRoot(), updateLastKnown: true);
+        }
+
+        private string ResolveSnapshotFilePath(string anchor, bool updateLastKnown)
+        {
             try
             {
-                string start = _getWcRoot?.Invoke();
-
-                if (string.IsNullOrWhiteSpace(start))
+                if (string.IsNullOrWhiteSpace(anchor))
                     return null;
 
-                string current = Path.GetFullPath(start.Trim());
-
+                string current = Path.GetFullPath(anchor.Trim());
                 if (File.Exists(current))
                     current = Path.GetDirectoryName(current);
 
-                // Anchor moze byc podfolderem WC, a WorkingDir kontenerem.
-                // Szukamy .svn w gore drzewa, jak robi to SVN.
                 while (!string.IsNullOrWhiteSpace(current))
                 {
                     string svnDirectory = Path.Combine(current, ".svn");
-
                     if (Directory.Exists(svnDirectory))
                     {
                         string path = Path.Combine(svnDirectory, SnapshotFileName);
-                        _lastKnownSnapshotPath = path;
+                        if (updateLastKnown)
+                            _lastKnownSnapshotPath = path;
                         return path;
                     }
 
                     DirectoryInfo parent = Directory.GetParent(current);
-
                     if (parent == null)
                         break;
-
                     current = parent.FullName;
                 }
 
@@ -938,7 +1048,7 @@ namespace SVN.Core
             }
             catch (Exception ex)
             {
-                Warn($"[Snapshot] Could not resolve snapshot path: {ex.Message}");
+                Warn("[Snapshot] Could not resolve snapshot path: " + ex.Message);
                 return null;
             }
         }
@@ -948,37 +1058,39 @@ namespace SVN.Core
             try
             {
                 if (File.Exists(path))
+                {
+                    ClearReadOnlyIfNeeded(path);
                     File.Delete(path);
-
+                }
                 return !File.Exists(path);
             }
             catch (Exception ex)
             {
-                Warn($"[Snapshot] Could not delete '{path}': {ex.Message}");
+                Warn("[Snapshot] Could not delete '" + path + "': " + ex.Message);
                 return false;
             }
         }
 
+        private static void ClearReadOnlyIfNeeded(string path)
+        {
+            if (!File.Exists(path))
+                return;
+
+            FileAttributes attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+                File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+        }
+
         private void Info(string message)
         {
-            try
-            {
-                _logInfo?.Invoke(message);
-            }
-            catch
-            {
-            }
+            try { _logInfo?.Invoke(message); }
+            catch { }
         }
 
         private void Warn(string message)
         {
-            try
-            {
-                _logWarning?.Invoke(message);
-            }
-            catch
-            {
-            }
+            try { _logWarning?.Invoke(message); }
+            catch { }
         }
 
         private sealed class SnapshotState
@@ -988,7 +1100,11 @@ namespace SVN.Core
             internal readonly string RevisionAfter;
             internal readonly string RevisionList;
             internal readonly string WorkingCopyUrl;
+            internal readonly string WorkingCopyRoot;
+            internal readonly string RepositoryUuid;
+            internal readonly string Timestamp;
             internal readonly string Path;
+            internal readonly string Anchor;
 
             private SnapshotState(
                 string source,
@@ -996,17 +1112,28 @@ namespace SVN.Core
                 string revisionAfter,
                 string revisionList,
                 string workingCopyUrl,
-                string path)
+                string workingCopyRoot,
+                string repositoryUuid,
+                string timestamp,
+                string path,
+                string anchor)
             {
                 Source = source;
                 RevisionBefore = revisionBefore;
                 RevisionAfter = revisionAfter;
                 RevisionList = revisionList;
                 WorkingCopyUrl = workingCopyUrl;
+                WorkingCopyRoot = workingCopyRoot;
+                RepositoryUuid = repositoryUuid;
+                Timestamp = timestamp;
                 Path = path;
+                Anchor = anchor;
             }
 
-            internal static SnapshotState FromData(SnapshotData data, string path)
+            internal static SnapshotState FromData(
+                SnapshotData data,
+                string path,
+                string anchor)
             {
                 return new SnapshotState(
                     data.Source,
@@ -1014,10 +1141,14 @@ namespace SVN.Core
                     data.RevisionAfter,
                     data.RevisionList,
                     data.WorkingCopyUrl,
-                    path);
+                    data.WorkingCopyRoot,
+                    data.RepositoryUuid,
+                    data.Timestamp,
+                    path,
+                    anchor);
             }
 
-            internal SnapshotState WithPath(string path)
+            internal SnapshotState WithPathAndTimestamp(string path, string timestamp)
             {
                 return new SnapshotState(
                     Source,
@@ -1025,7 +1156,11 @@ namespace SVN.Core
                     RevisionAfter,
                     RevisionList,
                     WorkingCopyUrl,
-                    path);
+                    WorkingCopyRoot,
+                    RepositoryUuid,
+                    timestamp,
+                    path,
+                    Anchor);
             }
         }
 
@@ -1037,6 +1172,8 @@ namespace SVN.Core
             public string RevisionAfter;
             public string RevisionList;
             public string WorkingCopyUrl;
+            public string WorkingCopyRoot;
+            public string RepositoryUuid;
             public string Timestamp;
         }
     }

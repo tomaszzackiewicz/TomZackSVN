@@ -150,25 +150,15 @@ namespace SVN.Core
             Task<string> soTask = p.StandardOutput.ReadToEndAsync();
             Task<string> seTask = p.StandardError.ReadToEndAsync();
 
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token, timeoutCts.Token);
-
-            bool exited = false;
-            try
-            {
-                exited = await Task.Run(() => p.WaitForExit(20000), linkedCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
+            // FIX: bez timeoutu. Proces konczy sie sam; kill tylko przy
+            // anulowaniu tokenem przez callera.
+            using var killOnCancel = token.Register(() =>
             {
                 try { if (!p.HasExited) p.Kill(); } catch { }
-                if (token.IsCancellationRequested) throw;
-            }
+            });
 
-            if (!exited && !p.HasExited)
-            {
-                try { p.Kill(); } catch { }
-                await Task.Run(() => p.WaitForExit(5000)).ConfigureAwait(false);
-            }
+            await Task.Run(() => p.WaitForExit()).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
 
             string so = await soTask.ConfigureAwait(false);
             string se = await seTask.ConfigureAwait(false);
@@ -1072,7 +1062,11 @@ namespace SVN.Core
         //  SHOW PROTECTED / UNPROTECT ALL
         // ===================================================================
 
-        public async void ShowProtectedButton() => await ShowProtectedFiles();
+        public async void ShowProtectedButton()
+        {
+            try { await ShowProtectedFiles().ConfigureAwait(false); }
+            catch (Exception ex) { LogToLockPanel($"<color=#991B1B>Error:</color> {EscapeForTMP(ex.Message)}"); }
+        }
 
         public async Task ShowProtectedFiles(CancellationToken token = default)
         {
@@ -1129,14 +1123,28 @@ namespace SVN.Core
 
         public async void UnprotectAllButton()
         {
-            string root = svnManager?.WorkingDir;
-            if (string.IsNullOrWhiteSpace(root)) return;
-            List<ProtectionInfo> snapshot;
-            try { snapshot = await GetProtectionSnapshotAsync().ConfigureAwait(false); }
-            catch { return; }
-            if (snapshot.Count == 0) return;
-            var targets = snapshot.Select(i => Path.Combine(root, i.Path.Replace('/', Path.DirectorySeparatorChar))).ToList();
-            await UnprotectFiles(targets);
+            try
+            {
+                string root = svnManager?.WorkingDir;
+                if (string.IsNullOrWhiteSpace(root)) return;
+
+                List<ProtectionInfo> snapshot =
+                    await GetProtectionSnapshotAsync().ConfigureAwait(false);
+                if (snapshot.Count == 0) return;
+
+                var targets = snapshot
+                    .Select(i => Path.Combine(root, i.Path.Replace('/', Path.DirectorySeparatorChar)))
+                    .ToList();
+                await UnprotectFiles(targets).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                LogToLockPanel("<color=#FFA500>[Protected] Cancelled.</color>");
+            }
+            catch (Exception ex)
+            {
+                LogToLockPanel($"<color=#991B1B>Error:</color> {EscapeForTMP(ex.Message)}");
+            }
         }
 
         // ===================================================================

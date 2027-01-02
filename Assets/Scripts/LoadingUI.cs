@@ -19,7 +19,7 @@ namespace SVN.UI
         [SerializeField] private float waveTightness = 0.2f;
         [SerializeField] private float waveAmplitude = 0.3f;
 
-        private readonly StringBuilder _sb = new StringBuilder(1024);
+        private readonly StringBuilder _sb = new StringBuilder(2048);
         private readonly string[] _hexCache = new string[256];
 
         private SVNManager _subscribedManager;
@@ -27,6 +27,11 @@ namespace SVN.UI
         private int _isDestroyed;
         private bool _wasProcessing;
         private const int FramesBetweenUpdates = 3;
+
+        private WindowsTaskbarProgress.TaskbarState? _lastTaskbarState;
+        private WindowsTaskbarProgress.TaskbarState _pendingTaskbarState;
+        private bool _pendingTaskbarFlash;
+        private bool _taskbarUpdateQueued;
 
         private void Awake()
         {
@@ -48,13 +53,13 @@ namespace SVN.UI
         {
             UnsubscribeFromManager();
 
-            if (animatedDots != null)
+            if (animatedDots != null && !string.IsNullOrEmpty(animatedDots.text))
                 animatedDots.text = string.Empty;
 
             if (_wasProcessing)
             {
                 _wasProcessing = false;
-                SetTaskbarStateSafe(WindowsTaskbarProgress.TaskbarState.NoProgress);
+                QueueTaskbarState(WindowsTaskbarProgress.TaskbarState.NoProgress, flash: false);
             }
         }
 
@@ -91,20 +96,50 @@ namespace SVN.UI
 
             if (!isProcessing)
             {
-                if (animatedDots != null)
+                if (animatedDots != null && !string.IsNullOrEmpty(animatedDots.text))
                     animatedDots.text = string.Empty;
 
-                SetTaskbarStateSafe(WindowsTaskbarProgress.TaskbarState.NoProgress);
-
-                if (_wasProcessing)
-                    FlashTaskbarSafe();
-
+                bool flash = _wasProcessing;
                 _wasProcessing = false;
+                QueueTaskbarState(WindowsTaskbarProgress.TaskbarState.NoProgress, flash);
                 return;
             }
 
             _wasProcessing = true;
-            SetTaskbarStateSafe(WindowsTaskbarProgress.TaskbarState.Indeterminate);
+            QueueTaskbarState(WindowsTaskbarProgress.TaskbarState.Indeterminate, flash: false);
+        }
+
+        // FIX: pierwsze SetState taskbara kosztuje okolo 11 ms (inicjalizacja COM).
+        // Nie robimy go w handlerze zdarzenia, tylko w osobnej akcji dispatchera,
+        // a powtorzenia tego samego stanu pomijamy calkowicie.
+        private void QueueTaskbarState(WindowsTaskbarProgress.TaskbarState state, bool flash)
+        {
+            _pendingTaskbarState = state;
+            _pendingTaskbarFlash |= flash;
+
+            if (_taskbarUpdateQueued) return;
+            _taskbarUpdateQueued = true;
+
+            UnityMainThreadDispatcher.Enqueue(ApplyPendingTaskbarState);
+        }
+
+        private void ApplyPendingTaskbarState()
+        {
+            _taskbarUpdateQueued = false;
+            if (Volatile.Read(ref _isDestroyed) == 1 || SVNLogBridge.IsShuttingDown) return;
+
+            var state = _pendingTaskbarState;
+            bool flash = _pendingTaskbarFlash;
+            _pendingTaskbarFlash = false;
+
+            if (_lastTaskbarState.HasValue && _lastTaskbarState.Value == state && !flash)
+                return;
+
+            SetTaskbarStateSafe(state);
+            _lastTaskbarState = state;
+
+            if (flash)
+                FlashTaskbarSafe();
         }
 
         private void Update()
@@ -121,7 +156,8 @@ namespace SVN.UI
             int count = Mathf.Max(0, dotCount);
             if (count == 0)
             {
-                animatedDots.text = string.Empty;
+                if (!string.IsNullOrEmpty(animatedDots.text))
+                    animatedDots.text = string.Empty;
                 return;
             }
 

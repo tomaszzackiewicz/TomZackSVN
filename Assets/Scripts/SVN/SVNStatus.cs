@@ -26,6 +26,9 @@ namespace SVN.Core
         private bool _viewWasCleared;
         private int _pendingSelectionRefresh;
         private volatile bool _disposed;
+        private int _pendingVisibleRender;
+        private string _lastRenderedFingerprint;
+        private string _lastRenderedCommitFingerprint;
 
         private const int VisibleWarningThreshold = 5000;
 
@@ -43,6 +46,10 @@ namespace SVN.Core
         private static long _lastLockPruneTick;
         private static int _lockCacheGeneration;
 
+        private static readonly Dictionary<string, Task<(bool ok, Dictionary<string, SVNLockDetails> locks, string error)>> _lockFetchInFlight
+    = new Dictionary<string, Task<(bool ok, Dictionary<string, SVNLockDetails> locks, string error)>>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _lockFetchInFlightLock = new object();
+
         public bool ShowUnversionedFiles { get; set; } = true;
         public static SVNStatus Current { get; private set; }
 
@@ -50,6 +57,7 @@ namespace SVN.Core
         {
             Current = this;
             UnityMainThreadDispatcher.EnsureExists();
+            SvnRunner.WarmUpProcessInBackground();
             if (manager != null) manager.OnProjectChanged += HandleProjectChanged;
         }
 
@@ -63,6 +71,7 @@ namespace SVN.Core
             Interlocked.Exchange(ref _lastProtectionPruneTick, 0);
             lock (_cacheLock) _lockCacheMap.Clear();
             lock (_protectionCacheLock) _protectionCacheMap.Clear();
+            lock (_lockFetchInFlightLock) _lockFetchInFlight.Clear();
             Current = null;
         }
 #endif
@@ -108,6 +117,14 @@ namespace SVN.Core
                     svnUI.SvnTreeView?.ClearView();
                     svnUI.SVNCommitTreeDisplay?.ClearView();
                     _lastFlatTreeFingerprint = null;
+
+                    // FIX: widok jest pusty, wiec fingerprinty renderu tez
+                    // musza byc puste. Inaczej RenderVisibleUIOnlyNow
+                    // porownywal fingerprint danych ze starym fingerprintem
+                    // renderu i pomijal odtworzenie wyczyszczonych wierszy.
+                    _lastRenderedFingerprint = null;
+                    _lastRenderedCommitFingerprint = null;
+                    _viewWasCleared = true;
                 }
             });
         }
@@ -691,37 +708,71 @@ namespace SVN.Core
             if (SVNLogBridge.IsShuttingDown)
                 return (false, empty, "Aplikacja jest zamykana.");
 
-            var manager = svnManager ?? SVNManager.Instance;
-            if (manager == null)
-                return (false, empty, "Brak SVNManager.");
-
             string cacheKey = root.Replace('\\', '/').TrimEnd('/');
             if (string.IsNullOrEmpty(cacheKey)) cacheKey = root;
 
+            if (!forceRefresh && TryGetCachedLocks(root, out var cached))
+                return (true, cached, null);
+
             int generationAtStart = Volatile.Read(ref _lockCacheGeneration);
-            if (!forceRefresh)
+
+            // FIX: jedno zapytanie o locki na projekt naraz. Wczesniej kazdy,
+            // kto trafil na pusty cache, startowal wlasne GetDetailedLocks,
+            // wiec to samo 6-sekundowe zapytanie lecialo kilka razy rownolegle.
+            Task<(bool ok, Dictionary<string, SVNLockDetails> locks, string error)> fetchTask;
+            lock (_lockFetchInFlightLock)
             {
-                lock (_cacheLock)
+                if (!_lockFetchInFlight.TryGetValue(cacheKey, out fetchTask) || fetchTask.IsCompleted)
                 {
-                    if (Volatile.Read(ref _lockCacheGeneration) == generationAtStart &&
-                        _lockCacheMap.TryGetValue(cacheKey, out var cached) &&
-                        (DateTime.UtcNow - cached.time) < LockCacheDuration)
-                        return (true, new Dictionary<string, SVNLockDetails>(cached.data, StringComparer.OrdinalIgnoreCase), null);
-                    generationAtStart = Volatile.Read(ref _lockCacheGeneration);
+                    int generation = generationAtStart;
+                    fetchTask = Task.Run(() => FetchLocksCoreAsync(root, cacheKey, generation));
+                    _lockFetchInFlight[cacheKey] = fetchTask;
                 }
             }
+
             try
             {
+                var result = await fetchTask.ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+
+                // Kazdy wywolujacy dostaje wlasna kopie slownika.
+                return (result.ok,
+                        new Dictionary<string, SVNLockDetails>(result.locks, StringComparer.OrdinalIgnoreCase),
+                        result.error);
+            }
+            finally
+            {
+                lock (_lockFetchInFlightLock)
+                {
+                    if (_lockFetchInFlight.TryGetValue(cacheKey, out var current) &&
+                        ReferenceEquals(current, fetchTask))
+                        _lockFetchInFlight.Remove(cacheKey);
+                }
+            }
+        }
+
+        private async Task<(bool ok, Dictionary<string, SVNLockDetails> locks, string error)>
+            FetchLocksCoreAsync(string root, string cacheKey, int generationAtStart)
+        {
+            var empty = new Dictionary<string, SVNLockDetails>(StringComparer.OrdinalIgnoreCase);
+
+            try
+            {
+                var manager = svnManager ?? SVNManager.Instance;
+                if (manager == null)
+                    return (false, empty, "Brak SVNManager.");
+
                 var lockModule = manager.GetModule<SVNLock>();
                 if (lockModule == null)
                     return (false, empty, "Moduł SVNLock jest niedostępny.");
 
-                var locks = await lockModule.GetDetailedLocks(root, token).ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
+                // CancellationToken.None celowo: zapytanie jest wspoldzielone,
+                // jeden wywolujacy nie moze go anulowac innym.
+                var locks = await lockModule.GetDetailedLocks(root, CancellationToken.None).ConfigureAwait(false);
 
                 if (locks == null)
                 {
-                    SVNLogBridge.LogToOutput("<color=yellow>[SVNStatus] Lock fetch unavailable - cache preserved.</color>");
+                    SVNLogBridge.LogToOutput("<color=yellow>[SVNStatus] Lock fetch unavailable, cache preserved.</color>");
                     return (false, empty, "Nie udało się pobrać locków z repozytorium.");
                 }
 
@@ -729,11 +780,8 @@ namespace SVN.Core
 
                 for (int i = 0; i < locks.Count; i++)
                 {
-                    token.ThrowIfCancellationRequested();
                     var l = locks[i];
                     if (l == null) continue;
-                    // FIX: Path jest wzgledne wobec roota, FullPath moze byc absolutne
-                    // i wtedy nie pasowaloby do FullPath elementow drzewa.
                     string lockPath = !string.IsNullOrWhiteSpace(l.Path) ? l.Path : l.FullPath;
                     if (string.IsNullOrWhiteSpace(lockPath)) continue;
                     string normalized = NormalizeLockPath(lockPath);
@@ -747,19 +795,13 @@ namespace SVN.Core
                 lock (_cacheLock)
                 {
                     PruneLockCache();
-                    // FIX: fetch sprzed ClearLockCache nie zapisuje starych lockow do cache.
                     if (Volatile.Read(ref _lockCacheGeneration) == generationAtStart)
                         _lockCacheMap[cacheKey] = (DateTime.UtcNow, result);
                 }
 
                 return (true, new Dictionary<string, SVNLockDetails>(result, StringComparer.OrdinalIgnoreCase), null);
             }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex) when (IsShutdownNoise(ex) &&
-                (token.IsCancellationRequested || SVNLogBridge.IsShuttingDown || SVNStatus.Current == null))
+            catch (Exception ex) when (IsShutdownNoise(ex) && SVNLogBridge.IsShuttingDown)
             {
                 SVNLogBridge.LogToOutput($"<color=yellow>[SVNStatus]</color> Lock fetch interrupted: {ex.Message}");
                 return (false, empty, ex.Message);
@@ -824,15 +866,6 @@ namespace SVN.Core
             }
         }
 
-        public static void ClearLockCache()
-        {
-            Interlocked.Increment(ref _lockCacheGeneration);
-            Interlocked.Increment(ref _protectionCacheGeneration);
-            lock (_cacheLock) _lockCacheMap.Clear();
-            lock (_protectionCacheLock) _protectionCacheMap.Clear();
-            SVNIgnore.InvalidateSvnRulesCache();
-        }
-
         public void NotifySelectionChanged()
         {
             if (_disposed) return;
@@ -860,13 +893,9 @@ namespace SVN.Core
             if (_disposed || svnUI == null) return;
             HealTreeStatusTextsOnRender();
 
-            if (svnUI != null && svnUI.SvnTreeView != null && svnUI.SvnTreeView.gameObject.activeInHierarchy)
-                RenderFlatTree(_flatTreeData);
-
-            bool commitPanelVisible = svnUI.SVNCommitTreeDisplay != null && svnUI.SVNCommitTreeDisplay.gameObject.activeInHierarchy;
-            if (commitPanelVisible && _commitTreeData != null)
-                RenderCommitTree(_commitTreeData);
-
+            // FIX: selekcja idzie przez ten sam laczony render co locki
+            // i ochrona, zamiast renderowac oba drzewa od razu.
+            RefreshVisibleUIOnly();
             UpdateSelectedSizeDisplay();
         }
 
@@ -889,43 +918,66 @@ namespace SVN.Core
             svnUI.SVNCommitTreeDisplay.RefreshUI(data, this);
         }
 
-        public void ApplyLockColors(List<SvnTreeElement> elements, Dictionary<string, SVNLockDetails> lockDict)
+        public bool ApplyLockColors(List<SvnTreeElement> elements, Dictionary<string, SVNLockDetails> lockDict)
         {
-            if (elements == null || lockDict == null) return;
+            if (elements == null || lockDict == null) return false;
             string currentUser = svnManager?.CurrentUserName?.Trim();
+
+            bool changed = false;
+            bool uncheckedLockedOther = false;
 
             for (int i = 0; i < elements.Count; i++)
             {
                 var e = elements[i];
                 if (e == null) continue;
 
-                e.LockedByMe = false;
-                e.LockedByOther = false;
-                e.IsCheckable = e.Status != "C" && e.Status != "~";
+                bool lockedByMe = false;
+                bool lockedByOther = false;
+                bool isCheckable = e.Status != "C" && e.Status != "~";
 
-                if (string.IsNullOrEmpty(e.FullPath)) continue;
-
-                string normalized = NormalizeLockPath(e.FullPath);
-                if (lockDict.TryGetValue(normalized, out var lockInfo))
+                if (!string.IsNullOrEmpty(e.FullPath))
                 {
-                    string owner = lockInfo.Owner?.Trim();
-                    bool isMine = !string.IsNullOrEmpty(owner) &&
-                                  !string.IsNullOrEmpty(currentUser) &&
-                                  string.Equals(owner, currentUser, StringComparison.OrdinalIgnoreCase);
-
-                    e.LockedByMe = isMine;
-                    e.LockedByOther = !isMine;
-                    if (e.LockedByOther)
+                    // FIX: FullPath z drzewa jest juz znormalizowane.
+                    // SanitizeSvnPath tylko przy pudle, nie na kazdy element.
+                    SVNLockDetails lockInfo = null;
+                    if (!lockDict.TryGetValue(e.FullPath, out lockInfo))
                     {
-                        e.IsCheckable = false;
-                        e.IsChecked = false;
+                        string normalized = NormalizeLockPath(e.FullPath);
+                        if (!string.Equals(normalized, e.FullPath, StringComparison.Ordinal))
+                            lockDict.TryGetValue(normalized, out lockInfo);
                     }
+
+                    if (lockInfo != null)
+                    {
+                        string owner = lockInfo.Owner?.Trim();
+                        bool isMine = !string.IsNullOrEmpty(owner) &&
+                                      !string.IsNullOrEmpty(currentUser) &&
+                                      string.Equals(owner, currentUser, StringComparison.OrdinalIgnoreCase);
+
+                        lockedByMe = isMine;
+                        lockedByOther = !isMine;
+                        if (lockedByOther)
+                            isCheckable = false;
+                    }
+                }
+
+                if (e.LockedByMe != lockedByMe) { e.LockedByMe = lockedByMe; changed = true; }
+                if (e.LockedByOther != lockedByOther) { e.LockedByOther = lockedByOther; changed = true; }
+                if (e.IsCheckable != isCheckable) { e.IsCheckable = isCheckable; changed = true; }
+
+                if (lockedByOther && e.IsChecked)
+                {
+                    e.IsChecked = false;
+                    changed = true;
+                    uncheckedLockedOther = true;
                 }
             }
 
-            // FIX: folder zaznaczony tylko przez dziecko, ktore wlasnie odznaczylismy
-            // jako lockowane przez innego, nie moze zostac sam zaznaczony. Inaczej
-            // commit selected potraktuje go jak caly folder.
+            // Przodkowie do przeliczenia tylko, gdy w tym przebiegu
+            // odznaczylismy dziecko lockowane przez innego.
+            if (!uncheckedLockedOther)
+                return changed;
+
             var ancestorsWithCheckedFile = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var e in elements)
             {
@@ -944,8 +996,13 @@ namespace SVN.Core
                 bool hasOwnChange = e.Status == "M" || e.Status == "A" || e.Status == "?" ||
                                     e.Status == "D" || e.Status == "R" || e.Status == "!";
                 if (!hasOwnChange && !ancestorsWithCheckedFile.Contains(e.FullPath))
+                {
                     e.IsChecked = false;
+                    changed = true;
+                }
             }
+
+            return changed;
         }
 
         private string NormalizeLockPath(string path) => SvnRunner.SanitizeSvnPath(path);
@@ -1260,6 +1317,11 @@ namespace SVN.Core
         {
             if (_disposed || SVNLogBridge.IsShuttingDown) return;
 
+            var totalWatch = System.Diagnostics.Stopwatch.StartNew();
+            long preMs = 0, setupMs = 0, dictQueueMs = 0, dictMs = 0, filterMs = 0, legacyMs = 0;
+            long postDictMs = 0, buildQueueMs = 0, buildMs = 0, commitMs = 0, prepMs = 0;
+            int statusCount = -1, elementsCount = -1;
+
             int myId = Interlocked.Increment(ref _activeRefreshId);
             var newCts = new CancellationTokenSource();
             SVNShared.CancelAndDisposeLater(Interlocked.Exchange(ref _cts, newCts));
@@ -1275,6 +1337,56 @@ namespace SVN.Core
 
             try
             {
+                string root = expectedWorkingDir;
+                bool showUnversioned = ShowUnversionedFiles;
+                long dictLaunchTs = System.Diagnostics.Stopwatch.GetTimestamp();
+
+                async Task<(Dictionary<string, SvnChangeInfo>, Dictionary<string, (string status, string size)>)> FetchDictAsync()
+                {
+                    dictQueueMs = (System.Diagnostics.Stopwatch.GetTimestamp() - dictLaunchTs)
+                                  * 1000 / System.Diagnostics.Stopwatch.Frequency;
+
+                    var dictWatch = System.Diagnostics.Stopwatch.StartNew();
+                    var fetched = await GetChangesDictionaryAsync(root, showUnversioned, token).ConfigureAwait(false);
+                    dictWatch.Stop();
+                    dictMs = dictWatch.ElapsedMilliseconds;
+                    token.ThrowIfCancellationRequested();
+
+                    var filterWatch = System.Diagnostics.Stopwatch.StartNew();
+                    var ignoreModule = svnManager?.GetModule<SVNIgnore>();
+                    if (ignoreModule != null && fetched != null && fetched.Count > 0)
+                        ignoreModule.FilterOutLocallyIgnored(fetched);
+                    filterWatch.Stop();
+                    filterMs = filterWatch.ElapsedMilliseconds;
+
+                    var legacyWatch = System.Diagnostics.Stopwatch.StartNew();
+                    Dictionary<string, (string status, string size)> legacy = null;
+                    if (fetched != null)
+                    {
+                        legacy = new Dictionary<string, (string status, string size)>(fetched.Count, StringComparer.OrdinalIgnoreCase);
+                        foreach (var kvp in fetched)
+                        {
+                            string sizeStr = (kvp.Value.Size == "FILE" && kvp.Value.Bytes > 0) ? SvnPathUtils.FormatBytes(kvp.Value.Bytes) : string.Empty;
+                            legacy[kvp.Key] = (kvp.Value.Status, sizeStr);
+                        }
+                    }
+                    legacyWatch.Stop();
+                    legacyMs = legacyWatch.ElapsedMilliseconds;
+
+                    return (fetched, legacy);
+                }
+
+                preMs = totalWatch.ElapsedMilliseconds;
+
+                // FIX: dict startuje przed setupem i bez Task.Yield.
+                // Z glownego watku idzie na threadpool, z threadpoola
+                // inline, bez kolejki i bez czekania na klatke.
+                // Setup naklada sie na czas procesu svn.
+                var dictTask = SynchronizationContext.Current != null
+                    ? Task.Run(FetchDictAsync, token)
+                    : FetchDictAsync();
+
+                var setupWatch = System.Diagnostics.Stopwatch.StartNew();
                 var expandedPaths = CaptureExpandedPaths();
                 CommitExpandedPaths(expandedPaths);
 
@@ -1288,50 +1400,32 @@ namespace SVN.Core
                     hasCache ? null : "Scanning local changes...",
                     hasCache ? null : "Refreshing commit list...",
                     clearTreeViews: !hasCache);
+                setupWatch.Stop();
+                setupMs = setupWatch.ElapsedMilliseconds;
 
-                await Task.Yield();
+                var (statusDict, legacyStatusDict) = await dictTask.ConfigureAwait(false);
+
+                var postDictWatch = System.Diagnostics.Stopwatch.StartNew();
+                statusCount = statusDict?.Count ?? -1;
+
                 token.ThrowIfCancellationRequested();
-
-                string root = expectedWorkingDir;
-
-                // FIX: drzewo czeka TYLKO na lokalny status. Locki (status -u,
-                // zdalny) i ochrona (propget -R, caly WC) nie blokuja renderu:
-                // z cache ida od razu, swieze dochodza w tle po renderze.
-                Dictionary<string, SvnChangeInfo> statusDict = null;
-                Dictionary<string, (string status, string size)> legacyStatusDict = null;
-
-                await Task.Run(async () =>
+                if (SVNLogBridge.IsShuttingDown)
                 {
-                    statusDict = await GetChangesDictionaryAsync(root, ShowUnversionedFiles, token).ConfigureAwait(false);
-                    token.ThrowIfCancellationRequested();
-
-                    var ignoreModule = svnManager?.GetModule<SVNIgnore>();
-                    if (ignoreModule != null && statusDict != null && statusDict.Count > 0)
-                        ignoreModule.FilterOutLocallyIgnored(statusDict);
-
-                    if (statusDict != null)
-                    {
-                        legacyStatusDict = new Dictionary<string, (string status, string size)>(statusDict.Count, StringComparer.OrdinalIgnoreCase);
-                        foreach (var kvp in statusDict)
-                        {
-                            string sizeStr = (kvp.Value.Size == "FILE" && kvp.Value.Bytes > 0) ? SvnPathUtils.FormatBytes(kvp.Value.Bytes) : string.Empty;
-                            legacyStatusDict[kvp.Key] = (kvp.Value.Status, sizeStr);
-                        }
-                    }
-                }, token).ConfigureAwait(false);
-
-                token.ThrowIfCancellationRequested();
-                if (SVNLogBridge.IsShuttingDown) return;
+                    postDictMs = postDictWatch.ElapsedMilliseconds;
+                    return;
+                }
 
                 if (!SameWorkingDir(svnManager?.WorkingDir, expectedWorkingDir))
                 {
-                    SVNLogBridge.LogToOutput("<color=#8B0000>>[SVN]</color> Project changed during refresh — discarding.");
+                    SVNLogBridge.LogToOutput("<color=#8B0000>>[SVN]</color> Project changed during refresh, discarding.");
                     WriteTreeStatus(myId, "", "");
+                    postDictMs = postDictWatch.ElapsedMilliseconds;
                     return;
                 }
 
                 if (statusDict == null || statusDict.Count == 0)
                 {
+                    postDictMs = postDictWatch.ElapsedMilliseconds;
                     RunOnMainThread(() =>
                     {
                         if (_disposed || Volatile.Read(ref _activeRefreshId) != myId || SVNLogBridge.IsShuttingDown) return;
@@ -1342,83 +1436,89 @@ namespace SVN.Core
                 }
 
                 WriteTreeStatus(myId, "", "");
+                postDictWatch.Stop();
+                postDictMs = postDictWatch.ElapsedMilliseconds;
 
-                var buildResult = await Task.Run(() => BuildFlatTreeStructureText(root, statusDict, previousSelectionStates), token).ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
-                if (!SameWorkingDir(svnManager?.WorkingDir, expectedWorkingDir)) return;
+                long buildLaunchTs = 0;
 
-                var newCommitData = await Task.Run(() => BuildCommitView(buildResult.Elements), token).ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
-                if (!SameWorkingDir(svnManager?.WorkingDir, expectedWorkingDir)) return;
-
-                RestoreExpandedPaths(buildResult.Elements, expandedPaths);
-                RestoreExpandedPaths(newCommitData, expandedPaths);
-
-                bool hasCachedLocks = TryGetCachedLocks(root, out var cachedLocks);
-                if (hasCachedLocks && cachedLocks.Count > 0)
-                    ApplyLockColors(buildResult.Elements, cachedLocks);
-
-                bool hasCachedProtection = TryGetCachedProtectedPaths(root, out var cachedProtection);
-                if (hasCachedProtection)
-                    ApplyProtectionFlags(buildResult.Elements, cachedProtection);
-
-                var localFlatData = buildResult.Elements;
-                var localCommitData = newCommitData;
-                long localTotalBytes = 0;
-                foreach (var e in localFlatData)
-                    if (e != null && e.IsChecked && !e.IsFolder && e.Status != "D" && e.Status != "!")
-                        localTotalBytes += e.Bytes;
-                var localStats = CalculateStats(statusDict);
-                string newFingerprint = BuildFlatTreeFingerprint(localFlatData);
-
-                RunOnMainThread(() =>
+                bool BuildCommitPrep()
                 {
-                    if (_disposed || Volatile.Read(ref _activeRefreshId) != myId || SVNLogBridge.IsShuttingDown) return;
-                    if (!SameWorkingDir(svnManager?.WorkingDir, expectedWorkingDir)) return;
-                    _isCurrentViewIgnored = false;
+                    buildQueueMs = (System.Diagnostics.Stopwatch.GetTimestamp() - buildLaunchTs)
+                                   * 1000 / System.Diagnostics.Stopwatch.Frequency;
 
-                    if (svnUI != null && svnUI.TreeDisplay != null) svnUI.TreeDisplay.text = "";
-                    if (svnUI != null && svnUI.CommitTreeDisplay != null) svnUI.CommitTreeDisplay.text = "";
-                    if (legacyStatusDict != null && svnManager != null) svnManager.SetCurrentStatus(legacyStatusDict);
+                    var buildWatch = System.Diagnostics.Stopwatch.StartNew();
+                    var buildResult = BuildFlatTreeStructureText(root, statusDict, previousSelectionStates);
+                    buildWatch.Stop();
+                    buildMs = buildWatch.ElapsedMilliseconds;
+                    token.ThrowIfCancellationRequested();
+                    if (!SameWorkingDir(svnManager?.WorkingDir, expectedWorkingDir)) return false;
 
-                    bool unchanged = false;
-                    if (!_viewWasCleared && _flatTreeData != null && _flatTreeData.Count > 0)
-                        unchanged = newFingerprint == BuildFlatTreeFingerprint(_flatTreeData);
+                    var commitWatch = System.Diagnostics.Stopwatch.StartNew();
+                    var newCommitData = BuildCommitView(buildResult.Elements);
+                    commitWatch.Stop();
+                    commitMs = commitWatch.ElapsedMilliseconds;
+                    token.ThrowIfCancellationRequested();
+                    if (!SameWorkingDir(svnManager?.WorkingDir, expectedWorkingDir)) return false;
 
-                    _viewWasCleared = false;
-                    _lastFlatTreeFingerprint = newFingerprint;
-                    _flatTreeData = localFlatData;
-                    _commitTreeData = localCommitData;
-                    totalCommitBytes = localTotalBytes;
+                    var prepWatch = System.Diagnostics.Stopwatch.StartNew();
+                    RestoreExpandedPaths(buildResult.Elements, expandedPaths);
+                    RestoreExpandedPaths(newCommitData, expandedPaths);
 
-                    if (unchanged)
-                    {
-                        UpdateAllStatisticsUI(localStats, _isCurrentViewIgnored);
-                        return;
-                    }
+                    bool hasCachedLocks = TryGetCachedLocks(root, out var cachedLocks);
+                    if (hasCachedLocks && cachedLocks.Count > 0)
+                        ApplyLockColors(buildResult.Elements, cachedLocks);
 
-                    if (svnUI != null && svnUI.SvnTreeView != null && svnUI.SvnTreeView.gameObject.activeInHierarchy)
-                        RenderFlatTree(localFlatData);
+                    bool hasCachedProtection = TryGetCachedProtectedPaths(root, out var cachedProtection);
+                    if (hasCachedProtection)
+                        ApplyProtectionFlags(buildResult.Elements, cachedProtection);
 
-                    UpdateSelectedSizeDisplay();
-                    UpdateAllStatisticsUI(localStats, _isCurrentViewIgnored);
+                    var localFlatData = buildResult.Elements;
+                    var localCommitData = newCommitData;
+                    long localTotalBytes = 0;
+                    foreach (var e in localFlatData)
+                        if (e != null && e.IsChecked && !e.IsFolder && e.Status != "D" && e.Status != "!")
+                            localTotalBytes += e.Bytes;
+                    var localStats = CalculateStats(statusDict);
+                    string newFingerprint = BuildFlatTreeFingerprint(localFlatData);
 
-                    // FIX: drugi RefreshUI w osobnej akcji dispatchera,
-                    // nie w tej samej klatce co flat tree.
-                    if (svnUI != null && svnUI.SVNCommitTreeDisplay != null && svnUI.SVNCommitTreeDisplay.gameObject.activeInHierarchy)
-                    {
-                        RunOnMainThread(() =>
-                        {
-                            if (_disposed || Volatile.Read(ref _activeRefreshId) != myId || SVNLogBridge.IsShuttingDown) return;
-                            if (_isCurrentViewIgnored || !ReferenceEquals(_commitTreeData, localCommitData)) return;
-                            if (svnUI?.SVNCommitTreeDisplay == null || !svnUI.SVNCommitTreeDisplay.gameObject.activeInHierarchy) return;
-                            RenderCommitTree(localCommitData);
-                        });
-                    }
-                });
+                    // FIX: fingerprint starego drzewa liczony tutaj, w tle.
+                    // Wczesniej liczyl sie na main threadzie w lambdzie renderu.
+                    var oldFlatDataSnapshot = _flatTreeData;
+                    string oldFingerprint = (!_viewWasCleared && oldFlatDataSnapshot != null && oldFlatDataSnapshot.Count > 0)
+                        ? BuildFlatTreeFingerprint(oldFlatDataSnapshot)
+                        : null;
 
-                if (!hasCachedProtection)
-                    _ = ApplyProtectionInBackgroundAsync(myId, root, token);
+                    QueueRefreshRender(
+                        myId,
+                        expectedWorkingDir,
+                        localFlatData,
+                        localCommitData,
+                        localTotalBytes,
+                        localStats,
+                        legacyStatusDict,
+                        newFingerprint,
+                        oldFingerprint,
+                        oldFlatDataSnapshot);
+
+                    if (!hasCachedProtection)
+                        _ = ApplyProtectionInBackgroundAsync(myId, root, token);
+
+                    prepWatch.Stop();
+                    prepMs = prepWatch.ElapsedMilliseconds;
+                    elementsCount = localFlatData?.Count ?? -1;
+                    return true;
+                }
+
+                // FIX: po await dict z ConfigureAwait(false) jestesmy na
+                // threadpoolu, wiec build, commit i prep ida inline.
+                // Wczesniej kazdy mial osobny Task.Run i osobna kolejke.
+                // Task.Run zostaje tylko, gdyby dict skonczyl sie
+                // synchronicznie na glownym watku.
+                buildLaunchTs = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (SynchronizationContext.Current != null)
+                    await Task.Run(() => BuildCommitPrep(), token).ConfigureAwait(false);
+                else
+                    BuildCommitPrep();
             }
             catch (OperationCanceledException) { WriteTreeStatus(myId, "", ""); }
             catch (Exception ex)
@@ -1431,18 +1531,133 @@ namespace SVN.Core
             }
             finally
             {
+                if (totalWatch.ElapsedMilliseconds >= 20)
+                {
+                    long accounted = preMs + setupMs + dictMs + filterMs + legacyMs
+                                     + postDictMs + buildMs + commitMs + prepMs;
+                    long gapMs = totalWatch.ElapsedMilliseconds - accounted;
+
+                    SVNLogBridge.LogWarning(
+                        $"[PERF] StatusExecute total={totalWatch.ElapsedMilliseconds} ms, pre={preMs} ms, " +
+                        $"setup={setupMs} ms, dictQueue={dictQueueMs} ms, dict={dictMs} ms, " +
+                        $"filter={filterMs} ms, legacy={legacyMs} ms, postDict={postDictMs} ms, " +
+                        $"buildQueue={buildQueueMs} ms, build={buildMs} ms, commit={commitMs} ms, " +
+                        $"prep={prepMs} ms, gap={gapMs} ms, " +
+                        $"statusCount={statusCount}, elements={elementsCount}");
+                }
                 if (Volatile.Read(ref _activeRefreshId) == myId) IsProcessing = false;
             }
         }
 
+        // FIX: render po refreshu podzielony na osobne akcje dispatchera:
+        // flat tree, potem statystyki, potem commit tree. Wczesniej wszystko
+        // szlo w jednej akcji i blokowalo main thread na okolo 19 ms.
+        // Logi [PERF] StatusRender pokazuja koszt kazdego segmentu.
+        private void QueueRefreshRender(
+            int refreshId,
+            string expectedWorkingDir,
+            List<SvnTreeElement> localFlatData,
+            List<SvnTreeElement> localCommitData,
+            long localTotalBytes,
+            SvnStats localStats,
+            Dictionary<string, (string status, string size)> legacyStatusDict,
+            string newFingerprint,
+            string oldFingerprint,
+            List<SvnTreeElement> oldFlatDataSnapshot)
+        {
+            RunOnMainThread(() =>
+            {
+                if (_disposed || Volatile.Read(ref _activeRefreshId) != refreshId || SVNLogBridge.IsShuttingDown) return;
+                if (!SameWorkingDir(svnManager?.WorkingDir, expectedWorkingDir)) return;
+
+                var preWatch = System.Diagnostics.Stopwatch.StartNew();
+                _isCurrentViewIgnored = false;
+
+                if (svnUI != null && svnUI.TreeDisplay != null) svnUI.TreeDisplay.text = "";
+                if (svnUI != null && svnUI.CommitTreeDisplay != null) svnUI.CommitTreeDisplay.text = "";
+                if (legacyStatusDict != null && svnManager != null) svnManager.SetCurrentStatus(legacyStatusDict);
+
+                bool unchanged = oldFingerprint != null &&
+                                 ReferenceEquals(_flatTreeData, oldFlatDataSnapshot) &&
+                                 newFingerprint == oldFingerprint;
+
+                _viewWasCleared = false;
+                _lastFlatTreeFingerprint = newFingerprint;
+                _flatTreeData = localFlatData;
+                _commitTreeData = localCommitData;
+                totalCommitBytes = localTotalBytes;
+
+                if (unchanged)
+                    _lastRenderedFingerprint = newFingerprint;
+
+                int visibleCount = 0;
+                if (localFlatData != null)
+                    for (int i = 0; i < localFlatData.Count; i++)
+                        if (localFlatData[i] != null && localFlatData[i].IsVisible) visibleCount++;
+
+                long preMs = preWatch.ElapsedMilliseconds;
+                long flatMs = 0;
+
+                if (!unchanged &&
+                    svnUI != null && svnUI.SvnTreeView != null && svnUI.SvnTreeView.gameObject.activeInHierarchy)
+                {
+                    var flatWatch = System.Diagnostics.Stopwatch.StartNew();
+                    RenderFlatTree(localFlatData);
+                    flatWatch.Stop();
+                    flatMs = flatWatch.ElapsedMilliseconds;
+                    _lastRenderedFingerprint = newFingerprint;
+                }
+
+                SVNLogBridge.LogWarning(
+                    $"[PERF] StatusRender action=flat pre={preMs} ms, flat={flatMs} ms, " +
+                    $"elements={localFlatData?.Count ?? 0}, visible={visibleCount}, unchanged={unchanged}");
+
+                bool renderCommit = !unchanged;
+
+                RunOnMainThread(() =>
+                {
+                    if (_disposed || Volatile.Read(ref _activeRefreshId) != refreshId || SVNLogBridge.IsShuttingDown) return;
+                    if (!ReferenceEquals(_flatTreeData, localFlatData)) return;
+
+                    var statsWatch = System.Diagnostics.Stopwatch.StartNew();
+                    UpdateSelectedSizeDisplay();
+                    UpdateAllStatisticsUI(localStats, _isCurrentViewIgnored);
+                    statsWatch.Stop();
+
+                    SVNLogBridge.LogWarning(
+                        $"[PERF] StatusRender action=stats ms={statsWatch.ElapsedMilliseconds}");
+
+                    if (!renderCommit) return;
+                    if (svnUI == null || svnUI.SVNCommitTreeDisplay == null ||
+                        !svnUI.SVNCommitTreeDisplay.gameObject.activeInHierarchy) return;
+
+                    RunOnMainThread(() =>
+                    {
+                        if (_disposed || Volatile.Read(ref _activeRefreshId) != refreshId || SVNLogBridge.IsShuttingDown) return;
+                        if (_isCurrentViewIgnored || !ReferenceEquals(_commitTreeData, localCommitData)) return;
+                        if (svnUI?.SVNCommitTreeDisplay == null || !svnUI.SVNCommitTreeDisplay.gameObject.activeInHierarchy) return;
+
+                        var commitWatch = System.Diagnostics.Stopwatch.StartNew();
+                        RenderCommitTree(localCommitData);
+                        commitWatch.Stop();
+                        _lastRenderedCommitFingerprint = newFingerprint;
+
+                        SVNLogBridge.LogWarning(
+                            $"[PERF] StatusRender action=commit ms={commitWatch.ElapsedMilliseconds}, " +
+                            $"elements={localCommitData?.Count ?? 0}");
+                    });
+                });
+            });
+        }
+
         private void ShowEmptyState()
         {
-            // FIX: przypisanie nowych list zamiast Clear(), stare snapshoty
-            // enumerowane na watkach tla nie wywalaja sie na modyfikacji kolekcji.
             _flatTreeData = new List<SvnTreeElement>();
             _commitTreeData = new List<SvnTreeElement>();
             totalCommitBytes = 0;
             _viewWasCleared = true;
+            _lastRenderedFingerprint = null;
+            _lastRenderedCommitFingerprint = null;
             if (svnUI != null)
             {
                 svnUI.SvnTreeView?.ClearView();
@@ -1457,34 +1672,40 @@ namespace SVN.Core
             UpdateAllStatisticsUI(new SvnStats(), _isCurrentViewIgnored);
         }
 
-        public void RefreshVisibleUIOnly()
-        {
-            if (_disposed || svnUI == null) return;
-            HealTreeStatusTextsOnRender();
-            if (svnUI != null && svnUI.SvnTreeView != null && svnUI.SvnTreeView.gameObject.activeInHierarchy)
-                RenderFlatTree(_flatTreeData);
-            bool commitPanelVisible = svnUI.SVNCommitTreeDisplay != null && svnUI.SVNCommitTreeDisplay.gameObject.activeInHierarchy;
-            if (commitPanelVisible)
-            {
-                if (_isCurrentViewIgnored || _commitTreeData == null || _commitTreeData.Count == 0)
-                    svnUI.SVNCommitTreeDisplay.ClearView();
-                else
-                    RenderCommitTree(_commitTreeData);
-            }
-        }
-
         public void ClearCurrentData()
         {
+            // FIX: clear zakolejkowany przed renderem wykonywal sie po nim,
+            // bo samo wywolanie tez bylo zagniezdzonym enqueue. Jesli dane
+            // zostaly w miedzyczasie podmienione przez nowszy refresh,
+            // ten clear dotyczy starego stanu i ma sie nie wykonac.
+            var dataAtCall = _flatTreeData;
             RunOnMainThread(() =>
             {
-                _flatTreeData = new List<SvnTreeElement>();
-                _commitTreeData = new List<SvnTreeElement>();
-                if (svnManager != null)
-                    svnManager.SetCurrentStatus(new Dictionary<string, (string status, string size)>(StringComparer.OrdinalIgnoreCase));
-                totalCommitBytes = 0;
-                _lastFlatTreeFingerprint = null;
-                _viewWasCleared = true;
+                if (!ReferenceEquals(_flatTreeData, dataAtCall))
+                {
+                    if (_flatTreeData != null && _flatTreeData.Count > 0)
+                        SVNLogBridge.LogWarning(
+                            "[SVNStatus] ClearCurrentData skipped: newer refresh already rendered.");
+                    return;
+                }
+                ClearCurrentDataNow();
             });
+        }
+
+        // Wywolywac tylko z glownego watku. Uzywane tam, gdzie caller
+        // juz jest akcja dispatchera i drugie enqueue ustawiloby clear
+        // za renderem, ktory clear mial poprzedzic.
+        public void ClearCurrentDataNow()
+        {
+            _flatTreeData = new List<SvnTreeElement>();
+            _commitTreeData = new List<SvnTreeElement>();
+            if (svnManager != null)
+                svnManager.SetCurrentStatus(new Dictionary<string, (string status, string size)>(StringComparer.OrdinalIgnoreCase));
+            totalCommitBytes = 0;
+            _lastFlatTreeFingerprint = null;
+            _lastRenderedFingerprint = null;
+            _lastRenderedCommitFingerprint = null;
+            _viewWasCleared = true;
         }
 
         public void ClearSVNTreeView()
@@ -1494,7 +1715,87 @@ namespace SVN.Core
                 if (svnUI?.SVNTreeViews != null)
                     foreach (var svnTreeView in svnUI.SVNTreeViews) svnTreeView?.ClearView();
                 _lastFlatTreeFingerprint = null;
+                _lastRenderedFingerprint = null;
+                _lastRenderedCommitFingerprint = null;
                 _viewWasCleared = true;
+            });
+        }
+
+        public void RefreshVisibleUIOnly()
+        {
+            if (_disposed || svnUI == null) return;
+
+            // FIX: locki, ochrona i selekcja potrafily zawolac render
+            // w tej samej klatce, kazdy robil pelny RefreshUI obu drzew.
+            // Teraz wszystkie wywolania lacza sie w jeden render.
+            if (Interlocked.Exchange(ref _pendingVisibleRender, 1) == 1) return;
+
+            RunOnMainThread(() =>
+            {
+                Interlocked.Exchange(ref _pendingVisibleRender, 0);
+                RenderVisibleUIOnlyNow();
+            });
+        }
+
+        private void RenderVisibleUIOnlyNow()
+        {
+            if (_disposed || svnUI == null) return;
+            HealTreeStatusTextsOnRender();
+
+            var preWatch = System.Diagnostics.Stopwatch.StartNew();
+            string fingerprint = BuildFlatTreeFingerprint(_flatTreeData);
+
+            bool flatVisible = svnUI.SvnTreeView != null &&
+                               svnUI.SvnTreeView.gameObject.activeInHierarchy;
+            bool commitVisible = svnUI.SVNCommitTreeDisplay != null &&
+                                 svnUI.SVNCommitTreeDisplay.gameObject.activeInHierarchy;
+
+            long preMs = preWatch.ElapsedMilliseconds;
+
+            // FIX: fingerprint obejmuje locki, ochrone, zaznaczenie
+            // i rozwiniecie, wiec identyczny fingerprint = identyczny widok.
+            if (flatVisible && fingerprint != _lastRenderedFingerprint)
+            {
+                var flatWatch = System.Diagnostics.Stopwatch.StartNew();
+                RenderFlatTree(_flatTreeData);
+                flatWatch.Stop();
+                _lastRenderedFingerprint = fingerprint;
+
+                if (flatWatch.ElapsedMilliseconds >= 4)
+                    SVNLogBridge.LogWarning(
+                        $"[PERF] StatusRender action=visible-flat pre={preMs} ms, " +
+                        $"flat={flatWatch.ElapsedMilliseconds} ms, elements={_flatTreeData?.Count ?? 0}");
+            }
+
+            if (!commitVisible) return;
+
+            if (_isCurrentViewIgnored || _commitTreeData == null || _commitTreeData.Count == 0)
+            {
+                svnUI.SVNCommitTreeDisplay.ClearView();
+                _lastRenderedCommitFingerprint = null;
+                return;
+            }
+
+            if (fingerprint == _lastRenderedCommitFingerprint) return;
+
+            // FIX: commit tree w osobnej akcji dispatchera, nie w tej
+            // samej klatce co flat tree.
+            var commitData = _commitTreeData;
+            RunOnMainThread(() =>
+            {
+                if (_disposed || svnUI?.SVNCommitTreeDisplay == null) return;
+                if (!svnUI.SVNCommitTreeDisplay.gameObject.activeInHierarchy) return;
+                if (_isCurrentViewIgnored || !ReferenceEquals(_commitTreeData, commitData)) return;
+
+                var commitWatch = System.Diagnostics.Stopwatch.StartNew();
+                RenderCommitTree(commitData);
+                commitWatch.Stop();
+                _lastRenderedCommitFingerprint = fingerprint;
+
+                if (commitWatch.ElapsedMilliseconds >= 4)
+                    SVNLogBridge.LogWarning(
+                        $"[PERF] StatusRender action=visible-commit ms={commitWatch.ElapsedMilliseconds}, " +
+                        $"elements={commitData?.Count ?? 0}");
             });
         }
 
@@ -1974,7 +2275,7 @@ namespace SVN.Core
 
         public bool HasFreshLockCache(string root) => TryGetCachedLocks(root, out _);
 
-        private bool TryGetCachedLocks(string root, out Dictionary<string, SVNLockDetails> locks)
+        public bool TryGetCachedLocks(string root, out Dictionary<string, SVNLockDetails> locks)
         {
             locks = null;
             if (string.IsNullOrEmpty(root)) return false;
@@ -1992,6 +2293,17 @@ namespace SVN.Core
                 }
             }
             return false;
+        }
+
+        public static void ClearLockCache()
+        {
+            Interlocked.Increment(ref _lockCacheGeneration);
+            Interlocked.Increment(ref _protectionCacheGeneration);
+            lock (_cacheLock) _lockCacheMap.Clear();
+            lock (_protectionCacheLock) _protectionCacheMap.Clear();
+
+            lock (_lockFetchInFlightLock) _lockFetchInFlight.Clear();
+            SVNIgnore.InvalidateSvnRulesCache();
         }
 
         private bool TryGetCachedProtectedPaths(string root, out HashSet<string> paths)
